@@ -974,6 +974,9 @@ impl RunnerManager {
                         {
                             let mut map = manager.runners.write().await;
                             if let Some(r) = map.get_mut(runner_id) {
+                                if r.state != RunnerState::Online {
+                                    continue;
+                                }
                                 r.state = RunnerState::Busy;
                                 r.current_job = Some(job_name.clone());
                                 r.job_started_at = Some(chrono::Utc::now());
@@ -1040,6 +1043,7 @@ impl RunnerManager {
                                         r.job_context.as_ref().and_then(|c| c.job_id),
                                     )
                                 });
+                                drop(map);
                                 if let Some((owner, repo, runner_name, job_name, job_id)) = info {
                                     let token = manager.auth_token.read().await.clone();
                                     if let Some(token) = token {
@@ -1085,6 +1089,9 @@ impl RunnerManager {
                         let history_entry = {
                             let mut map = manager.runners.write().await;
                             if let Some(r) = map.get_mut(runner_id) {
+                                if r.state != RunnerState::Busy || r.current_job.is_none() {
+                                    continue;
+                                }
                                 let now = chrono::Utc::now();
                                 let started_at = r.job_started_at.unwrap_or(now);
                                 let duration_secs = (now - started_at).num_seconds().max(0) as u64;
@@ -1438,7 +1445,7 @@ impl RunnerManager {
     }
 
     pub async fn list_by_group(&self, group_id: &str) -> Vec<RunnerInfo> {
-        let runners_guard = self.runners.read().await;
+        let runners_guard = self.runners.read().await.clone();
         let history = self.job_history.read().await;
         runners_guard
             .values()
@@ -1626,13 +1633,26 @@ impl RunnerManager {
     }
 
     pub async fn list(&self) -> Vec<RunnerInfo> {
-        let runners_guard = self.runners.read().await;
+        let runners_guard = self.runners.read().await.clone();
         let history = self.job_history.read().await;
         runners_guard
             .values()
             .cloned()
             .map(Self::with_computed_uptime)
             .map(|info| Self::with_job_estimate(info, &history, &runners_guard))
+            .collect()
+    }
+
+    pub async fn runner_containers(&self) -> Vec<(String, String)> {
+        self.runners
+            .read()
+            .await
+            .values()
+            .filter_map(|r| {
+                r.container_id
+                    .as_ref()
+                    .map(|cid| (r.config.id.clone(), cid.clone()))
+            })
             .collect()
     }
 
@@ -1645,7 +1665,7 @@ impl RunnerManager {
     }
 
     pub async fn get(&self, id: &str) -> Option<RunnerInfo> {
-        let runners_guard = self.runners.read().await;
+        let runners_guard = self.runners.read().await.clone();
         let history = self.job_history.read().await;
         runners_guard
             .get(id)
@@ -2390,6 +2410,9 @@ impl RunnerManager {
                             let work_dir = {
                                 let mut map = runners.write().await;
                                 if let Some(r) = map.get_mut(&rid) {
+                                    if r.state != RunnerState::Online {
+                                        continue;
+                                    }
                                     r.state = RunnerState::Busy;
                                     r.current_job = Some(job_name.clone());
                                     r.job_started_at = Some(chrono::Utc::now());
@@ -2522,6 +2545,9 @@ impl RunnerManager {
                             let history_entry = {
                                 let mut map = runners.write().await;
                                 if let Some(r) = map.get_mut(&rid) {
+                                    if r.state != RunnerState::Busy || r.current_job.is_none() {
+                                        continue;
+                                    }
                                     let now = chrono::Utc::now();
                                     let started_at = r.job_started_at.unwrap_or(now);
                                     let duration_secs =
@@ -2594,11 +2620,8 @@ impl RunnerManager {
                                     .as_deref()
                                     .and_then(history::extract_run_id_from_url)
                                 {
-                                    let runner_name = {
-                                        let map = runners.read().await;
-                                        map.get(&rid).map(|r| r.config.name.clone())
-                                    };
-                                    if let Some(runner_name) = runner_name {
+                                    if !self_name.is_empty() {
+                                        let runner_name = self_name.clone();
                                         let attempt = types::RunAttempt {
                                             attempt: 0,
                                             succeeded: entry.succeeded,

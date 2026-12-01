@@ -168,7 +168,10 @@ describe("useRunners", () => {
   it("does not make creation wait for an outstanding list request", async () => {
     let finishList!: (runners: typeof mockRunners) => void;
     vi.mocked(api.listRunners).mockImplementationOnce(
-      () => new Promise((resolve) => { finishList = resolve; }),
+      () =>
+        new Promise((resolve) => {
+          finishList = resolve;
+        }),
     );
     const newRunner = makeRunner({ name: "independent-runner" });
     vi.mocked(api.createRunner).mockResolvedValue(newRunner);

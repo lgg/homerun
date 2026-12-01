@@ -1,11 +1,19 @@
-use axum::{extract::State, Json};
+use axum::{extract::State, http::StatusCode, Json};
 
 use crate::metrics::RunnerMetrics;
 use crate::runner::docker;
 use crate::server::AppState;
 
-pub async fn get_metrics(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let runners = state.runner_manager.list().await;
+pub async fn get_metrics(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut cache = state.metrics_cache.lock().await;
+    if let Some((collected_at, snapshot)) = cache.as_ref() {
+        if collected_at.elapsed() < std::time::Duration::from_secs(2) {
+            return Ok(Json(snapshot.clone()));
+        }
+    }
+    let container_runners = state.runner_manager.runner_containers().await;
     let runner_pids = state.runner_manager.runner_pids_and_names().await;
     let collector = state.metrics.clone();
     let uptime = state.daemon_start_time.elapsed();
@@ -27,19 +35,14 @@ pub async fn get_metrics(State(state): State<AppState>) -> Json<serde_json::Valu
     })
     .await;
     let Ok((system, mut runner_metrics, daemon)) = snapshot else {
-        return Json(serde_json::json!({"error": "Metrics collection failed"}));
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Metrics collection failed".to_string(),
+        ));
     };
 
     // Container-backed runners aren't in the sysinfo process tree — fetch
     // their usage from the Docker stats API instead.
-    let container_runners: Vec<_> = runners
-        .iter()
-        .filter_map(|r| {
-            r.container_id
-                .as_ref()
-                .map(|cid| (r.config.id.clone(), cid.clone()))
-        })
-        .collect();
     if !container_runners.is_empty() {
         if let Ok(dc) = docker::connect() {
             // Each container_stats is an await round-trip to the Docker daemon;
@@ -55,14 +58,14 @@ pub async fn get_metrics(State(state): State<AppState>) -> Json<serde_json::Valu
                             std::time::Duration::from_secs(3),
                             docker::container_stats(&dc, &container_id),
                         )
-                            .await
-                            .ok()
-                            .and_then(Result::ok)
-                            .map(|stats| RunnerMetrics {
-                                runner_id,
-                                cpu_percent: stats.cpu_percent,
-                                memory_bytes: stats.memory_bytes,
-                            })
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .map(|stats| RunnerMetrics {
+                            runner_id,
+                            cpu_percent: stats.cpu_percent,
+                            memory_bytes: stats.memory_bytes,
+                        })
                     }
                 });
             let results = futures::future::join_all(stats_futures).await;
@@ -70,7 +73,10 @@ pub async fn get_metrics(State(state): State<AppState>) -> Json<serde_json::Valu
         }
     }
 
-    Json(serde_json::json!({ "system": system, "runners": runner_metrics, "daemon": daemon }))
+    let snapshot =
+        serde_json::json!({ "system": system, "runners": runner_metrics, "daemon": daemon });
+    *cache = Some((std::time::Instant::now(), snapshot.clone()));
+    Ok(Json(snapshot))
 }
 
 #[cfg(test)]

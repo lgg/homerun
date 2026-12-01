@@ -88,6 +88,7 @@ export function useRunners() {
   const createRunner = useCallback(
     async (request: CreateRunnerRequest) => {
       const runner = await api.createRunner(request);
+      refreshGeneration.current += 1;
       setRunners((previous) => [
         ...previous.filter((item) => item.config.id !== runner.config.id),
         runner,
@@ -137,6 +138,7 @@ export function useRunners() {
   const createBatch = useCallback(
     async (request: CreateBatchRequest): Promise<BatchCreateResponse> => {
       const result = await api.createBatch(request);
+      refreshGeneration.current += 1;
       setRunners((previous) => {
         const added = new Set(result.runners.map((runner) => runner.config.id));
         return [...previous.filter((runner) => !added.has(runner.config.id)), ...result.runners];
@@ -191,10 +193,13 @@ export function useRunners() {
     (groupId: string, count: number): Promise<ScaleGroupResponse> =>
       runPending(groupId, async () => {
         const result = await api.scaleGroup(groupId, count);
+        refreshGeneration.current += 1;
         const removed = new Set(result.removed);
         const added = new Set(result.added.map((runner) => runner.config.id));
         setRunners((previous) => [
-          ...previous.filter((runner) => !removed.has(runner.config.id) && !added.has(runner.config.id)),
+          ...previous.filter(
+            (runner) => !removed.has(runner.config.id) && !added.has(runner.config.id),
+          ),
           ...result.added,
         ]);
         void refresh();
