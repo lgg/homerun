@@ -168,6 +168,7 @@ export function RunnerGroupRow({
                 <div className="actions-dots" style={{ marginLeft: "auto" }} ref={menuRef}>
                   <button
                     className="icon-btn"
+                    aria-label="Group actions"
                     onClick={() => setMenuOpen((v) => !v)}
                     disabled={loading}
                   >
@@ -175,6 +176,15 @@ export function RunnerGroupRow({
                   </button>
                   {menuOpen && (
                     <div className="actions-dropdown">
+                      <button
+                        className="actions-dropdown-item"
+                        onClick={() => {
+                          setShowResize(true);
+                          setMenuOpen(false);
+                        }}
+                      >
+                        Resize
+                      </button>
                       {hasStopped && (
                         <button
                           className="actions-dropdown-item"

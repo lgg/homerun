@@ -1572,25 +1572,26 @@ impl RunnerManager {
                 }
 
                 let token = self.auth_token.read().await.clone();
-                let delete_result = if let Some(token) = token {
-                    self.full_delete(&runner.config.id, &token).await
-                } else {
-                    self.delete(&runner.config.id).await
-                };
-                if let Err(e) = delete_result {
-                    tracing::error!(
-                        "Failed to delete runner {} during scale-down: {e}",
-                        runner.config.id
-                    );
-                    continue;
+                match self
+                    .delete_idle_for_scale(&runner.config.id, token.as_deref())
+                    .await
+                {
+                    Ok(true) => {
+                        removed.push(runner.config.id.clone());
+                        removed_count += 1;
+                    }
+                    Ok(false) => skipped_busy.push(runner.config.id.clone()),
+                    Err(e) => {
+                        tracing::error!(
+                            "Failed to delete runner {} during scale-down: {e}",
+                            runner.config.id
+                        );
+                    }
                 }
-                removed.push(runner.config.id.clone());
-                removed_count += 1;
             }
         }
 
-        let actual_count =
-            (previous_count as i16 + added.len() as i16 - removed.len() as i16) as u8;
+        let actual_count = self.list_by_group(group_id).await.len() as u8;
 
         Ok(types::ScaleGroupResponse {
             group_id: group_id.to_string(),
@@ -1601,6 +1602,34 @@ impl RunnerManager {
             removed,
             skipped_busy,
         })
+    }
+
+    /// Reserve deletion and check again after any pending start/update finishes.
+    /// Scaling must not intentionally interrupt a runner that is executing a job.
+    async fn delete_idle_for_scale(&self, id: &str, token: Option<&str>) -> Result<bool> {
+        self.begin_delete_operation(id).await?;
+        let result = async {
+            self.wait_for_mutations_to_finish(id).await?;
+            let runner = self
+                .get(id)
+                .await
+                .ok_or_else(|| anyhow::anyhow!("Runner not found"))?;
+            if matches!(
+                runner.state,
+                RunnerState::Busy | RunnerState::Stopping | RunnerState::Deleting
+            ) {
+                return Ok(false);
+            }
+            if let Some(token) = token {
+                self.full_delete_reserved(id, token).await?;
+            } else {
+                self.delete_reserved(id).await?;
+            }
+            Ok(true)
+        }
+        .await;
+        self.finish_delete_operation(id).await;
+        result
     }
 
     pub async fn list(&self) -> Vec<RunnerInfo> {

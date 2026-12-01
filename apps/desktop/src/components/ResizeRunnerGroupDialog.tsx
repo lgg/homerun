@@ -30,7 +30,6 @@ export function ResizeRunnerGroupDialog({
 
   useEffect(() => {
     inputRef.current?.focus();
-    inputRef.current?.select();
   }, []);
 
   useEffect(() => {
@@ -129,7 +128,11 @@ export function ResizeRunnerGroupDialog({
             Remove {-delta} runner(s). Busy or unavailable runners will be skipped.
           </p>
         )}
-        {error && <div className="error-banner" role="alert">{error}</div>}
+        {error && (
+          <div className="error-banner" role="alert">
+            {error}
+          </div>
+        )}
         <div className="dialog-actions">
           <button type="button" className="btn" onClick={onClose} disabled={saving}>
             Cancel

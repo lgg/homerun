@@ -174,8 +174,8 @@ export function RunnerTable({
         const bRunner = b.kind === "group" ? b.groupRunners[0] : b.runner;
         const byActivity = compareRunnersByActivity(aRunner, bRunner);
         if (byActivity !== 0) return byActivity;
-        const aKey = a.kind === "group" ? a.groupKey : a.runner.config.name;
-        const bKey = b.kind === "group" ? b.groupKey : b.runner.config.name;
+        const aKey = aRunner.config.name;
+        const bKey = bRunner.config.name;
         return aKey.localeCompare(bKey, undefined, { numeric: true });
       });
     }
