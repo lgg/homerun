@@ -18,12 +18,15 @@ use crate::metrics::MetricsCollector;
 use crate::notifications::NotificationManager;
 use crate::runner::RunnerManager;
 
+type MetricsCache = Arc<tokio::sync::Mutex<Option<(std::time::Instant, serde_json::Value)>>>;
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<RwLock<Config>>,
     pub auth: AuthManager,
     pub runner_manager: RunnerManager,
     pub metrics: Arc<MetricsCollector>,
+    pub metrics_cache: MetricsCache,
     pub notifications: Arc<NotificationManager>,
     pub daemon_logs: DaemonLogState,
     pub scan_state: crate::api::scanner::ScanState,
@@ -45,6 +48,7 @@ impl AppState {
             auth,
             runner_manager,
             metrics: Arc::new(MetricsCollector::new()),
+            metrics_cache: Arc::new(tokio::sync::Mutex::new(None)),
             notifications,
             daemon_logs,
             scan_state: crate::api::scanner::ScanState::new(),

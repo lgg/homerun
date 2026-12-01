@@ -165,6 +165,26 @@ describe("useRunners", () => {
     expect(created).toEqual(newRunner);
   });
 
+  it("does not make creation wait for an outstanding list request", async () => {
+    let finishList!: (runners: typeof mockRunners) => void;
+    vi.mocked(api.listRunners).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishList = resolve;
+        }),
+    );
+    const newRunner = makeRunner({ name: "independent-runner" });
+    vi.mocked(api.createRunner).mockResolvedValue(newRunner);
+    const { result } = renderHook(() => useRunners());
+    await act(async () => {
+      expect(await result.current.createRunner({ repo_full_name: "org/repo" })).toEqual(newRunner);
+    });
+    expect(result.current.runners).toContainEqual(newRunner);
+    await act(async () => {
+      finishList(mockRunners);
+    });
+  });
+
   it("createBatch calls api.createBatch and refreshes", async () => {
     const batchResult = { group_id: "g1", runners: [], errors: [] };
     vi.mocked(api.createBatch).mockResolvedValue(batchResult);

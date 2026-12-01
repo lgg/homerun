@@ -47,19 +47,26 @@ pub async fn find_runner_pids(dir_str: &str) -> Vec<u32> {
 pub async fn find_runner_pids(dir_str: &str) -> Vec<u32> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
-
     let dir_lower = dir_str.to_lowercase();
-    sys.processes()
-        .iter()
-        .filter(|(_pid, proc)| {
-            proc.cmd()
-                .iter()
-                .any(|arg| arg.to_string_lossy().to_lowercase().contains(&dir_lower))
-        })
-        .map(|(pid, _)| pid.as_u32())
-        .collect()
+    tokio::task::spawn_blocking(move || {
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always),
+        );
+        sys.processes()
+            .iter()
+            .filter(|(_pid, proc)| {
+                proc.cmd()
+                    .iter()
+                    .any(|arg| arg.to_string_lossy().to_lowercase().contains(&dir_lower))
+            })
+            .map(|(pid, _)| pid.as_u32())
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[cfg(unix)]
@@ -95,18 +102,26 @@ pub async fn find_runner_pid(runner_dir: &Path) -> Option<u32> {
     let run = run_script();
     let dir_str = runner_dir.to_string_lossy().to_lowercase();
 
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
-
-    sys.processes()
-        .iter()
-        .find(|(_pid, proc)| {
-            proc.cmd().iter().any(|arg| {
-                let arg_lower = arg.to_string_lossy().to_lowercase();
-                arg_lower.contains(&dir_str) && arg_lower.contains(&run)
+    tokio::task::spawn_blocking(move || {
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always),
+        );
+        sys.processes()
+            .iter()
+            .find(|(_pid, proc)| {
+                proc.cmd().iter().any(|arg| {
+                    let arg_lower = arg.to_string_lossy().to_lowercase();
+                    arg_lower.contains(&dir_str) && arg_lower.contains(&run)
+                })
             })
-        })
-        .map(|(pid, _)| pid.as_u32())
+            .map(|(pid, _)| pid.as_u32())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 // ── Kill orphaned processes ──────────────────────────────────────────

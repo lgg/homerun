@@ -52,10 +52,11 @@ HomeRun runs on **macOS**, **Windows**, and **Linux**. Login startup is built in
 - **One-click runner setup** — no shell scripts, no copy-pasting tokens
 - **Device Flow authentication** — log in with your GitHub account via browser; no PAT required
 - **Batch runner creation** — spin up multiple runners for the same repo in one step with live progress
+- **Resize runner groups** — change an existing App, Service, or Container group to 1–10 runners without recreating the group; busy runners are skipped during scale-down
 - **Unified dashboard** — monitor all runners across all repos in one place
 - **Live log streaming** — tail runner output in real time from the runner detail view
 - **Job tracking** — current job progress with step-by-step status, estimated completion, and full job history per runner
-- **Runner metrics** — CPU/RAM polling with WebSocket lifecycle events for immediate dashboard refresh
+- **Runner metrics** — shared CPU/RAM snapshots, incremental diagnostic log polling, and WebSocket lifecycle events for immediate dashboard refresh
 - **Three execution modes** — app-managed, persistent native (reattached after daemon crashes), or Docker container
 - **Auto-restart** — crashed runners recover automatically (up to 3 attempts)
 - **Smart repo discovery** — scan local workspace directories or your GitHub account for repos that use self-hosted runners
@@ -63,6 +64,8 @@ HomeRun runs on **macOS**, **Windows**, and **Linux**. Login startup is built in
 - **CLI mode** — scriptable `homerun --no-tui` commands with colored output for automation
 - **Cross-platform** — macOS (launchd), Windows (Registry Run + named-pipe IPC), and Linux; desktop notifications use the Tauri notification API
 - **Pre-commit hooks** — enforces `cargo fmt`, `cargo clippy`, conventional commits, and Prettier on every commit
+
+In the desktop **Runners** dashboard, choose **Resize** on a group row, enter the desired total runner count (1–10), and select **Apply**. New members inherit the group’s mode, labels, name prefix, and container settings, and start automatically. If a reduction cannot finish because runners are busy or unavailable, the dialog reports the actual count; retry after they become available. Separately created groups for the same repository are managed individually.
 
 ## Architecture
 

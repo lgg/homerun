@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde::Serialize;
 use sysinfo::{Disks, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
@@ -64,12 +64,14 @@ pub struct ChildProcessInfo {
 
 pub struct MetricsCollector {
     system: std::sync::Mutex<System>,
+    children: std::sync::Mutex<HashMap<Pid, Vec<Pid>>>,
 }
 
 impl MetricsCollector {
     pub fn new() -> Self {
         Self {
             system: std::sync::Mutex::new(System::new()),
+            children: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -106,30 +108,33 @@ impl MetricsCollector {
             true,
             ProcessRefreshKind::nothing().with_cpu().with_memory(),
         );
+        let mut children = self.children.lock().unwrap();
+        children.clear();
+        for (pid, process) in sys.processes() {
+            if let Some(parent) = process.parent() {
+                children.entry(parent).or_default().push(*pid);
+            }
+        }
     }
 
     /// Collect metrics for a runner by aggregating its process tree.
     /// Call `refresh_processes()` once before calling this for each runner.
     pub fn runner_metrics(&self, pid: u32) -> Option<RunnerMetrics> {
         let sys = self.system.lock().unwrap();
-        Self::runner_metrics_with_sys(&sys, pid)
+        let children = self.children.lock().unwrap();
+        Self::runner_metrics_with_sys(&sys, &children, pid)
     }
 
     /// Internal: collect runner metrics using an already-locked System reference.
-    fn runner_metrics_with_sys(sys: &System, pid: u32) -> Option<RunnerMetrics> {
+    fn runner_metrics_with_sys(
+        sys: &System,
+        children: &HashMap<Pid, Vec<Pid>>,
+        pid: u32,
+    ) -> Option<RunnerMetrics> {
         let root_pid = Pid::from_u32(pid);
 
         // Check the root process exists
         sys.process(root_pid)?;
-
-        // Build a parent→children index in one pass
-        let mut children: std::collections::HashMap<Pid, Vec<Pid>> =
-            std::collections::HashMap::new();
-        for (pid, process) in sys.processes() {
-            if let Some(parent) = process.parent() {
-                children.entry(parent).or_default().push(*pid);
-            }
-        }
 
         // BFS from root_pid to collect all PIDs in the tree
         let mut tree_pids = HashSet::new();
@@ -170,6 +175,7 @@ impl MetricsCollector {
         runners: &[(String, String, Option<u32>)], // (runner_id, runner_name, pid)
     ) -> DaemonMetrics {
         let sys = self.system.lock().unwrap();
+        let children = self.children.lock().unwrap();
         let pid = Pid::from_u32(daemon_pid);
 
         let (cpu_percent, memory_bytes) = sys
@@ -181,7 +187,7 @@ impl MetricsCollector {
             .iter()
             .filter_map(|(id, name, runner_pid)| {
                 runner_pid.and_then(|rpid| {
-                    Self::runner_metrics_with_sys(&sys, rpid).map(|m| ChildProcessInfo {
+                    Self::runner_metrics_with_sys(&sys, &children, rpid).map(|m| ChildProcessInfo {
                         pid: rpid,
                         runner_id: id.clone(),
                         runner_name: name.clone(),

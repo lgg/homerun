@@ -1,10 +1,10 @@
 import { useState, useRef, useEffect } from "react";
-import type { RunnerInfo } from "../api/types";
+import type { RunnerInfo, ScaleGroupResponse } from "../api/types";
+import { ResizeRunnerGroupDialog } from "./ResizeRunnerGroupDialog";
 import { ConfirmDialog } from "./ConfirmDialog";
 
 interface RunnerGroupRowProps {
   groupId: string;
-  groupIds?: string[];
   runners: RunnerInfo[];
   expanded: boolean;
   onToggle: () => void;
@@ -12,14 +12,13 @@ interface RunnerGroupRowProps {
   onStopGroup: (groupId: string) => void;
   onRestartGroup: (groupId: string) => void;
   onDeleteGroup: (groupId: string) => void;
-  onScaleGroup: (groupId: string, count: number) => void;
+  onScaleGroup: (groupId: string, count: number) => Promise<ScaleGroupResponse>;
   loading?: boolean;
   readOnly?: boolean;
 }
 
 export function RunnerGroupRow({
   groupId,
-  groupIds,
   runners,
   expanded,
   onToggle,
@@ -32,18 +31,19 @@ export function RunnerGroupRow({
   readOnly = false,
 }: RunnerGroupRowProps) {
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [showResize, setShowResize] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
 
-  const namePrefix = runners[0]?.config.name.replace(/-\d+$/, "") ?? "group";
+  const template = [...runners].sort((a, b) => a.config.name.localeCompare(b.config.name))[0];
+  const namePrefix = template?.config.name.replace(/-\d+$/, "") ?? "group";
+  const mode = template?.config.mode ?? "app";
+  const modeLabel = mode === "service" ? "Service" : mode === "container" ? "Container" : "App";
   const repo = runners[0] ? `${runners[0].config.repo_owner}/${runners[0].config.repo_name}` : "";
-  const allGroupIds = groupIds ?? [groupId];
-  const forEachGroup = (fn: (gid: string) => void) => allGroupIds.forEach(fn);
 
   const activeCount = runners.filter((r) => r.state === "online" || r.state === "busy").length;
   const hasRunning = activeCount > 0;
   const hasStopped = runners.some((r) => r.state === "offline" || r.state === "error");
-  const scaleGroupCount = runners.filter((r) => r.config.group_id === allGroupIds[0]).length;
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -92,7 +92,7 @@ export function RunnerGroupRow({
                 paddingLeft: 14,
               }}
             >
-              {repo}
+              {repo} · {modeLabel}
             </div>
           </div>
           <div className="runner-col-status">
@@ -114,13 +114,22 @@ export function RunnerGroupRow({
           <div className="runner-col-actions" onClick={(e) => e.stopPropagation()}>
             {!readOnly && (
               <>
+                <button
+                  className="btn"
+                  style={{ flexShrink: 0, padding: "4px 8px", fontSize: 12 }}
+                  onClick={() => setShowResize(true)}
+                  title="Change runner count"
+                  disabled={loading}
+                >
+                  Resize
+                </button>
                 {/* Inline buttons — hidden on small screens */}
                 <div className="runner-actions-bar actions-inline" style={{ marginLeft: "auto" }}>
                   {loading && <Spinner />}
                   {hasStopped && (
                     <button
                       className="icon-btn"
-                      onClick={() => forEachGroup(onStartGroup)}
+                      onClick={() => onStartGroup(groupId)}
                       title="Start all"
                       disabled={loading}
                     >
@@ -130,7 +139,7 @@ export function RunnerGroupRow({
                   {hasRunning && (
                     <button
                       className="icon-btn"
-                      onClick={() => forEachGroup(onStopGroup)}
+                      onClick={() => onStopGroup(groupId)}
                       title="Stop all"
                       disabled={loading}
                     >
@@ -139,27 +148,11 @@ export function RunnerGroupRow({
                   )}
                   <button
                     className="icon-btn"
-                    onClick={() => forEachGroup(onRestartGroup)}
+                    onClick={() => onRestartGroup(groupId)}
                     title="Restart all"
                     disabled={loading}
                   >
                     ↻
-                  </button>
-                  <button
-                    className="icon-btn"
-                    onClick={() => onScaleGroup(allGroupIds[0], scaleGroupCount + 1)}
-                    title="Scale up"
-                    disabled={loading || scaleGroupCount >= 10}
-                  >
-                    ▲
-                  </button>
-                  <button
-                    className="icon-btn"
-                    onClick={() => onScaleGroup(allGroupIds[0], scaleGroupCount - 1)}
-                    title="Scale down"
-                    disabled={loading || scaleGroupCount <= 1}
-                  >
-                    ▼
                   </button>
                   <button
                     className="icon-btn icon-btn-danger"
@@ -175,6 +168,7 @@ export function RunnerGroupRow({
                 <div className="actions-dots" style={{ marginLeft: "auto" }} ref={menuRef}>
                   <button
                     className="icon-btn"
+                    aria-label="Group actions"
                     onClick={() => setMenuOpen((v) => !v)}
                     disabled={loading}
                   >
@@ -182,11 +176,20 @@ export function RunnerGroupRow({
                   </button>
                   {menuOpen && (
                     <div className="actions-dropdown">
+                      <button
+                        className="actions-dropdown-item"
+                        onClick={() => {
+                          setShowResize(true);
+                          setMenuOpen(false);
+                        }}
+                      >
+                        Resize
+                      </button>
                       {hasStopped && (
                         <button
                           className="actions-dropdown-item"
                           onClick={() => {
-                            forEachGroup(onStartGroup);
+                            onStartGroup(groupId);
                             setMenuOpen(false);
                           }}
                         >
@@ -197,7 +200,7 @@ export function RunnerGroupRow({
                         <button
                           className="actions-dropdown-item"
                           onClick={() => {
-                            forEachGroup(onStopGroup);
+                            onStopGroup(groupId);
                             setMenuOpen(false);
                           }}
                         >
@@ -207,31 +210,11 @@ export function RunnerGroupRow({
                       <button
                         className="actions-dropdown-item"
                         onClick={() => {
-                          forEachGroup(onRestartGroup);
+                          onRestartGroup(groupId);
                           setMenuOpen(false);
                         }}
                       >
                         ↻ Restart All
-                      </button>
-                      <button
-                        className="actions-dropdown-item"
-                        onClick={() => {
-                          onScaleGroup(allGroupIds[0], scaleGroupCount + 1);
-                          setMenuOpen(false);
-                        }}
-                        disabled={scaleGroupCount >= 10}
-                      >
-                        ▲ Scale Up
-                      </button>
-                      <button
-                        className="actions-dropdown-item"
-                        onClick={() => {
-                          onScaleGroup(allGroupIds[0], scaleGroupCount - 1);
-                          setMenuOpen(false);
-                        }}
-                        disabled={scaleGroupCount <= 1}
-                      >
-                        ▼ Scale Down
                       </button>
                       <button
                         className="actions-dropdown-item actions-dropdown-item-danger"
@@ -250,6 +233,17 @@ export function RunnerGroupRow({
           </div>
         </div>
       </div>
+      {showResize && (
+        <ResizeRunnerGroupDialog
+          groupId={groupId}
+          name={namePrefix}
+          repository={repo}
+          mode={modeLabel}
+          currentCount={runners.length}
+          onScale={onScaleGroup}
+          onClose={() => setShowResize(false)}
+        />
+      )}
       {confirmDelete && (
         <ConfirmDialog
           title="Delete Group"
@@ -257,7 +251,7 @@ export function RunnerGroupRow({
           confirmLabel="Delete All"
           danger
           onConfirm={() => {
-            forEachGroup(onDeleteGroup);
+            onDeleteGroup(groupId);
             setConfirmDelete(false);
           }}
           onCancel={() => setConfirmDelete(false)}

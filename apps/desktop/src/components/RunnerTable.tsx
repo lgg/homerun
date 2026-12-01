@@ -1,6 +1,6 @@
 import { Fragment, useState, useMemo, useEffect } from "react";
 import { useNavigate } from "react-router";
-import type { RunnerInfo } from "../api/types";
+import type { RunnerInfo, ScaleGroupResponse } from "../api/types";
 import { StatusBadge } from "./StatusBadge";
 import { RunnerActions } from "./RunnerActions";
 import { RunnerGroupRow } from "./RunnerGroupRow";
@@ -24,7 +24,7 @@ interface RunnerTableProps {
   onStopGroup: (groupId: string) => void;
   onRestartGroup: (groupId: string) => void;
   onDeleteGroup: (groupId: string) => void;
-  onScaleGroup: (groupId: string, count: number) => void;
+  onScaleGroup: (groupId: string, count: number) => Promise<ScaleGroupResponse>;
   metrics?: Map<string, number>;
   forceExpandedGroups?: Set<string>;
   pendingActions?: Set<string>;
@@ -142,14 +142,12 @@ export function RunnerTable({
     const orderRunners = (items: RunnerInfo[]) =>
       items.sort(sortByActivity ? compareRunnersByActivity : byName);
 
-    // Group by name prefix + repo (merges runners from separate batch creates)
+    // A group action must address the same actual group that is shown in the row.
     const mergedMap = new Map<string, RunnerInfo[]>();
     const solo: RunnerInfo[] = [];
     for (const runner of runners) {
       if (runner.config.group_id) {
-        const prefix = runner.config.name.replace(/-\d+$/, "");
-        const repo = `${runner.config.repo_owner}/${runner.config.repo_name}`;
-        const key = `${prefix}::${repo}`;
+        const key = runner.config.group_id;
         const existing = mergedMap.get(key) ?? [];
         existing.push(runner);
         mergedMap.set(key, existing);
@@ -176,8 +174,8 @@ export function RunnerTable({
         const bRunner = b.kind === "group" ? b.groupRunners[0] : b.runner;
         const byActivity = compareRunnersByActivity(aRunner, bRunner);
         if (byActivity !== 0) return byActivity;
-        const aKey = a.kind === "group" ? a.groupKey : a.runner.config.name;
-        const bKey = b.kind === "group" ? b.groupKey : b.runner.config.name;
+        const aKey = aRunner.config.name;
+        const bKey = bRunner.config.name;
         return aKey.localeCompare(bKey, undefined, { numeric: true });
       });
     }
@@ -219,17 +217,13 @@ export function RunnerTable({
 
         const { groupKey, groupRunners } = entry;
         const isExpanded = effectiveExpanded.has(groupKey);
-        const groupIds = [
-          ...new Set(groupRunners.map((r) => r.config.group_id).filter(Boolean)),
-        ] as string[];
-        const firstGroupId = groupIds[0] ?? groupKey;
         const isLoading =
-          pendingActions?.has(groupKey) || groupIds.some((gid) => pendingActions?.has(gid));
+          pendingActions?.has(groupKey) ||
+          groupRunners.some((runner) => pendingActions?.has(runner.config.id));
         return (
           <Fragment key={`group-${groupKey}`}>
             <RunnerGroupRow
-              groupId={firstGroupId}
-              groupIds={groupIds}
+              groupId={groupKey}
               runners={groupRunners}
               expanded={isExpanded}
               onToggle={() => toggleGroup(groupKey)}
@@ -244,8 +238,7 @@ export function RunnerTable({
             {isExpanded &&
               groupRunners.map((runner) => {
                 const rowLoading =
-                  pendingActions?.has(runner.config.id) ||
-                  groupIds.some((gid) => pendingActions?.has(gid));
+                  pendingActions?.has(runner.config.id) || pendingActions?.has(groupKey);
                 return (
                   <RunnerRow
                     key={runner.config.id}

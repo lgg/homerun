@@ -1,5 +1,5 @@
-import { describe, it, expect } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { describe, it, expect, vi } from "vitest";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { RunnerTable } from "./RunnerTable";
 import { makeRunner } from "../test/factories";
@@ -17,7 +17,7 @@ function renderTable(props: Partial<Parameters<typeof RunnerTable>[0]> = {}) {
     onStopGroup: noop,
     onRestartGroup: noop,
     onDeleteGroup: noop,
-    onScaleGroup: noop,
+    onScaleGroup: vi.fn(),
     ...props,
   };
   return render(
@@ -49,7 +49,7 @@ describe("RunnerTable", () => {
     expect(names.indexOf("a-runner")).toBeLessThan(names.indexOf("z-runner"));
   });
 
-  it("groups runners with group_id by name prefix and repo", () => {
+  it("groups runners with the same group_id", () => {
     const runners = [
       makeRunner({
         name: "batch-1",
@@ -150,6 +150,79 @@ describe("RunnerTable", () => {
       ],
     });
     expect(screen.getByTitle("Service runner")).toBeInTheDocument();
+  });
+
+  it.each(["app", "service", "container"])("resizes a %s group to an exact total", async (mode) => {
+    const runners = Array.from({ length: 5 }, (_, i) => {
+      const runner = makeRunner({ name: `custom-${i + 1}` });
+      return { ...runner, config: { ...runner.config, mode, group_id: "resize-group" } };
+    });
+    const onScaleGroup = vi.fn().mockResolvedValue({
+      group_id: "resize-group",
+      previous_count: 5,
+      target_count: 10,
+      actual_count: 10,
+      added: [],
+      removed: [],
+      skipped_busy: [],
+    });
+    renderTable({ runners, onScaleGroup });
+    fireEvent.click(screen.getByRole("button", { name: "Resize" }));
+    const input = screen.getByRole("spinbutton");
+    expect(input).toHaveValue(5);
+    fireEvent.change(input, { target: { value: "10" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    expect(onScaleGroup).toHaveBeenCalledWith("resize-group", 10);
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  });
+
+  it("keeps distinct groups separate and reports incomplete reductions", async () => {
+    const runners = ["same-1", "same-2", "same-3"].map((name, i) => {
+      const runner = makeRunner({ name });
+      return {
+        ...runner,
+        config: { ...runner.config, group_id: i === 2 ? "other" : "selected" },
+      };
+    });
+    const onScaleGroup = vi.fn().mockResolvedValue({
+      group_id: "selected",
+      previous_count: 2,
+      target_count: 1,
+      actual_count: 2,
+      added: [],
+      removed: [],
+      skipped_busy: ["same-2"],
+    });
+    renderTable({ runners, onScaleGroup });
+    const resizeButtons = screen.getAllByRole("button", { name: "Resize" });
+    expect(resizeButtons).toHaveLength(2);
+    fireEvent.click(resizeButtons[0]);
+    expect(screen.getByRole("spinbutton")).toHaveValue(2);
+    fireEvent.click(screen.getByRole("button", { name: "Decrease target count" }));
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    expect(onScaleGroup).toHaveBeenCalledWith("selected", 1);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Reached 2 of 1 runners");
+  });
+
+  it("validates the requested count and leaves errors visible", async () => {
+    const runner = makeRunner({ name: "custom-1" });
+    const onScaleGroup = vi.fn().mockRejectedValue(new Error("Registration failed"));
+    renderTable({
+      runners: [{ ...runner, config: { ...runner.config, group_id: "validation-group" } }],
+      onScaleGroup,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Resize" }));
+    const input = screen.getByRole("spinbutton");
+    const apply = screen.getByRole("button", { name: "Apply" });
+    expect(apply).toBeDisabled();
+    fireEvent.change(input, { target: { value: "11" } });
+    expect(apply).toBeDisabled();
+    fireEvent.change(input, { target: { value: "0" } });
+    expect(apply).toBeDisabled();
+    fireEvent.change(input, { target: { value: "2" } });
+    fireEvent.click(apply);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Registration failed");
+    expect(apply).toBeEnabled();
   });
 
   it("applies loading state for pending actions", () => {

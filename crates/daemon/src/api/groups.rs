@@ -349,6 +349,7 @@ pub async fn scale_group(
         ));
     }
 
+    let _scale_guard = state.runner_manager.group_scale_lock.lock().await;
     let existing = state.runner_manager.list_by_group(&group_id).await;
     if existing.is_empty() {
         return Err((
@@ -744,6 +745,115 @@ mod tests {
         assert_eq!(resp["previous_count"].as_u64().unwrap(), 2);
         assert_eq!(resp["actual_count"].as_u64().unwrap(), 4);
         assert_eq!(resp["added"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_scale_up_preserves_custom_group_in_all_modes() {
+        use crate::runner::types::{ContainerConfig, RunnerMode};
+
+        for mode in [RunnerMode::App, RunnerMode::Service, RunnerMode::Container] {
+            let state = AppState::new_test_authenticated();
+            let group_id = "custom-group";
+            let container = (mode == RunnerMode::Container).then(|| ContainerConfig {
+                image: "ubuntu:24.04".to_string(),
+                extra_env: vec![("TEST_MODE".to_string(), "yes".to_string())],
+            });
+            for number in 1..=5 {
+                state
+                    .runner_manager
+                    .create(
+                        "owner/repo",
+                        Some(format!("custom-{number}")),
+                        Some(vec!["custom-label".to_string()]),
+                        Some(mode.clone()),
+                        Some(group_id.to_string()),
+                        container.clone(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            // An existing runner in another batch must not be overwritten.
+            state
+                .runner_manager
+                .create(
+                    "owner/repo",
+                    Some("custom-6".to_string()),
+                    None,
+                    Some(mode.clone()),
+                    Some("other-group".to_string()),
+                    container.clone(),
+                )
+                .await
+                .unwrap();
+
+            let response = state
+                .runner_manager
+                .scale_group(group_id, 10)
+                .await
+                .unwrap();
+            assert_eq!(response.actual_count, 10);
+            assert_eq!(response.added.len(), 5);
+            for (index, runner) in response.added.iter().enumerate() {
+                assert_eq!(runner.config.name, format!("custom-{}", index + 7));
+                assert_eq!(runner.config.mode, mode);
+                assert_eq!(runner.config.container, container);
+                assert_eq!(runner.config.group_id.as_deref(), Some(group_id));
+                assert!(runner.config.labels.contains(&"custom-label".to_string()));
+            }
+            assert_eq!(state.runner_manager.list_by_group(group_id).await.len(), 10);
+            assert_eq!(
+                state
+                    .runner_manager
+                    .list_by_group("other-group")
+                    .await
+                    .len(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_scale_down_leaves_busy_runners_in_place() {
+        let state = AppState::new_test();
+        let group_id = "busy-group";
+        for number in 1..=3 {
+            let runner = state
+                .runner_manager
+                .create(
+                    "owner/repo",
+                    Some(format!("custom-{number}")),
+                    None,
+                    None,
+                    Some(group_id.to_string()),
+                    None,
+                )
+                .await
+                .unwrap();
+            if number > 1 {
+                for status in [
+                    RunnerState::Registering,
+                    RunnerState::Online,
+                    RunnerState::Busy,
+                ] {
+                    state
+                        .runner_manager
+                        .update_state(&runner.config.id, status)
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+
+        let response = state.runner_manager.scale_group(group_id, 1).await.unwrap();
+        assert_eq!(response.actual_count, 2);
+        assert_eq!(response.removed.len(), 1);
+        assert_eq!(response.skipped_busy.len(), 2);
+        assert!(state
+            .runner_manager
+            .list_by_group(group_id)
+            .await
+            .iter()
+            .all(|runner| runner.state == RunnerState::Busy));
     }
 
     #[tokio::test]

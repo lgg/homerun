@@ -1,6 +1,7 @@
 pub mod binary;
 pub mod docker;
 pub mod history;
+mod log_tail;
 pub mod process;
 pub mod state;
 pub mod step_log_cache;
@@ -125,6 +126,8 @@ pub struct RunnerManager {
     /// Serialize persistence writes. Multiple async lifecycle tasks can request
     /// a save concurrently, and unsynchronized writes can truncate runners.json.
     persistence_lock: Arc<Mutex<()>>,
+    /// Serialize group resizing requests across desktop and CLI clients.
+    pub(crate) group_scale_lock: Arc<Mutex<()>>,
     auth_manager: Option<AuthManager>,
     step_watcher: WorkerLogWatcher,
     pub step_log_cache: step_log_cache::StepLogCache,
@@ -210,6 +213,7 @@ impl RunnerManager {
             lifecycle_operations: Arc::new(Mutex::new(LifecycleOperations::default())),
             update_lock: Arc::new(Mutex::new(())),
             persistence_lock: Arc::new(Mutex::new(())),
+            group_scale_lock: Arc::new(Mutex::new(())),
             auth_manager: None,
             step_watcher: WorkerLogWatcher::new(),
             step_log_cache: step_log_cache::StepLogCache::new(),
@@ -463,6 +467,10 @@ impl RunnerManager {
         } else {
             *counter = num;
         }
+        while existing_nums.contains(&num) {
+            num += 1;
+        }
+        *counter = num;
         num
     }
 
@@ -765,6 +773,7 @@ impl RunnerManager {
                 let watcher_id = rid.clone();
                 let step_watcher = manager.step_watcher.clone();
                 let watcher_work_dir = work_dir.clone();
+                let watcher_exit = exit_tx.subscribe();
                 tokio::spawn(async move {
                     Self::tail_diag_logs(
                         watcher_manager,
@@ -772,6 +781,7 @@ impl RunnerManager {
                         &diag_dir,
                         &watcher_work_dir,
                         step_watcher,
+                        watcher_exit,
                     )
                     .await;
                 });
@@ -845,6 +855,7 @@ impl RunnerManager {
                     (false, false)
                 }
             };
+            manager.step_watcher.stop_watching(&rid).await;
             manager.processes.write().await.remove(&rid);
             if exists {
                 manager.emit_state_event(&rid, "offline");
@@ -866,15 +877,15 @@ impl RunnerManager {
     /// Runner.Listener.exe output doesn't flow through the piped cmd.exe
     /// stdout. It also runs for reattached (orphaned) runners on all platforms.
     ///
-    /// Uses synchronous file reads + offset tracking (like `WorkerLogWatcher`)
-    /// instead of async `BufReader::lines()`, which doesn't reliably pick up
-    /// data appended after EOF on regular files.
+    /// Reads appended bytes from a bounded offset-based reader. Each watcher
+    /// is scoped to the lifetime of its runner process.
     async fn tail_diag_logs(
         manager: Self,
         runner_id: &str,
         diag_dir: &std::path::Path,
         work_dir: &std::path::Path,
         step_watcher: WorkerLogWatcher,
+        exited: watch::Receiver<bool>,
     ) {
         let mut current_log: Option<std::path::PathBuf> = None;
         let mut file_offset: u64 = 0;
@@ -884,12 +895,11 @@ impl RunnerManager {
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
-            // Check if runner still exists
-            {
-                let map = manager.runners.read().await;
-                if !map.contains_key(runner_id) {
-                    break;
-                }
+            if *exited.borrow() || exited.has_changed().is_err() {
+                break;
+            }
+            if !manager.runners.read().await.contains_key(runner_id) {
+                break;
             }
 
             // Find the latest Runner_*.log
@@ -923,21 +933,15 @@ impl RunnerManager {
                 current_log = Some(log_path.clone());
             }
 
-            // Read new content from offset
-            let content = match std::fs::read_to_string(&log_path) {
-                Ok(c) => c,
+            let new_text = match log_tail::read_appended(&log_path, &mut file_offset).await {
+                Ok(text) => text,
                 Err(_) => continue,
             };
 
-            let content_len = content.len() as u64;
-            if content_len <= file_offset {
-                continue; // No new data
-            }
-
-            let new_text = &content[file_offset as usize..];
-            file_offset = content_len;
-
             for line in new_text.lines() {
+                if *exited.borrow() || exited.has_changed().is_err() {
+                    return;
+                }
                 // Broadcast as a log entry for the runner process logs
                 if let Some(idx) = line.find("WRITE LINE: ") {
                     let stdout_line = &line[idx + "WRITE LINE: ".len()..];
@@ -972,6 +976,9 @@ impl RunnerManager {
                         {
                             let mut map = manager.runners.write().await;
                             if let Some(r) = map.get_mut(runner_id) {
+                                if r.state != RunnerState::Online {
+                                    continue;
+                                }
                                 r.state = RunnerState::Busy;
                                 r.current_job = Some(job_name.clone());
                                 r.job_started_at = Some(chrono::Utc::now());
@@ -979,7 +986,6 @@ impl RunnerManager {
                             }
                         }
                         manager.emit_state_event(runner_id, "busy");
-                        let _ = manager.save_to_disk().await;
                         step_watcher
                             .start_watching(runner_id, &job_name, work_dir)
                             .await;
@@ -996,6 +1002,15 @@ impl RunnerManager {
                         });
                     }
                     Some(JobEvent::Completed { succeeded, result }) => {
+                        let busy = manager
+                            .runners
+                            .read()
+                            .await
+                            .get(runner_id)
+                            .is_some_and(|r| r.state == RunnerState::Busy);
+                        if !busy {
+                            continue;
+                        }
                         // Capture steps before stopping the watcher
                         let steps = step_watcher
                             .get_steps(runner_id)
@@ -1039,6 +1054,7 @@ impl RunnerManager {
                                         r.job_context.as_ref().and_then(|c| c.job_id),
                                     )
                                 });
+                                drop(map);
                                 if let Some((owner, repo, runner_name, job_name, job_id)) = info {
                                     let token = manager.auth_token.read().await.clone();
                                     if let Some(token) = token {
@@ -1084,6 +1100,9 @@ impl RunnerManager {
                         let history_entry = {
                             let mut map = manager.runners.write().await;
                             if let Some(r) = map.get_mut(runner_id) {
+                                if r.state != RunnerState::Busy || r.current_job.is_none() {
+                                    continue;
+                                }
                                 let now = chrono::Utc::now();
                                 let started_at = r.job_started_at.unwrap_or(now);
                                 let duration_secs = (now - started_at).num_seconds().max(0) as u64;
@@ -1140,7 +1159,6 @@ impl RunnerManager {
                             manager.record_job_history(runner_id, entry).await;
                         }
                         manager.emit_state_event(runner_id, "online");
-                        let _ = manager.save_to_disk().await;
                     }
                     None => {}
                 }
@@ -1438,7 +1456,7 @@ impl RunnerManager {
     }
 
     pub async fn list_by_group(&self, group_id: &str) -> Vec<RunnerInfo> {
-        let runners_guard = self.runners.read().await;
+        let runners_guard = self.runners.read().await.clone();
         let history = self.job_history.read().await;
         runners_guard
             .values()
@@ -1474,12 +1492,47 @@ impl RunnerManager {
                 template.config.repo_owner, template.config.repo_name
             );
             let to_add = target_count - previous_count;
+            let prefix = template
+                .config
+                .name
+                .rsplit_once('-')
+                .filter(|(_, suffix)| suffix.parse::<u32>().is_ok())
+                .map(|(prefix, _)| prefix);
+            // Custom batch names must keep their prefix. Consider other groups in
+            // the repository and Docker's host-wide container naming constraints.
+            let mut occupied: HashSet<String> = self
+                .runners
+                .read()
+                .await
+                .values()
+                .filter(|runner| {
+                    (runner
+                        .config
+                        .repo_owner
+                        .eq_ignore_ascii_case(&template.config.repo_owner)
+                        && runner
+                            .config
+                            .repo_name
+                            .eq_ignore_ascii_case(&template.config.repo_name))
+                        || (runner.config.mode == RunnerMode::Container
+                            && template.config.mode == RunnerMode::Container)
+                })
+                .map(|runner| runner.config.name.to_ascii_lowercase())
+                .collect();
+            let mut number = 1u32;
 
             for _ in 0..to_add {
+                let name = prefix.map(|prefix| loop {
+                    let candidate = format!("{prefix}-{number}");
+                    number += 1;
+                    if occupied.insert(candidate.to_ascii_lowercase()) {
+                        break candidate;
+                    }
+                });
                 match self
                     .create_desired_running(
                         &repo_full_name,
-                        None,
+                        name,
                         Some(template.config.labels.clone()),
                         Some(template.config.mode.clone()),
                         Some(group_id.to_string()),
@@ -1522,8 +1575,11 @@ impl RunnerManager {
                 if removed_count >= to_remove {
                     break;
                 }
+                let Some(current) = self.get(&runner.config.id).await else {
+                    continue;
+                };
                 if matches!(
-                    runner.state,
+                    current.state,
                     RunnerState::Busy | RunnerState::Stopping | RunnerState::Deleting
                 ) {
                     // Keep the existing response field for backwards compatibility;
@@ -1533,25 +1589,26 @@ impl RunnerManager {
                 }
 
                 let token = self.auth_token.read().await.clone();
-                let delete_result = if let Some(token) = token {
-                    self.full_delete(&runner.config.id, &token).await
-                } else {
-                    self.delete(&runner.config.id).await
-                };
-                if let Err(e) = delete_result {
-                    tracing::error!(
-                        "Failed to delete runner {} during scale-down: {e}",
-                        runner.config.id
-                    );
-                    continue;
+                match self
+                    .delete_idle_for_scale(&runner.config.id, token.as_deref())
+                    .await
+                {
+                    Ok(true) => {
+                        removed.push(runner.config.id.clone());
+                        removed_count += 1;
+                    }
+                    Ok(false) => skipped_busy.push(runner.config.id.clone()),
+                    Err(e) => {
+                        tracing::error!(
+                            "Failed to delete runner {} during scale-down: {e}",
+                            runner.config.id
+                        );
+                    }
                 }
-                removed.push(runner.config.id.clone());
-                removed_count += 1;
             }
         }
 
-        let actual_count =
-            (previous_count as i16 + added.len() as i16 - removed.len() as i16) as u8;
+        let actual_count = self.list_by_group(group_id).await.len() as u8;
 
         Ok(types::ScaleGroupResponse {
             group_id: group_id.to_string(),
@@ -1564,14 +1621,55 @@ impl RunnerManager {
         })
     }
 
+    /// Reserve deletion and check again after any pending start/update finishes.
+    /// Scaling must not intentionally interrupt a runner that is executing a job.
+    async fn delete_idle_for_scale(&self, id: &str, token: Option<&str>) -> Result<bool> {
+        self.begin_delete_operation(id).await?;
+        let result = async {
+            self.wait_for_mutations_to_finish(id).await?;
+            let runner = self
+                .get(id)
+                .await
+                .ok_or_else(|| anyhow::anyhow!("Runner not found"))?;
+            if matches!(
+                runner.state,
+                RunnerState::Busy | RunnerState::Stopping | RunnerState::Deleting
+            ) {
+                return Ok(false);
+            }
+            if let Some(token) = token {
+                self.full_delete_reserved(id, token).await?;
+            } else {
+                self.delete_reserved(id).await?;
+            }
+            Ok(true)
+        }
+        .await;
+        self.finish_delete_operation(id).await;
+        result
+    }
+
     pub async fn list(&self) -> Vec<RunnerInfo> {
-        let runners_guard = self.runners.read().await;
+        let runners_guard = self.runners.read().await.clone();
         let history = self.job_history.read().await;
         runners_guard
             .values()
             .cloned()
             .map(Self::with_computed_uptime)
             .map(|info| Self::with_job_estimate(info, &history, &runners_guard))
+            .collect()
+    }
+
+    pub async fn runner_containers(&self) -> Vec<(String, String)> {
+        self.runners
+            .read()
+            .await
+            .values()
+            .filter_map(|r| {
+                r.container_id
+                    .as_ref()
+                    .map(|cid| (r.config.id.clone(), cid.clone()))
+            })
             .collect()
     }
 
@@ -1584,7 +1682,7 @@ impl RunnerManager {
     }
 
     pub async fn get(&self, id: &str) -> Option<RunnerInfo> {
-        let runners_guard = self.runners.read().await;
+        let runners_guard = self.runners.read().await.clone();
         let history = self.job_history.read().await;
         runners_guard
             .get(id)
@@ -2118,8 +2216,14 @@ impl RunnerManager {
                     .context("Failed to download runner binary")?
             };
 
-            copy_dir_recursive(&cached_runner_dir, &config.work_dir)
+            let work_dir = config.work_dir.clone();
+            static COPY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+            let permit = COPY_SLOTS.acquire().await?;
+            tokio::task::spawn_blocking(move || copy_dir_recursive(&cached_runner_dir, &work_dir))
+                .await
+                .context("Runner binary copy task failed")?
                 .context("Failed to copy runner binary to work dir")?;
+            drop(permit);
         } else {
             tracing::info!("Runner {} already configured, skipping binary download", id);
         }
@@ -2282,6 +2386,7 @@ impl RunnerManager {
 
         // 5c. Spawn log reader tasks
         if let Some(stdout) = stdout {
+            let parse_stdout_events = !cfg!(windows) || config.mode == RunnerMode::Container;
             let log_tx = self.log_tx.clone();
             let recent_logs = self.recent_logs.clone();
             let runners = self.runners.clone();
@@ -2312,6 +2417,9 @@ impl RunnerManager {
                             dq.pop_front();
                         }
                     }
+                    if !parse_stdout_events {
+                        continue;
+                    }
                     // Parse job events from stdout
                     // Lines look like: "2026-03-21 19:49:31Z: Running job: TypeScript (type check + build)"
                     match parse_job_event(&line) {
@@ -2319,6 +2427,9 @@ impl RunnerManager {
                             let work_dir = {
                                 let mut map = runners.write().await;
                                 if let Some(r) = map.get_mut(&rid) {
+                                    if r.state != RunnerState::Online {
+                                        continue;
+                                    }
                                     r.state = RunnerState::Busy;
                                     r.current_job = Some(job_name.clone());
                                     r.job_started_at = Some(chrono::Utc::now());
@@ -2347,6 +2458,14 @@ impl RunnerManager {
                             }
                         }
                         Some(JobEvent::Completed { succeeded, result }) => {
+                            let busy = runners
+                                .read()
+                                .await
+                                .get(&rid)
+                                .is_some_and(|r| r.state == RunnerState::Busy);
+                            if !busy {
+                                continue;
+                            }
                             let steps_data = step_watcher
                                 .get_steps(&rid)
                                 .await
@@ -2451,6 +2570,9 @@ impl RunnerManager {
                             let history_entry = {
                                 let mut map = runners.write().await;
                                 if let Some(r) = map.get_mut(&rid) {
+                                    if r.state != RunnerState::Busy || r.current_job.is_none() {
+                                        continue;
+                                    }
                                     let now = chrono::Utc::now();
                                     let started_at = r.job_started_at.unwrap_or(now);
                                     let duration_secs =
@@ -2523,11 +2645,8 @@ impl RunnerManager {
                                     .as_deref()
                                     .and_then(history::extract_run_id_from_url)
                                 {
-                                    let runner_name = {
-                                        let map = runners.read().await;
-                                        map.get(&rid).map(|r| r.config.name.clone())
-                                    };
-                                    if let Some(runner_name) = runner_name {
+                                    if !self_name.is_empty() {
+                                        let runner_name = self_name.clone();
                                         let attempt = types::RunAttempt {
                                             attempt: 0,
                                             succeeded: entry.succeeded,
@@ -2617,28 +2736,15 @@ impl RunnerManager {
         // (Runner.Listener.exe output doesn't flow through the piped cmd.exe stdout).
         // Spawn diag log tailing as the primary job-event detection mechanism.
         #[cfg(windows)]
-        {
+        if config.mode != RunnerMode::Container {
             let mgr = self.clone();
             let rid = id.to_string();
             let diag_dir = config.work_dir.join("_diag");
             let wd = config.work_dir.clone();
             let sw = self.step_watcher.clone();
+            let watcher_exit = exit_tx.subscribe();
             tokio::spawn(async move {
-                Self::tail_diag_logs(mgr, &rid, &diag_dir, &wd, sw).await;
-            });
-        }
-
-        // 5e. Spawn step-watcher polling task
-        {
-            let step_watcher = self.step_watcher.clone();
-            let rid = id.to_string();
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    if !step_watcher.poll(&rid).await {
-                        break;
-                    }
-                }
+                Self::tail_diag_logs(mgr, &rid, &diag_dir, &wd, sw, watcher_exit).await;
             });
         }
 
@@ -2752,6 +2858,7 @@ impl RunnerManager {
                     false
                 }
             };
+            manager.step_watcher.stop_watching(&runner_id).await;
             manager.processes.write().await.remove(&runner_id);
             manager.emit_state_event(&runner_id, "offline");
 
