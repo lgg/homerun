@@ -1506,8 +1506,14 @@ impl RunnerManager {
                 .await
                 .values()
                 .filter(|runner| {
-                    (runner.config.repo_owner.eq_ignore_ascii_case(&template.config.repo_owner)
-                        && runner.config.repo_name.eq_ignore_ascii_case(&template.config.repo_name))
+                    (runner
+                        .config
+                        .repo_owner
+                        .eq_ignore_ascii_case(&template.config.repo_owner)
+                        && runner
+                            .config
+                            .repo_name
+                            .eq_ignore_ascii_case(&template.config.repo_name))
                         || (runner.config.mode == RunnerMode::Container
                             && template.config.mode == RunnerMode::Container)
                 })

@@ -786,7 +786,11 @@ mod tests {
                 .await
                 .unwrap();
 
-            let response = state.runner_manager.scale_group(group_id, 10).await.unwrap();
+            let response = state
+                .runner_manager
+                .scale_group(group_id, 10)
+                .await
+                .unwrap();
             assert_eq!(response.actual_count, 10);
             assert_eq!(response.added.len(), 5);
             for (index, runner) in response.added.iter().enumerate() {
@@ -798,7 +802,11 @@ mod tests {
             }
             assert_eq!(state.runner_manager.list_by_group(group_id).await.len(), 10);
             assert_eq!(
-                state.runner_manager.list_by_group("other-group").await.len(),
+                state
+                    .runner_manager
+                    .list_by_group("other-group")
+                    .await
+                    .len(),
                 1
             );
         }
