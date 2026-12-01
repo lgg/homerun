@@ -3,6 +3,8 @@ name: Dependency refresh diagnostics
 on:
   push:
     branches: [maintenance/homerun-lock-refresh]
+  pull_request:
+    branches: [feat/runner-group-resize]
 
 permissions:
   contents: read
