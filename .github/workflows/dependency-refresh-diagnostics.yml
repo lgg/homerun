@@ -1,0 +1,24 @@
+name: Dependency refresh diagnostics
+
+on:
+  push:
+    branches: [maintenance/homerun-lock-refresh]
+
+permissions:
+  contents: read
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Resolve lockfile and formatter corrections
+        working-directory: apps/desktop
+        run: |
+          npm audit fix --package-lock-only --ignore-scripts || true
+          npx --yes prettier@3.9.5 --write src/components/ResizeRunnerGroupDialog.tsx src/components/RunnerGroupRow.tsx src/components/RunnerTable.tsx src/components/RunnerTable.test.tsx src/hooks/useRunners.ts src/hooks/useRunners.test.ts
+          git diff -- package.json package-lock.json src
+          npm audit --audit-level=high
