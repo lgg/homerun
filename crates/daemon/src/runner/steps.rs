@@ -79,7 +79,7 @@ pub fn parse_step_event(line: &str) -> Option<StepEvent> {
     if ts_end > line.len() {
         return None;
     }
-    let timestamp = parse_worker_timestamp(&line[ts_start..ts_end])?;
+    let timestamp = parse_worker_timestamp(line.get(ts_start..ts_end)?)?;
 
     // Match patterns
     if let Some(idx) = line.find("DisplayName='") {
@@ -189,7 +189,11 @@ impl WorkerLogWatcher {
             };
 
             let file_len = metadata.len();
-            if file_len <= state.file_offset {
+            if file_len < state.file_offset {
+                state.file_offset = 0;
+                state.steps.clear();
+            }
+            if file_len == state.file_offset {
                 // No new bytes — check if a newer log file appeared
                 if let Some(newer) = find_latest_worker_log(&state.work_dir) {
                     if newer != *log_path {
@@ -207,13 +211,10 @@ impl WorkerLogWatcher {
         }
 
         let log_path = state.log_path.as_ref().unwrap();
-        let Ok(content) = std::fs::read_to_string(log_path) else {
+        let Ok(new_text) = super::log_tail::read_appended(log_path, &mut state.file_offset).await
+        else {
             return true;
         };
-
-        // Read only the new portion of the file.
-        let new_bytes = &content.as_bytes()[state.file_offset as usize..];
-        let new_text = String::from_utf8_lossy(new_bytes);
 
         for line in new_text.lines() {
             if let Some(event) = parse_step_event(line) {
@@ -221,7 +222,6 @@ impl WorkerLogWatcher {
             }
         }
 
-        state.file_offset = content.len() as u64;
         true
     }
 

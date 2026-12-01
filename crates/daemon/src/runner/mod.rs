@@ -1,6 +1,7 @@
 pub mod binary;
 pub mod docker;
 pub mod history;
+mod log_tail;
 pub mod process;
 pub mod state;
 pub mod step_log_cache;
@@ -772,6 +773,7 @@ impl RunnerManager {
                 let watcher_id = rid.clone();
                 let step_watcher = manager.step_watcher.clone();
                 let watcher_work_dir = work_dir.clone();
+                let watcher_exit = exit_tx.subscribe();
                 tokio::spawn(async move {
                     Self::tail_diag_logs(
                         watcher_manager,
@@ -779,6 +781,7 @@ impl RunnerManager {
                         &diag_dir,
                         &watcher_work_dir,
                         step_watcher,
+                        watcher_exit,
                     )
                     .await;
                 });
@@ -852,6 +855,7 @@ impl RunnerManager {
                     (false, false)
                 }
             };
+            manager.step_watcher.stop_watching(&rid).await;
             manager.processes.write().await.remove(&rid);
             if exists {
                 manager.emit_state_event(&rid, "offline");
@@ -882,6 +886,7 @@ impl RunnerManager {
         diag_dir: &std::path::Path,
         work_dir: &std::path::Path,
         step_watcher: WorkerLogWatcher,
+        exited: watch::Receiver<bool>,
     ) {
         let mut current_log: Option<std::path::PathBuf> = None;
         let mut file_offset: u64 = 0;
@@ -891,12 +896,11 @@ impl RunnerManager {
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
-            // Check if runner still exists
-            {
-                let map = manager.runners.read().await;
-                if !map.contains_key(runner_id) {
-                    break;
-                }
+            if *exited.borrow() || exited.has_changed().is_err() {
+                break;
+            }
+            if !manager.runners.read().await.contains_key(runner_id) {
+                break;
             }
 
             // Find the latest Runner_*.log
@@ -930,19 +934,10 @@ impl RunnerManager {
                 current_log = Some(log_path.clone());
             }
 
-            // Read new content from offset
-            let content = match std::fs::read_to_string(&log_path) {
-                Ok(c) => c,
+            let new_text = match log_tail::read_appended(&log_path, &mut file_offset).await {
+                Ok(text) => text,
                 Err(_) => continue,
             };
-
-            let content_len = content.len() as u64;
-            if content_len <= file_offset {
-                continue; // No new data
-            }
-
-            let new_text = &content[file_offset as usize..];
-            file_offset = content_len;
 
             for line in new_text.lines() {
                 // Broadcast as a log entry for the runner process logs
@@ -986,7 +981,6 @@ impl RunnerManager {
                             }
                         }
                         manager.emit_state_event(runner_id, "busy");
-                        let _ = manager.save_to_disk().await;
                         step_watcher
                             .start_watching(runner_id, &job_name, work_dir)
                             .await;
@@ -1147,7 +1141,6 @@ impl RunnerManager {
                             manager.record_job_history(runner_id, entry).await;
                         }
                         manager.emit_state_event(runner_id, "online");
-                        let _ = manager.save_to_disk().await;
                     }
                     None => {}
                 }
@@ -2186,8 +2179,14 @@ impl RunnerManager {
                     .context("Failed to download runner binary")?
             };
 
-            copy_dir_recursive(&cached_runner_dir, &config.work_dir)
+            let work_dir = config.work_dir.clone();
+            static COPY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+            let permit = COPY_SLOTS.acquire().await?;
+            tokio::task::spawn_blocking(move || copy_dir_recursive(&cached_runner_dir, &work_dir))
+                .await
+                .context("Runner binary copy task failed")?
                 .context("Failed to copy runner binary to work dir")?;
+            drop(permit);
         } else {
             tracing::info!("Runner {} already configured, skipping binary download", id);
         }
@@ -2350,6 +2349,7 @@ impl RunnerManager {
 
         // 5c. Spawn log reader tasks
         if let Some(stdout) = stdout {
+            let parse_stdout_events = !cfg!(windows) || config.mode == RunnerMode::Container;
             let log_tx = self.log_tx.clone();
             let recent_logs = self.recent_logs.clone();
             let runners = self.runners.clone();
@@ -2379,6 +2379,9 @@ impl RunnerManager {
                         if dq.len() > RECENT_LOGS_MAX {
                             dq.pop_front();
                         }
+                    }
+                    if !parse_stdout_events {
+                        continue;
                     }
                     // Parse job events from stdout
                     // Lines look like: "2026-03-21 19:49:31Z: Running job: TypeScript (type check + build)"
@@ -2685,28 +2688,15 @@ impl RunnerManager {
         // (Runner.Listener.exe output doesn't flow through the piped cmd.exe stdout).
         // Spawn diag log tailing as the primary job-event detection mechanism.
         #[cfg(windows)]
-        {
+        if config.mode != RunnerMode::Container {
             let mgr = self.clone();
             let rid = id.to_string();
             let diag_dir = config.work_dir.join("_diag");
             let wd = config.work_dir.clone();
             let sw = self.step_watcher.clone();
+            let watcher_exit = exit_tx.subscribe();
             tokio::spawn(async move {
-                Self::tail_diag_logs(mgr, &rid, &diag_dir, &wd, sw).await;
-            });
-        }
-
-        // 5e. Spawn step-watcher polling task
-        {
-            let step_watcher = self.step_watcher.clone();
-            let rid = id.to_string();
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    if !step_watcher.poll(&rid).await {
-                        break;
-                    }
-                }
+                Self::tail_diag_logs(mgr, &rid, &diag_dir, &wd, sw, watcher_exit).await;
             });
         }
 
@@ -2820,6 +2810,7 @@ impl RunnerManager {
                     false
                 }
             };
+            manager.step_watcher.stop_watching(&runner_id).await;
             manager.processes.write().await.remove(&runner_id);
             manager.emit_state_event(&runner_id, "offline");
 

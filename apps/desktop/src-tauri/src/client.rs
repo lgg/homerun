@@ -531,13 +531,25 @@ impl DaemonClient {
         path: &str,
         body: Option<String>,
     ) -> Result<String, String> {
-        let response = self.send_request(method, path, body).await?;
-        let status = response.status();
-        let collected = response
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| format!("Failed to read response body: {e}"))?;
+        // Bound read-only requests without cancelling lifecycle mutations
+        // whose outcome might otherwise become ambiguous to the user.
+        let read = async {
+            let response = self.send_request(method, path, body).await?;
+            let status = response.status();
+            let collected = response
+                .into_body()
+                .collect()
+                .await
+                .map_err(|e| format!("Failed to read response body: {e}"))?;
+            Ok::<_, String>((status, collected))
+        };
+        let (status, collected) = if method == "GET" {
+            tokio::time::timeout(std::time::Duration::from_secs(15), read)
+                .await
+                .map_err(|_| format!("Daemon request timed out: {path}"))??
+        } else {
+            read.await?
+        };
         let text = String::from_utf8_lossy(&collected.to_bytes()).to_string();
 
         if !status.is_success() && status.as_u16() != 204 {

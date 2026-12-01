@@ -5,21 +5,30 @@ use crate::runner::docker;
 use crate::server::AppState;
 
 pub async fn get_metrics(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let system = state.metrics.system_snapshot();
     let runners = state.runner_manager.list().await;
-    // Refresh process list once so all runners read from the same snapshot
-    state.metrics.refresh_processes();
-    let mut runner_metrics: Vec<RunnerMetrics> = runners
-        .iter()
-        .filter_map(|r| {
-            r.pid.and_then(|pid| {
-                state.metrics.runner_metrics(pid).map(|mut m| {
-                    m.runner_id = r.config.id.clone();
-                    m
-                })
+    let runner_pids = state.runner_manager.runner_pids_and_names().await;
+    let collector = state.metrics.clone();
+    let uptime = state.daemon_start_time.elapsed();
+    let daemon_pid = state.daemon_pid;
+    let snapshot = tokio::task::spawn_blocking(move || {
+        let system = collector.system_snapshot();
+        collector.refresh_processes();
+        let daemon = collector.daemon_metrics(daemon_pid, uptime, &runner_pids);
+        let runner_metrics: Vec<RunnerMetrics> = daemon
+            .child_processes
+            .iter()
+            .map(|child| RunnerMetrics {
+                runner_id: child.runner_id.clone(),
+                cpu_percent: child.cpu_percent,
+                memory_bytes: child.memory_bytes,
             })
-        })
-        .collect();
+            .collect();
+        (system, runner_metrics, daemon)
+    })
+    .await;
+    let Ok((system, mut runner_metrics, daemon)) = snapshot else {
+        return Json(serde_json::json!({"error": "Metrics collection failed"}));
+    };
 
     // Container-backed runners aren't in the sysinfo process tree — fetch
     // their usage from the Docker stats API instead.
@@ -42,9 +51,13 @@ pub async fn get_metrics(State(state): State<AppState>) -> Json<serde_json::Valu
                 .map(|(runner_id, container_id)| {
                     let dc = dc.clone();
                     async move {
-                        docker::container_stats(&dc, &container_id)
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(3),
+                            docker::container_stats(&dc, &container_id),
+                        )
                             .await
                             .ok()
+                            .and_then(Result::ok)
                             .map(|stats| RunnerMetrics {
                                 runner_id,
                                 cpu_percent: stats.cpu_percent,
@@ -56,12 +69,6 @@ pub async fn get_metrics(State(state): State<AppState>) -> Json<serde_json::Valu
             runner_metrics.extend(results.into_iter().flatten());
         }
     }
-
-    let runner_pids = state.runner_manager.runner_pids_and_names().await;
-    let uptime = state.daemon_start_time.elapsed();
-    let daemon = state
-        .metrics
-        .daemon_metrics(state.daemon_pid, uptime, &runner_pids);
 
     Json(serde_json::json!({ "system": system, "runners": runner_metrics, "daemon": daemon }))
 }
