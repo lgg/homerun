@@ -9,6 +9,19 @@ This file is auto-generated from [Conventional Commits](https://www.conventional
 
 ---
 
+## [0.12.0](https://github.com/lgg/homerun/compare/v0.11.2...v0.12.0) (2026-12-02)
+
+### Features
+
+* resize existing App, Service and Container runner groups by target count
+
+### Bug Fixes
+
+* reduce repeated diagnostic-log reads and process-tree scans
+* stop diagnostic watchers when their runner exits and avoid duplicate Windows job events
+* decouple runner creation from dashboard refresh and reduce lock contention
+* preserve group naming and configuration, report incomplete reductions, and skip busy runners
+
 ## [0.11.2](https://github.com/lgg/homerun/compare/v0.11.1...v0.11.2) (2026-08-31)
 
 ### Bug Fixes

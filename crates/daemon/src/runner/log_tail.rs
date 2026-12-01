@@ -33,7 +33,10 @@ mod tests {
         let path = dir.path().join("runner.log");
         tokio::fs::write(&path, "first\npart").await.unwrap();
         let mut offset = 0;
-        assert_eq!(read_appended(&path, &mut offset).await.unwrap(), "first\n");
+        assert_eq!(
+            read_appended(&path, &mut offset).await.unwrap(),
+            "first\n"
+        );
         assert_eq!(offset, 6);
         assert!(read_appended(&path, &mut offset).await.unwrap().is_empty());
         let mut file = tokio::fs::OpenOptions::new()
@@ -44,7 +47,10 @@ mod tests {
         file.write_all("ial\n".as_bytes()).await.unwrap();
         file.flush().await.unwrap();
         drop(file);
-        assert_eq!(read_appended(&path, &mut offset).await.unwrap(), "partial\n");
+        assert_eq!(
+            read_appended(&path, &mut offset).await.unwrap(),
+            "partial\n"
+        );
         tokio::fs::write(&path, "new\n").await.unwrap();
         assert_eq!(read_appended(&path, &mut offset).await.unwrap(), "new\n");
     }

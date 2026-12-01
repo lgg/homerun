@@ -877,9 +877,8 @@ impl RunnerManager {
     /// Runner.Listener.exe output doesn't flow through the piped cmd.exe
     /// stdout. It also runs for reattached (orphaned) runners on all platforms.
     ///
-    /// Uses synchronous file reads + offset tracking (like `WorkerLogWatcher`)
-    /// instead of async `BufReader::lines()`, which doesn't reliably pick up
-    /// data appended after EOF on regular files.
+    /// Reads appended bytes from a bounded offset-based reader. Each watcher
+    /// is scoped to the lifetime of its runner process.
     async fn tail_diag_logs(
         manager: Self,
         runner_id: &str,
@@ -940,6 +939,9 @@ impl RunnerManager {
             };
 
             for line in new_text.lines() {
+                if *exited.borrow() || exited.has_changed().is_err() {
+                    return;
+                }
                 // Broadcast as a log entry for the runner process logs
                 if let Some(idx) = line.find("WRITE LINE: ") {
                     let stdout_line = &line[idx + "WRITE LINE: ".len()..];
@@ -1000,6 +1002,15 @@ impl RunnerManager {
                         });
                     }
                     Some(JobEvent::Completed { succeeded, result }) => {
+                        let busy = manager
+                            .runners
+                            .read()
+                            .await
+                            .get(runner_id)
+                            .is_some_and(|r| r.state == RunnerState::Busy);
+                        if !busy {
+                            continue;
+                        }
                         // Capture steps before stopping the watcher
                         let steps = step_watcher
                             .get_steps(runner_id)
@@ -2441,6 +2452,14 @@ impl RunnerManager {
                             }
                         }
                         Some(JobEvent::Completed { succeeded, result }) => {
+                            let busy = runners
+                                .read()
+                                .await
+                                .get(&rid)
+                                .is_some_and(|r| r.state == RunnerState::Busy);
+                            if !busy {
+                                continue;
+                            }
                             let steps_data = step_watcher
                                 .get_steps(&rid)
                                 .await
