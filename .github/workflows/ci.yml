@@ -54,14 +54,6 @@ jobs:
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
 
-      # Temporary diagnostic step: resolve the currently failing dependency audit
-      # and print the exact lockfile/formatter patch for review and commit.
-      - name: Prepare dependency and formatting patch
-        working-directory: apps/desktop
-        run: |
-          npm audit fix --package-lock-only --ignore-scripts || true
-          npx --yes prettier@3.9.5 --write src/components/ResizeRunnerGroupDialog.tsx src/components/RunnerGroupRow.tsx src/components/RunnerTable.tsx src/components/RunnerTable.test.tsx src/hooks/useRunners.ts src/hooks/useRunners.test.ts
-          git diff -- package.json package-lock.json src
       - name: Install locked frontend dependencies
         working-directory: apps/desktop
         run: npm ci
