@@ -138,9 +138,10 @@ jobs:
             gh release create "$EXPECTED_TAG" \
               --repo "$GITHUB_REPOSITORY" \
               --verify-tag \
+              --draft \
               --title "$EXPECTED_TAG" \
               --generate-notes
-            echo "Created release $EXPECTED_TAG."
+            echo "Created draft release $EXPECTED_TAG; the release build will publish it after validating all assets."
           fi
 
           TAG_NAME="$EXPECTED_TAG"
