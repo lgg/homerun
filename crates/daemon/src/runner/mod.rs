@@ -125,6 +125,8 @@ pub struct RunnerManager {
     /// Serialize persistence writes. Multiple async lifecycle tasks can request
     /// a save concurrently, and unsynchronized writes can truncate runners.json.
     persistence_lock: Arc<Mutex<()>>,
+    /// Serialize group resizing requests across desktop and CLI clients.
+    pub(crate) group_scale_lock: Arc<Mutex<()>>,
     auth_manager: Option<AuthManager>,
     step_watcher: WorkerLogWatcher,
     pub step_log_cache: step_log_cache::StepLogCache,
@@ -210,6 +212,7 @@ impl RunnerManager {
             lifecycle_operations: Arc::new(Mutex::new(LifecycleOperations::default())),
             update_lock: Arc::new(Mutex::new(())),
             persistence_lock: Arc::new(Mutex::new(())),
+            group_scale_lock: Arc::new(Mutex::new(())),
             auth_manager: None,
             step_watcher: WorkerLogWatcher::new(),
             step_log_cache: step_log_cache::StepLogCache::new(),
@@ -463,6 +466,10 @@ impl RunnerManager {
         } else {
             *counter = num;
         }
+        while existing_nums.contains(&num) {
+            num += 1;
+        }
+        *counter = num;
         num
     }
 
@@ -1474,12 +1481,41 @@ impl RunnerManager {
                 template.config.repo_owner, template.config.repo_name
             );
             let to_add = target_count - previous_count;
+            let prefix = template
+                .config
+                .name
+                .rsplit_once('-')
+                .filter(|(_, suffix)| suffix.parse::<u32>().is_ok())
+                .map(|(prefix, _)| prefix);
+            // Custom batch names must keep their prefix. Consider other groups in
+            // the repository and Docker's host-wide container naming constraints.
+            let mut occupied: HashSet<String> = self
+                .runners
+                .read()
+                .await
+                .values()
+                .filter(|runner| {
+                    (runner.config.repo_owner.eq_ignore_ascii_case(&template.config.repo_owner)
+                        && runner.config.repo_name.eq_ignore_ascii_case(&template.config.repo_name))
+                        || (runner.config.mode == RunnerMode::Container
+                            && template.config.mode == RunnerMode::Container)
+                })
+                .map(|runner| runner.config.name.to_ascii_lowercase())
+                .collect();
+            let mut number = 1u32;
 
             for _ in 0..to_add {
+                let name = prefix.map(|prefix| loop {
+                    let candidate = format!("{prefix}-{number}");
+                    number += 1;
+                    if occupied.insert(candidate.to_ascii_lowercase()) {
+                        break candidate;
+                    }
+                });
                 match self
                     .create_desired_running(
                         &repo_full_name,
-                        None,
+                        name,
                         Some(template.config.labels.clone()),
                         Some(template.config.mode.clone()),
                         Some(group_id.to_string()),
@@ -1522,8 +1558,11 @@ impl RunnerManager {
                 if removed_count >= to_remove {
                     break;
                 }
+                let Some(current) = self.get(&runner.config.id).await else {
+                    continue;
+                };
                 if matches!(
-                    runner.state,
+                    current.state,
                     RunnerState::Busy | RunnerState::Stopping | RunnerState::Deleting
                 ) {
                     // Keep the existing response field for backwards compatibility;

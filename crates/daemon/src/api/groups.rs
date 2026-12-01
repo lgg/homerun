@@ -349,6 +349,7 @@ pub async fn scale_group(
         ));
     }
 
+    let _scale_guard = state.runner_manager.group_scale_lock.lock().await;
     let existing = state.runner_manager.list_by_group(&group_id).await;
     if existing.is_empty() {
         return Err((
@@ -744,6 +745,41 @@ mod tests {
         assert_eq!(resp["previous_count"].as_u64().unwrap(), 2);
         assert_eq!(resp["actual_count"].as_u64().unwrap(), 4);
         assert_eq!(resp["added"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_scale_up_preserves_custom_service_group() {
+        let state = AppState::new_test_authenticated();
+        let group_id = "custom-service-group";
+        for number in 1..=5 {
+            state
+                .runner_manager
+                .create(
+                    "owner/repo",
+                    Some(format!("custom-{number}")),
+                    Some(vec!["custom-label".to_string()]),
+                    Some(crate::runner::types::RunnerMode::Service),
+                    Some(group_id.to_string()),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        let response = state
+            .runner_manager
+            .scale_group(group_id, 10)
+            .await
+            .unwrap();
+        assert_eq!(response.actual_count, 10);
+        assert_eq!(response.added.len(), 5);
+        for runner in &response.added {
+            assert!(runner.config.name.starts_with("custom-"));
+            assert_eq!(runner.config.mode, crate::runner::types::RunnerMode::Service);
+            assert_eq!(runner.config.group_id.as_deref(), Some(group_id));
+            assert!(runner.config.labels.contains(&"custom-label".to_string()));
+        }
+        assert_eq!(state.runner_manager.list_by_group(group_id).await.len(), 10);
     }
 
     #[tokio::test]
