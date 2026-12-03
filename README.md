@@ -98,7 +98,7 @@ New to self-hosted runners? See [How Self-Hosted Runners Work](docs/SELF_HOSTED_
 
 1. Download the latest `.dmg` for your architecture from [Releases](https://github.com/lgg/homerun/releases):
    - **Apple Silicon** (M1/M2/M3/M4): `HomeRun_<version>_aarch64.dmg`
-   - **Intel**: `HomeRun_<version>_x86_64.dmg`
+   - **Intel**: `HomeRun_<version>_x64.dmg`
 2. Open the `.dmg` and drag HomeRun to Applications
 3. Remove the macOS quarantine flag (required because the app is not yet code-signed):
 
@@ -108,7 +108,7 @@ New to self-hosted runners? See [How Self-Hosted Runners Work](docs/SELF_HOSTED_
 
 4. Launch HomeRun — go to Settings > Startup > "Launch at login" to auto-start the daemon
 
-The `.dmg` bundles the `homerund` daemon inside the app. Releases are automated via [release-please](https://github.com/googleapis/release-please) — every merge to `master` with conventional commits triggers a Release PR with version bumps and changelog.
+The `.dmg` bundles the `homerund` daemon inside the app. Releases use [release-please](https://github.com/googleapis/release-please) and the self-hosted build workflow. See [Maintainer build setup](docs/MAINTAINER_BUILDS.md) for runner requirements and manual release instructions.
 
 ### Install (macOS — Homebrew)
 
@@ -119,7 +119,7 @@ instead of assuming an upstream or third-party tap.
 
 ### Install (Windows — MSI)
 
-1. Download `HomeRun_<version>_x64-setup.msi` from [Releases](https://github.com/lgg/homerun/releases)
+1. Download `HomeRun_<version>_x64_en-US.msi` from [Releases](https://github.com/lgg/homerun/releases)
 2. Run the installer — it installs HomeRun and the `homerund` daemon
 3. Launch HomeRun from the Start Menu — go to Settings > Startup > "Launch at login" to auto-start the daemon through the current user Registry Run entry
 
@@ -408,4 +408,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for how to set up the dev environment, co
 
 ## License
 
-[MIT](LICENSE) © 2026 aGallea
+[MIT](LICENSE) — originally created by aGallea; independently maintained at [lgg/homerun](https://github.com/lgg/homerun).

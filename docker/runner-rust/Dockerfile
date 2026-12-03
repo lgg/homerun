@@ -3,7 +3,8 @@
 # Extends the base image (OS + CI tooling + non-root `ubuntu` user) with a Rust
 # toolchain so jobs labeled `rust` can run cargo without a per-job install. Use
 # this same FROM-the-base pattern to build your own toolchain images.
-FROM ghcr.io/agallea/homerun-runner:ubuntu-24.04
+ARG BASE_IMAGE=ghcr.io/lgg/homerun-runner:ubuntu-24.04
+FROM ${BASE_IMAGE}
 
 # Build dependencies for common Rust crates with native components (e.g.
 # openssl-sys, used transitively via reqwest): pkg-config finds system libs and

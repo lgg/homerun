@@ -11,8 +11,8 @@ import type {
   RunnerInfo,
 } from "../api/types";
 
-const DEFAULT_CONTAINER_IMAGE = "ghcr.io/agallea/homerun-runner:ubuntu-24.04";
-const RUST_CONTAINER_IMAGE = "ghcr.io/agallea/homerun-runner:rust";
+const DEFAULT_CONTAINER_IMAGE = "ghcr.io/lgg/homerun-runner:ubuntu-24.04";
+const RUST_CONTAINER_IMAGE = "ghcr.io/lgg/homerun-runner:rust";
 type RunnerModeChoice = "app" | "service" | "container";
 type ContainerPreset = "base" | "rust" | "custom";
 

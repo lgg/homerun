@@ -356,7 +356,7 @@ mod tests {
             work_dir: std::path::PathBuf::from("/tmp"),
             group_id: None,
             container: Some(ContainerConfig {
-                image: "ghcr.io/agallea/homerun-runner:ubuntu-24.04".to_string(),
+                image: "ghcr.io/lgg/homerun-runner:ubuntu-24.04".to_string(),
                 extra_env: vec![],
             }),
         };
@@ -364,7 +364,7 @@ mod tests {
         let round_tripped: RunnerConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(
             round_tripped.container.map(|c| c.image),
-            Some("ghcr.io/agallea/homerun-runner:ubuntu-24.04".to_string())
+            Some("ghcr.io/lgg/homerun-runner:ubuntu-24.04".to_string())
         );
     }
 

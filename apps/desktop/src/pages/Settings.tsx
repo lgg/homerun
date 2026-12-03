@@ -3,6 +3,7 @@ import { useAuth } from "../hooks/useAuth";
 import { api } from "../api/commands";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
+import { version as bundledVersion } from "../../package.json";
 import type { DeviceFlowResponse, Preferences } from "../api/types";
 import { openExternal } from "../utils/openExternal";
 
@@ -30,11 +31,11 @@ export function Settings() {
   }, []);
 
   // App version
-  const [appVersion, setAppVersion] = useState<string>("");
+  const [appVersion, setAppVersion] = useState<string>(bundledVersion);
   useEffect(() => {
     getVersion()
       .then(setAppVersion)
-      .catch(() => setAppVersion("unknown"));
+      .catch(() => setAppVersion(bundledVersion));
   }, []);
 
   // PAT section
@@ -660,12 +661,18 @@ export function Settings() {
           {/* Workspace path */}
           <div style={{ padding: "8px 0" }}>
             <div style={{ flex: 1 }}>
-              <div style={{ fontWeight: 500, marginBottom: 2, fontSize: 14 }}>Workspace path</div>
+              <label
+                htmlFor="workspace-path"
+                style={{ display: "block", fontWeight: 500, marginBottom: 2, fontSize: 14 }}
+              >
+                Workspace path
+              </label>
               <p className="text-muted" style={{ margin: 0, fontSize: 12, marginBottom: 8 }}>
                 Root directory to scan for local repositories.
               </p>
               <input
                 type="text"
+                id="workspace-path"
                 value={workspaceInput}
                 disabled={preferencesLoading || preferencesSaving}
                 onChange={(e) => setWorkspaceInput(e.target.value)}
@@ -684,7 +691,12 @@ export function Settings() {
           {/* Runner labels */}
           <div style={{ padding: "8px 0" }}>
             <div style={{ flex: 1 }}>
-              <div style={{ fontWeight: 500, marginBottom: 2, fontSize: 14 }}>Runner labels</div>
+              <label
+                htmlFor="runner-labels"
+                style={{ display: "block", fontWeight: 500, marginBottom: 2, fontSize: 14 }}
+              >
+                Runner labels
+              </label>
               <p className="text-muted" style={{ margin: 0, fontSize: 12, marginBottom: 8 }}>
                 Comma-separated labels to match in workflow{" "}
                 <code
@@ -701,6 +713,7 @@ export function Settings() {
               </p>
               <input
                 type="text"
+                id="runner-labels"
                 value={labelsInput}
                 disabled={preferencesLoading || preferencesSaving}
                 onChange={(e) => setLabelsInput(e.target.value)}
@@ -710,6 +723,9 @@ export function Settings() {
                     .map((l) => l.trim())
                     .filter(Boolean);
                   updatePreferences({ scan_labels: labels });
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") event.currentTarget.blur();
                 }}
                 placeholder="self-hosted, linux, x64"
                 style={{ width: "100%", maxWidth: 400 }}
@@ -765,12 +781,14 @@ export function Settings() {
               <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
                 v{appVersion} &middot; MIT &middot;{" "}
                 <a
-                  href="https://github.com/aGallea"
-                  target="_blank"
-                  rel="noopener noreferrer"
+                  href="https://github.com/lgg/homerun"
+                  onClick={(event) => {
+                    event.preventDefault();
+                    void openExternal("https://github.com/lgg/homerun");
+                  }}
                   style={{ color: "var(--accent-blue)", textDecoration: "none" }}
                 >
-                  aGallea
+                  lgg/homerun
                 </a>
               </div>
             </div>

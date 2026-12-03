@@ -53,7 +53,7 @@ if [ ! -f "$CONFIG_FILE" ]; then
   mkdir -p "$CONFIG_DIR"
   cat > "$CONFIG_FILE" << 'TOML'
 # HomeRun configuration
-# See https://github.com/aGallea/homerun for documentation
+# See https://github.com/lgg/homerun for documentation
 TOML
   echo "Created $CONFIG_FILE"
 fi

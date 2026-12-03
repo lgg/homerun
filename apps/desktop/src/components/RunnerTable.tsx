@@ -238,8 +238,7 @@ export function RunnerTable({
             {isExpanded &&
               groupRunners.map((runner) => {
                 const rowLoading =
-                  pendingActions?.has(runner.config.id) ||
-                  pendingActions?.has(groupKey);
+                  pendingActions?.has(runner.config.id) || pendingActions?.has(groupKey);
                 return (
                   <RunnerRow
                     key={runner.config.id}

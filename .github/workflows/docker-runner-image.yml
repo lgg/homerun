@@ -47,13 +47,16 @@ jobs:
           REPO="ghcr.io/${OWNER}/homerun-runner"
           SAFE_REF="${GITHUB_REF_NAME//\//-}"
           if [ "${{ github.ref_type }}" = "tag" ] || [ "${{ github.ref_name }}" = "master" ]; then
+            BASE_IMAGE="${REPO}:${SAFE_REF}"
             BASE_TAGS="${REPO}:ubuntu-24.04"$'\n'"${REPO}:${SAFE_REF}"
             RUST_TAGS="${REPO}:rust"$'\n'"${REPO}:rust-${SAFE_REF}"
           else
+            BASE_IMAGE="${REPO}:branch-${SAFE_REF}"
             BASE_TAGS="${REPO}:branch-${SAFE_REF}"
             RUST_TAGS="${REPO}:rust-branch-${SAFE_REF}"
           fi
           {
+            echo "base_image=$BASE_IMAGE"
             echo "base_tags<<EOF"; printf '%s\n' "$BASE_TAGS"; echo "EOF"
             echo "rust_tags<<EOF"; printf '%s\n' "$RUST_TAGS"; echo "EOF"
           } >> "$GITHUB_OUTPUT"
@@ -70,6 +73,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: docker/runner-rust
+          build-args: BASE_IMAGE=${{ steps.meta.outputs.base_image }}
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.rust_tags }}
