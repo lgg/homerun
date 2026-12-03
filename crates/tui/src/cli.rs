@@ -320,7 +320,7 @@ pub fn cmd_about() -> Result<()> {
     );
     println!("  Version:     {version}");
     println!("  License:     MIT");
-    println!("  Author:      aGallea (https://github.com/aGallea)");
+    println!("  Maintainer: lgg (independent fork)");
     println!("  Repository:  https://github.com/lgg/homerun");
     println!();
     println!("Feedback:");

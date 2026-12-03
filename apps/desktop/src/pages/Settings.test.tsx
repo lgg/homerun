@@ -141,8 +141,37 @@ describe("Settings", () => {
     );
   });
 
+  it("exposes all saved preferences and persists activity sorting", async () => {
+    render(<Settings />);
+    const sort = await screen.findByRole("switch", { name: "Sort runners by recent activity" });
+    await waitFor(() => expect(sort).not.toBeDisabled());
+    for (const name of [
+      "Launch at login",
+      "Restore runners on launch",
+      "Runner status changes",
+      "Job completions",
+      "Hide offline runners in Mini View",
+      "Auto-scan on page load",
+    ]) {
+      expect(screen.getByRole("switch", { name })).not.toBeDisabled();
+    }
+    expect(screen.getByRole("textbox", { name: "Workspace path" })).not.toBeDisabled();
+    expect(screen.getByRole("textbox", { name: "Runner labels" })).not.toBeDisabled();
+    fireEvent.click(sort);
+    await waitFor(() =>
+      expect(mocks.updatePreferences).toHaveBeenCalledWith(
+        expect.objectContaining({ sort_runners_by_activity: true }),
+      ),
+    );
+  });
+
   it("opens About links through the Tauri shell bridge", async () => {
     render(<Settings />);
+    expect(await screen.findByText(/v0\.9\.1/)).toBeInTheDocument();
+    const fork = screen.getByRole("link", { name: "lgg/homerun" });
+    expect(fork).toHaveAttribute("href", "https://github.com/lgg/homerun");
+    fireEvent.click(fork);
+    expect(mocks.openExternal).toHaveBeenCalledWith("https://github.com/lgg/homerun");
     const repository = await screen.findByRole("link", { name: "Repository" });
     fireEvent.click(repository);
     expect(mocks.openExternal).toHaveBeenCalledWith("https://github.com/lgg/homerun");

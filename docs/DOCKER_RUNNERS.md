@@ -23,7 +23,7 @@ HomeRun can run a self-hosted runner inside a Docker container instead of as a n
 
 ## Creating a container runner
 
-**Desktop app:** New Runner → pick a repository → on the Configure step, choose **Container** as the Mode (grayed out if Docker isn't reachable) → an **Image** field appears, pre-filled with HomeRun's base image (`ghcr.io/agallea/homerun-runner:ubuntu-24.04`) — replace it with your own image if you want → Next → Launch. From there it behaves like any other runner in the dashboard (start/stop/restart/delete, logs, job history).
+**Desktop app:** New Runner → pick a repository → on the Configure step, choose **Container** as the Mode (grayed out if Docker isn't reachable) → an **Image** field appears, pre-filled with HomeRun's base image (`ghcr.io/lgg/homerun-runner:ubuntu-24.04`) — replace it with your own image if you want → Next → Launch. From there it behaves like any other runner in the dashboard (start/stop/restart/delete, logs, job history).
 
 **Direct API call** (useful for scripting, or before the CLI/TUI gain a creation flow — see below): the daemon exposes a Unix socket at `~/.homerun/daemon.sock` you can hit directly once you're authenticated in the app/TUI at least once:
 
@@ -34,7 +34,7 @@ curl --unix-socket ~/.homerun/daemon.sock \
   -d '{
     "repo_full_name": "your-org/your-repo",
     "mode": "container",
-    "container": { "image": "ghcr.io/agallea/homerun-runner:ubuntu-24.04" }
+    "container": { "image": "ghcr.io/lgg/homerun-runner:ubuntu-24.04" }
   }'
 ```
 
@@ -42,7 +42,7 @@ curl --unix-socket ~/.homerun/daemon.sock \
 
 ## Base images vs. custom images
 
-HomeRun publishes one first-party base image — Ubuntu 24.04 with common CI tooling (git, curl, build-essential, node, python3) — to `ghcr.io/agallea/homerun-runner`. Its `Dockerfile` lives at [`docker/runner-base/Dockerfile`](../docker/runner-base/Dockerfile).
+HomeRun publishes one first-party base image — Ubuntu 24.04 with common CI tooling (git, curl, build-essential, node, python3) — to `ghcr.io/lgg/homerun-runner`. Its `Dockerfile` lives at [`docker/runner-base/Dockerfile`](../docker/runner-base/Dockerfile).
 
 You can also point a runner at **any image you supply** — your own registry ref, a locally built/tagged image, or another CI vendor's image. There's no daemon-side allowlist; the image just needs to meet the constraint below. A minimal custom image is just:
 
@@ -165,7 +165,7 @@ image is a worked example — extend the base image and add a toolchain:
 
 ```dockerfile
 # docker/runner-rust/Dockerfile
-FROM ghcr.io/agallea/homerun-runner:ubuntu-24.04
+FROM ghcr.io/lgg/homerun-runner:ubuntu-24.04
 
 # Build deps for crates with native components (e.g. openssl-sys via reqwest):
 # pkg-config + the OpenSSL headers the base image's runtime libssl3 lacks.
@@ -188,7 +188,7 @@ ENV PATH="/home/ubuntu/.cargo/bin:${PATH}"
 Build and tag it, then create a runner from it:
 
 ```bash
-docker build -t ghcr.io/agallea/homerun-runner:rust docker/runner-rust/
+docker build -t ghcr.io/lgg/homerun-runner:rust docker/runner-rust/
 ```
 
 In the New Runner wizard, pick **Container** mode and the **Rust** preset (or

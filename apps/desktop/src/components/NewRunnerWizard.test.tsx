@@ -141,7 +141,7 @@ describe("NewRunnerWizard", () => {
 
     fireEvent.click(screen.getByText("Container"));
     const imageInput = screen.getByLabelText("Image") as HTMLInputElement;
-    expect(imageInput.value).toBe("ghcr.io/agallea/homerun-runner:ubuntu-24.04");
+    expect(imageInput.value).toBe("ghcr.io/lgg/homerun-runner:ubuntu-24.04");
     fireEvent.change(imageInput, { target: { value: "ghcr.io/acme/custom-runner:latest" } });
 
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
@@ -168,7 +168,7 @@ describe("NewRunnerWizard", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Rust" }));
     const imageInput = screen.getByLabelText("Image") as HTMLInputElement;
-    expect(imageInput.value).toBe("ghcr.io/agallea/homerun-runner:rust");
+    expect(imageInput.value).toBe("ghcr.io/lgg/homerun-runner:rust");
 
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
     fireEvent.click(screen.getByRole("button", { name: "Launch Runner" }));
@@ -177,7 +177,7 @@ describe("NewRunnerWizard", () => {
     expect(props.onCreate).toHaveBeenCalledWith(
       expect.objectContaining({
         mode: "container",
-        container: { image: "ghcr.io/agallea/homerun-runner:rust" },
+        container: { image: "ghcr.io/lgg/homerun-runner:rust" },
         labels: expect.arrayContaining(["rust"]),
       }),
     );

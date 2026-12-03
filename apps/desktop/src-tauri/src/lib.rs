@@ -43,7 +43,7 @@ pub fn run() {
                 name: Some("HomeRun".into()),
                 version: Some(env!("CARGO_PKG_VERSION").into()),
                 copyright: Some("© 2026 HomeRun contributors".into()),
-                credits: Some("Manage GitHub Actions self-hosted runners".into()),
+                credits: Some("Independent fork: github.com/lgg/homerun".into()),
                 ..Default::default()
             };
 

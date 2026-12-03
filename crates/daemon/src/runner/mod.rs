@@ -3764,7 +3764,7 @@ name"
     async fn test_same_container_runner_name_is_rejected_across_repositories() {
         let manager = create_test_manager();
         let container = types::ContainerConfig {
-            image: "ghcr.io/agallea/homerun-runner:ubuntu-24.04".to_string(),
+            image: "ghcr.io/lgg/homerun-runner:ubuntu-24.04".to_string(),
             extra_env: vec![],
         };
         manager
