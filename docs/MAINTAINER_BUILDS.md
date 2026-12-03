@@ -45,8 +45,10 @@ redact that metadata. A public repository also exposes its Actions logs.
 
 ## Windows host
 
-Add the custom label `homerun-runner-ci-win` to the existing dedicated Windows x64
-runner in **Settings → Actions → Runners**. The service account needs:
+Use the existing custom label `homerun-runner-ci-win` on the dedicated Windows
+x64 runner. No runner re-registration or label change is needed if this label
+is already present. The separate privacy requirements above still apply.
+The service account needs:
 
 - Git for Windows (including Bash), PowerShell 7, and a current GitHub Actions runner.
 - Visual Studio Build Tools with the Desktop development with C++ workload,
