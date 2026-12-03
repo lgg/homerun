@@ -127,7 +127,7 @@ jobs:
   build-windows:
     needs: authorize
     name: Build Windows (x64)
-    runs-on: [self-hosted, Windows, X64, homerun-windows]
+    runs-on: [self-hosted, Windows, X64, homerun-runner-ci-win]
     timeout-minutes: 120
 
     steps:
@@ -214,7 +214,7 @@ jobs:
   build-linux:
     needs: authorize
     name: Build Linux (x86_64 in Docker)
-    runs-on: [self-hosted, Windows, X64, homerun-windows]
+    runs-on: [self-hosted, Windows, X64, homerun-runner-ci-win]
     timeout-minutes: 120
     steps:
       - name: Mask native paths

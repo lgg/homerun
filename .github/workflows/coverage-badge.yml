@@ -17,7 +17,7 @@ jobs:
   coverage:
     name: Measure coverage in Linux Docker
     if: github.repository == 'lgg/homerun' && github.ref == 'refs/heads/master' && vars.HOMERUN_SELF_HOSTED_READY == 'true'
-    runs-on: [self-hosted, Windows, X64, homerun-windows]
+    runs-on: [self-hosted, Windows, X64, homerun-runner-ci-win]
     timeout-minutes: 120
     steps:
       - name: Mask native paths

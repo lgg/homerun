@@ -5,8 +5,8 @@ Application CI and releases use the following build hosts:
 
 | Job | Required runner labels | Environment |
 | --- | --- | --- |
-| Windows x64 | `self-hosted`, `Windows`, `X64`, `homerun-windows` | Native Windows |
-| Linux x64 | `self-hosted`, `Windows`, `X64`, `homerun-windows` | Fresh Ubuntu 24.04 Docker container |
+| Windows x64 | `self-hosted`, `Windows`, `X64`, `homerun-runner-ci-win` | Native Windows |
+| Linux x64 | `self-hosted`, `Windows`, `X64`, `homerun-runner-ci-win` | Fresh Ubuntu 24.04 Docker container |
 | macOS ARM64 and Intel | `self-hosted`, `macOS`, `ARM64`, `homerun-macos` | Apple Silicon, native and cross-compiled |
 
 The two Windows-hosted jobs share the same label; one runner can execute them
@@ -45,7 +45,7 @@ redact that metadata. A public repository also exposes its Actions logs.
 
 ## Windows host
 
-Add the custom label `homerun-windows` to the existing dedicated Windows x64
+Add the custom label `homerun-runner-ci-win` to the existing dedicated Windows x64
 runner in **Settings → Actions → Runners**. The service account needs:
 
 - Git for Windows (including Bash), PowerShell 7, and a current GitHub Actions runner.
