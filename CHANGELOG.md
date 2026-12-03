@@ -9,6 +9,14 @@ This file is auto-generated from [Conventional Commits](https://www.conventional
 
 ---
 
+## [0.12.3](https://github.com/lgg/homerun/compare/v0.12.2...v0.12.3) (2026-12-03)
+
+### Bug Fixes
+
+* use native PowerShell to validate installed Windows Rust and Node.js tools instead of Bash-dependent setup actions
+* report missing host tools without installing them; recover Node.js 24 from the standard installation directory when necessary
+* use the existing self-hosted Windows runner and Linux Docker builder to publish Windows and Linux packages
+
 ## [0.12.2](https://github.com/lgg/homerun/compare/v0.12.1...v0.12.2) (2026-12-03)
 
 ### Bug Fixes

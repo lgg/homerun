@@ -141,6 +141,9 @@ jobs:
     name: Build Windows (x64)
     runs-on: [self-hosted, Windows, X64, homerun-runner-ci-win]
     timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
 
     steps:
       - name: Mask native paths
@@ -156,29 +159,25 @@ jobs:
         shell: pwsh
         run: ./scripts/ci/mask-native.ps1
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Check existing Windows build tools
+        run: ./scripts/ci/check-windows-tools.ps1
 
       - name: Verify Tauri lockfile
         shell: pwsh
         run: cargo metadata --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --no-deps --format-version 1 > $null
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
-
       - name: Install frontend dependencies
         working-directory: apps/desktop
-        run: npm ci
+        run: npm.cmd ci
 
       - name: Generate Windows icon
         working-directory: apps/desktop
-        run: npx --yes @tauri-apps/cli icon src-tauri/icons/icon.png
+        run: npx.cmd --no-install tauri icon src-tauri/icons/icon.png
 
       - name: Build homerund sidecar
         run: |
           cargo build --locked --release -p homerund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path apps/desktop/src-tauri/binaries
           Copy-Item target/release/homerund.exe apps/desktop/src-tauri/binaries/homerund-x86_64-pc-windows-msvc.exe
         shell: pwsh
@@ -192,7 +191,7 @@ jobs:
           Copy-Item target/release/homerun.exe cli-dist/
           Copy-Item target/release/homerund.exe cli-dist/
           $ref = "${env:GITHUB_REF_NAME}" -replace '/', '-'
-          Compress-Archive -Path cli-dist/* -DestinationPath "homerun-$ref-x86_64-pc-windows-msvc.zip"
+          Compress-Archive -Path cli-dist/* -DestinationPath "homerun-$ref-x86_64-pc-windows-msvc.zip" -Force
         shell: pwsh
 
       - name: Upload CLI zip artifact
@@ -205,7 +204,7 @@ jobs:
 
       - name: Build Tauri app (MSI + NSIS)
         working-directory: apps/desktop
-        run: npx tauri build
+        run: npx.cmd --no-install tauri build
 
       - name: Upload MSI artifact
         uses: actions/upload-artifact@v4

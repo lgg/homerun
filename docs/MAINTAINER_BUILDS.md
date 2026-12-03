@@ -56,7 +56,10 @@ The service account needs:
 - Docker in Linux container mode. The same account that runs the runner
   service must have access to Docker; verify this locally with
   `docker info --format '{{.OSType}}'` (expected: `linux`).
-- Network access to the Rust, Node.js, npm and installer tool downloads.
+- An existing stable Rust x64 MSVC toolchain and Node.js 24 with npm and npx.
+  Windows jobs validate these with native PowerShell; they do not install or
+  update host Rust or Node. Install missing host prerequisites locally.
+- Network access for locked project dependencies and installer tool downloads.
 
 The Linux builder uses Ubuntu 24.04 and Node.js 24, installs the Rust stable
 toolchain and Tauri system dependencies, and builds AppImage, DEB and CLI

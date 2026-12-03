@@ -64,18 +64,15 @@ jobs:
         shell: pwsh
         run: ./scripts/ci/mask-native.ps1
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
+      - name: Check existing Windows build tools
+        shell: pwsh
+        run: ./scripts/ci/check-windows-tools.ps1 -Quality
 
       - name: Verify Rust lockfiles
         shell: pwsh
         run: |
           cargo metadata --locked --no-deps --format-version 1 > $null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo metadata --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --no-deps --format-version 1 > $null
 
       - name: Check Rust formatting
@@ -99,7 +96,7 @@ jobs:
 
       - name: Prepare Tauri sidecar
         working-directory: apps/desktop
-        run: npm run prepare-sidecar
+        run: npm.cmd run prepare-sidecar
 
       - name: Test Tauri crate
         run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets
