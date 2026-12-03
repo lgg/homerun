@@ -16,7 +16,7 @@ env:
 jobs:
   coverage:
     name: Measure coverage in Linux Docker
-    if: github.repository == 'lgg/homerun' && github.ref == 'refs/heads/master' && vars.HOMERUN_SELF_HOSTED_READY == 'true'
+    if: github.repository == 'lgg/homerun' && github.ref == 'refs/heads/master'
     runs-on: [self-hosted, Windows, X64, homerun-runner-ci-win]
     timeout-minutes: 120
     steps:

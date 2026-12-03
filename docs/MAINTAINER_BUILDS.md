@@ -76,18 +76,16 @@ sufficient.
 
 ## Enable and publish
 
-Local jobs are opt-in. The Actions repository variable
-`HOMERUN_SELF_HOSTED_READY` must be set to `true` only after the Windows build host is prepared and its
-privacy settings have been verified. Set `HOMERUN_MACOS_READY=true` separately
-only after the macOS host is registered and its privacy is verified. When the
-macOS variable is unset, releases include Windows and Linux only.
+Windows and Linux builds use the existing runner label directly; no readiness
+variable is required. Verify the host prerequisites and privacy before running
+a build. macOS remains disabled until `HOMERUN_MACOS_READY=true` is set after
+the macOS host is registered and its privacy is verified. Without it, releases
+include Windows and Linux only.
 
-1. Add the custom labels and verify the host prerequisites and privacy above.
-2. In **Settings → Secrets and variables → Actions → Variables**, set
-   `HOMERUN_SELF_HOSTED_READY` to `true`.
-3. Run **CI** on the `master` branch to validate the Windows and Linux paths.
+1. Verify the runner labels, host prerequisites and privacy above.
+2. Run **CI** on the `master` branch to validate the Windows and Linux paths.
    **Coverage** is optional and can also be run manually.
-4. Run **Release Please** on `master`. It creates or recovers the version tag
+3. Run **Release Please** on `master`. It creates or recovers the version tag
    and dispatches **Release Build** for that tag. Do not reuse a tag pointing
    to an older workflow revision.
 

@@ -28,14 +28,6 @@ jobs:
     env:
       RELEASE_TOKEN_CONFIGURED: ${{ secrets.RELEASE_TOKEN != '' }}
     steps:
-      - name: Require verified Windows runner readiness
-        env:
-          READY: ${{ vars.HOMERUN_SELF_HOSTED_READY }}
-        run: |
-          if [ "$READY" != true ]; then
-            echo "::error::Set HOMERUN_SELF_HOSTED_READY=true only after verifying host privacy and readiness. No local runner has been scheduled."
-            exit 1
-          fi
       - uses: googleapis/release-please-action@v4
         if: github.event_name == 'workflow_dispatch'
         id: release
