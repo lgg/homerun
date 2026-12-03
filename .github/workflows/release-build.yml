@@ -20,6 +20,8 @@ jobs:
   authorize:
     name: Verify trusted tag and runner readiness
     runs-on: ubuntu-latest
+    outputs:
+      macos: ${{ steps.platforms.outputs.macos }}
     steps:
       - name: Require explicitly enabled private build hosts
         env:
@@ -37,9 +39,21 @@ jobs:
         run: git merge-base --is-ancestor HEAD origin/master
       - name: Verify release versions
         run: python3 scripts/ci/check-release-version.py --tag "$GITHUB_REF_NAME"
+      - name: Select ready platforms
+        id: platforms
+        env:
+          MACOS_READY: ${{ vars.HOMERUN_MACOS_READY }}
+        run: |
+          if [ "$MACOS_READY" = true ]; then
+            echo "macos=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "macos=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::macOS is not enabled; this release will include Windows and Linux only."
+          fi
 
   build-macos:
     needs: authorize
+    if: needs.authorize.outputs.macos == 'true'
     name: Build macOS (${{ matrix.arch }})
     runs-on: [self-hosted, macOS, ARM64, homerun-macos]
     timeout-minutes: 120
@@ -245,8 +259,13 @@ jobs:
     name: Create GitHub Release
     permissions:
       contents: write
-    needs: [build-macos, build-windows, build-linux]
-    if: ${{ github.ref_type == 'tag' }}
+    needs: [authorize, build-macos, build-windows, build-linux]
+    if: >-
+      ${{ always() && !cancelled() && github.ref_type == 'tag' &&
+      needs.authorize.result == 'success' &&
+      needs.build-windows.result == 'success' && needs.build-linux.result == 'success' &&
+      ((needs.authorize.outputs.macos == 'true' && needs.build-macos.result == 'success') ||
+      (needs.authorize.outputs.macos == 'false' && needs.build-macos.result == 'skipped')) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -259,25 +278,30 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Verify and publish complete release
+      - name: Verify and publish selected platform assets
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          BUILD_MACOS: ${{ needs.authorize.outputs.macos }}
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
           expected=(
-            "homerun-v${VERSION}-aarch64-apple-darwin.tar.gz"
-            "homerun-v${VERSION}-x86_64-apple-darwin.tar.gz"
             "homerun-v${VERSION}-x86_64-pc-windows-msvc.zip"
             "homerun-v${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-            "HomeRun_${VERSION}_aarch64.dmg"
-            "HomeRun_${VERSION}_x64.dmg"
             "HomeRun_${VERSION}_x64-setup.exe"
             "HomeRun_${VERSION}_x64_en-US.msi"
             "HomeRun_${VERSION}_amd64.AppImage"
             "HomeRun_${VERSION}_amd64.deb"
           )
+          if [ "$BUILD_MACOS" = true ]; then
+            expected+=(
+              "homerun-v${VERSION}-aarch64-apple-darwin.tar.gz"
+              "homerun-v${VERSION}-x86_64-apple-darwin.tar.gz"
+              "HomeRun_${VERSION}_aarch64.dmg"
+              "HomeRun_${VERSION}_x64.dmg"
+            )
+          fi
           files=()
           for file in "${expected[@]}"; do
             if [ ! -s "artifacts/$file" ]; then
@@ -297,8 +321,8 @@ jobs:
 
   update-tap:
     name: Update Homebrew Tap
-    needs: release
-    if: ${{ github.ref_type == 'tag' && vars.HOMEBREW_TAP_REPOSITORY != '' }}
+    needs: [authorize, release]
+    if: ${{ github.ref_type == 'tag' && needs.authorize.outputs.macos == 'true' && vars.HOMEBREW_TAP_REPOSITORY != '' }}
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts

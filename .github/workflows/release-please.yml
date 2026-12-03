@@ -2,6 +2,12 @@ name: Release Please
 
 on:
   workflow_dispatch:
+  # Explicit maintainer release commits can request a release without a manual dispatch.
+  push:
+    branches: [master]
+    paths:
+      - .github/workflows/release-please.yml
+      - .release-please-manifest.json
 
 permissions:
   actions: write
@@ -14,13 +20,24 @@ concurrency:
 
 jobs:
   release-please:
-    if: github.repository == 'lgg/homerun' && github.ref == 'refs/heads/master' && vars.HOMERUN_SELF_HOSTED_READY == 'true'
+    if: >-
+      github.repository == 'lgg/homerun' && github.ref == 'refs/heads/master' &&
+      (github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'release: publish '))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       RELEASE_TOKEN_CONFIGURED: ${{ secrets.RELEASE_TOKEN != '' }}
     steps:
+      - name: Require verified Windows runner readiness
+        env:
+          READY: ${{ vars.HOMERUN_SELF_HOSTED_READY }}
+        run: |
+          if [ "$READY" != true ]; then
+            echo "::error::Set HOMERUN_SELF_HOSTED_READY=true only after verifying host privacy and readiness. No local runner has been scheduled."
+            exit 1
+          fi
       - uses: googleapis/release-please-action@v4
+        if: github.event_name == 'workflow_dispatch'
         id: release
         with:
           token: ${{ secrets.RELEASE_TOKEN || github.token }}
@@ -47,11 +64,8 @@ jobs:
           gh workflow run release-build.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG_NAME"
           gh workflow run docker-runner-image.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG_NAME"
 
-      # A manually merged release PR can update the manifest while Release
-      # Please fails to create the corresponding tag/release (for example when
-      # repository policy prevents the built-in token from creating PRs). Fetch
-      # full first-parent history so recovery can tag the exact commit where the
-      # manifest version changed, rather than a later unrelated master commit.
+      # Tag the explicitly selected master revision, including any release fixes
+      # made after the version bump. Never move an existing tag.
       - uses: actions/checkout@v6
         if: ${{ steps.release.outputs.release_created != 'true' }}
         with:
@@ -94,30 +108,13 @@ jobs:
             fi
           fi
 
-          find_version_bump_commit() {
-            local sha version parent_version
-            while read -r sha; do
-              version=$(git show "$sha:.release-please-manifest.json" 2>/dev/null | jq -r '.["."] // empty' || true)
-              [ "$version" = "$CURRENT_VERSION" ] || continue
-
-              parent_version=$(git show "$sha^1:.release-please-manifest.json" 2>/dev/null | jq -r '.["."] // empty' || true)
-              if [ "$parent_version" != "$CURRENT_VERSION" ]; then
-                printf '%s\n' "$sha"
-                return 0
-              fi
-            done < <(git log --first-parent --format=%H -- .release-please-manifest.json)
-            return 1
-          }
+          python3 scripts/ci/check-release-version.py --tag "$EXPECTED_TAG"
 
           if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$EXPECTED_TAG" >/dev/null 2>&1; then
             TARGET_SHA=$(gh api "repos/$GITHUB_REPOSITORY/commits/$EXPECTED_TAG" --jq '.sha')
             echo "$EXPECTED_TAG already exists at $TARGET_SHA."
           else
-            TARGET_SHA=$(find_version_bump_commit || true)
-            if [ -z "$TARGET_SHA" ]; then
-              echo "::error::Could not find the first-parent commit that bumped the manifest to $CURRENT_VERSION."
-              exit 1
-            fi
+            TARGET_SHA=$(git rev-parse HEAD)
 
             gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
               -f "ref=refs/tags/$EXPECTED_TAG" \
@@ -140,7 +137,7 @@ jobs:
               --draft \
               --title "$EXPECTED_TAG" \
               --generate-notes
-            echo "Created draft release $EXPECTED_TAG; the release build will publish it after validating all assets."
+            echo "Created draft release $EXPECTED_TAG; the release build will publish it after validating the selected platform assets."
           fi
 
           TAG_NAME="$EXPECTED_TAG"

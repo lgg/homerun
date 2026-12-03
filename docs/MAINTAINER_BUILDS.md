@@ -77,8 +77,10 @@ sufficient.
 ## Enable and publish
 
 Local jobs are opt-in. The Actions repository variable
-`HOMERUN_SELF_HOSTED_READY` must be set to `true` only after both build hosts
-are prepared and their privacy settings have been verified.
+`HOMERUN_SELF_HOSTED_READY` must be set to `true` only after the Windows build host is prepared and its
+privacy settings have been verified. Set `HOMERUN_MACOS_READY=true` separately
+only after the macOS host is registered and its privacy is verified. When the
+macOS variable is unset, releases include Windows and Linux only.
 
 1. Add the custom labels and verify the host prerequisites and privacy above.
 2. In **Settings → Secrets and variables → Actions → Variables**, set
@@ -90,12 +92,15 @@ are prepared and their privacy settings have been verified.
    to an older workflow revision.
 
 The workflows do not run local application CI on pushes or pull requests.
+A maintainer commit starting with `release: publish ` and changing the release
+workflow or manifest explicitly requests a release; ordinary pushes do not.
 The release workflow verifies the tag is in the history of the fork's
 `master` before assigning build jobs. The publication and release-control
 jobs remain GitHub-hosted and have the write permissions needed to publish.
 The separate multi-platform Docker runner image workflow also remains hosted.
 
-The release job requires all ten expected nonempty application files before
-publishing. It uploads the files to the GitHub Release, then makes the
+The release job requires six nonempty Windows/Linux files, or all ten when
+macOS is enabled, before publishing. Failed enabled builds block publication.
+A later release can include macOS once its runner is ready. It uploads the files to the GitHub Release, then makes the
 release public. Actions artifacts are temporary transport only; installers
 are downloaded from [Releases](https://github.com/lgg/homerun/releases).

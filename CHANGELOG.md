@@ -14,7 +14,7 @@ This file is auto-generated from [Conventional Commits](https://www.conventional
 ### Bug Fixes
 
 * route Windows and Linux application builds through the trusted Windows self-hosted runner, using a fresh Linux Docker container for Linux builds
-* build both macOS architectures on a separately labeled Apple Silicon self-hosted runner
+* build both macOS architectures on a separately labeled Apple Silicon self-hosted runner when explicitly enabled; publish Windows and Linux without waiting for macOS
 * require an explicit privacy and readiness opt-in before scheduling local jobs; keep release publication on hosted infrastructure
 * show the independent fork in About and improve access to runner display and scanning settings
 * use the fork's own container images and validate the application version across build manifests
