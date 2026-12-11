@@ -9,6 +9,13 @@ This file is auto-generated from [Conventional Commits](https://www.conventional
 
 ---
 
+## [0.12.12](https://github.com/lgg/homerun/compare/v0.12.11...v0.12.12) (2026-12-11)
+
+### Build and distribution
+
+- Correct the remaining integration test to verify successful device authorization using an authorized mock rather than interpreting a terminal HTTP denial as a pending result.
+- Preserve the authorization failure tests and all release quality gates.
+
 ## [0.12.11](https://github.com/lgg/homerun/compare/v0.12.10...v0.12.11) (2026-12-11)
 
 ### Build and distribution
