@@ -6,23 +6,44 @@ use axum::{
     Json,
 };
 use futures::stream::Stream;
-use std::convert::Infallible;
+use serde::Serialize;
+use std::io;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
+
+pub(crate) fn log_event_stream<T, F>(
+    rx: tokio::sync::broadcast::Receiver<T>,
+    include: F,
+) -> impl Stream<Item = Result<Event, io::Error>>
+where
+    T: Clone + Send + Serialize + 'static,
+    F: Fn(&T) -> bool + Send + 'static,
+{
+    BroadcastStream::new(rx).filter_map(move |entry| match entry {
+        Ok(log) if include(&log) => Some(
+            serde_json::to_string(&log)
+                .map(|json| Event::default().data(json))
+                .map_err(io::Error::other),
+        ),
+        Ok(_) => None,
+        Err(error) => {
+            tracing::debug!(%error, "Log subscriber lagged; stream must reconnect");
+            Some(Err(io::Error::other(error)))
+        }
+    })
+}
 
 pub async fn stream_logs(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let rx = state.runner_manager.subscribe_logs();
-    let stream = BroadcastStream::new(rx).filter_map(move |entry| match entry {
-        Ok(log) if log.runner_id == id => {
-            let json = serde_json::to_string(&log).unwrap_or_default();
-            Some(Ok(Event::default().data(json)))
-        }
-        _ => None,
+) -> Sse<impl Stream<Item = Result<Event, io::Error>>> {
+    let stream = log_event_stream(state.runner_manager.subscribe_logs(), move |log| {
+        log.runner_id == id
     });
-    Sse::new(futures::StreamExt::take_until(stream, state.shutdown.cancelled_owned()))
+    Sse::new(futures::StreamExt::take_until(
+        stream,
+        state.shutdown.cancelled_owned(),
+    ))
 }
 
 pub async fn recent_logs(
@@ -39,6 +60,27 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn lagged_log_stream_reports_error_instead_of_silently_skipping() {
+        let (tx, rx) = tokio::sync::broadcast::channel(1);
+        let mut stream = Box::pin(super::log_event_stream(rx, |_: &u32| true));
+        tx.send(1).unwrap();
+        tx.send(2).unwrap();
+        let event = futures::StreamExt::next(&mut stream).await.unwrap();
+        assert!(event.is_err());
+    }
+
+    #[tokio::test]
+    async fn log_stream_filters_unrelated_entries() {
+        let (tx, rx) = tokio::sync::broadcast::channel(4);
+        let mut stream = Box::pin(super::log_event_stream(rx, |value: &u32| *value == 2));
+        tx.send(1).unwrap();
+        tx.send(2).unwrap();
+        drop(tx);
+        assert!(futures::StreamExt::next(&mut stream).await.unwrap().is_ok());
+        assert!(futures::StreamExt::next(&mut stream).await.is_none());
+    }
 
     #[tokio::test]
     async fn test_stream_logs_returns_200() {
