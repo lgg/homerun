@@ -16,7 +16,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: release-publish-${{ github.event.workflow_run.head_branch || inputs.tag }}
+  group: release-publish-all-versions
   cancel-in-progress: false
 
 jobs:

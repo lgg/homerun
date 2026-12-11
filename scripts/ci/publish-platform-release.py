@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 REPO = "lgg/homerun"
@@ -46,12 +47,18 @@ def pages(endpoint, key=None):
     return [item for page in data for item in (page[key] if key else page)]
 
 
-def trusted_success(candidate, tag, sha):
+def trusted_candidate(candidate, tag, sha):
     return (
         candidate.get("head_sha") == sha
         and candidate.get("head_branch") in (tag, None)
         and (candidate.get("head_repository") or {}).get("full_name") == REPO
         and candidate.get("event") in ("push", "workflow_dispatch")
+    )
+
+
+def trusted_success(candidate, tag, sha):
+    return (
+        trusted_candidate(candidate, tag, sha)
         and candidate.get("status") == "completed"
         and candidate.get("conclusion") == "success"
     )
@@ -61,6 +68,8 @@ def select_run(runs, tag, sha, required, artifacts_for):
     for candidate in runs:
         if not trusted_success(candidate, tag, sha):
             continue
+        if not required:
+            return candidate["id"]
         artifacts = artifacts_for(candidate["id"])
         names = {
             item["name"]
@@ -70,6 +79,67 @@ def select_run(runs, tag, sha, required, artifacts_for):
         if set(required) <= names:
             return candidate["id"]
     return None
+
+
+def recovery_action(runs, tag, sha, required, artifacts_for):
+    """Reuse an eligible success; never interrupt an active matching run."""
+    candidates = [run for run in runs if trusted_candidate(run, tag, sha)]
+    if select_run(candidates, tag, sha, required, artifacts_for) is not None:
+        return ("ready", None)
+    if any(run.get("status") != "completed" for run in candidates):
+        return ("active", None)
+    # A completed success without its required artifacts needs a fresh run.
+    # Rerunning failed jobs in that successful run cannot recreate artifacts.
+    if any(trusted_success(run, tag, sha) for run in candidates):
+        return ("dispatch", None)
+    for run in candidates:
+        if run.get("conclusion") in ("failure", "cancelled", "timed_out", "startup_failure"):
+            return ("retry", run["id"])
+    return ("dispatch", None)
+
+
+def recover(tag, sha):
+    if os.environ["GITHUB_REPOSITORY"] != REPO or not TAG_PATTERN.fullmatch(tag):
+        raise RuntimeError("Recovery requires a trusted release tag in the fork.")
+    resolved = run("git", "rev-parse", f"refs/tags/{tag}^{{commit}}")
+    if resolved != sha:
+        raise RuntimeError("Recovery revision does not match the tag.")
+    subprocess.run(["git", "merge-base", "--is-ancestor", sha, "HEAD"], check=True)
+
+    def workflow_action(workflow, required):
+        candidates = pages(
+            f"repos/{REPO}/actions/workflows/{workflow}/runs?head_sha={sha}&per_page=100",
+            "workflow_runs",
+        )
+        decision, run_id = recovery_action(
+            candidates, tag, sha, required,
+            lambda rid: pages(f"repos/{REPO}/actions/runs/{rid}/artifacts?per_page=100", "artifacts"),
+        )
+        print(f"{workflow}: {decision}")
+        if decision == "retry":
+            subprocess.run(["gh", "run", "rerun", str(run_id), "--failed", "--repo", REPO], check=True)
+        elif decision == "dispatch":
+            subprocess.run(["gh", "workflow", "run", workflow, "--repo", REPO, "--ref", tag], check=True)
+        return decision == "ready"
+
+    releases = pages(f"repos/{REPO}/releases?per_page=100")
+    published = any(release["tag_name"] == tag and not release["draft"] for release in releases)
+    if not published:
+        independent = subprocess.run(
+            ["git", "cat-file", "-e", f"{sha}:.github/workflows/release-windows.yml"],
+            capture_output=True,
+        ).returncode == 0
+        if independent:
+            ready = [workflow_action(workflow, required) for workflow, required in PLATFORMS.items()]
+            if all(ready):
+                subprocess.run(
+                    ["gh", "workflow", "run", "release-build.yml", "--repo", REPO,
+                     "--ref", "master", "-f", f"tag={tag}"],
+                    check=True,
+                )
+        else:
+            workflow_action("release-build.yml", [])
+    workflow_action("docker-runner-image.yml", [])
 
 
 def collect_files(directory, expected):
@@ -84,6 +154,16 @@ def collect_files(directory, expected):
 
 def version_tuple(tag):
     return tuple(map(int, tag[1:].split(".")))
+
+
+def has_newer_release(releases, tag):
+    return any(
+        not release["draft"]
+        and not release["prerelease"]
+        and TAG_PATTERN.fullmatch(release["tag_name"])
+        and version_tuple(release["tag_name"]) > version_tuple(tag)
+        for release in releases
+    )
 
 
 def main():
@@ -175,14 +255,8 @@ def main():
              "--repo", REPO, "--clobber"],
             check=True,
         )
-        # An older unfinished release must not replace a newer published latest release.
-        newer = any(
-            not release["draft"]
-            and not release["prerelease"]
-            and TAG_PATTERN.fullmatch(release["tag_name"])
-            and version_tuple(release["tag_name"]) > version_tuple(tag)
-            for release in releases
-        )
+        # Re-read while holding the repository-wide publish workflow concurrency gate.
+        newer = has_newer_release(pages(f"repos/{REPO}/releases?per_page=100"), tag)
         subprocess.run(
             ["gh", "release", "edit", tag, "--repo", REPO, "--draft=false",
              "--latest=false" if newer else "--latest"],
@@ -193,4 +267,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 4 and sys.argv[1] == "--recover":
+        recover(sys.argv[2], sys.argv[3])
+    elif len(sys.argv) == 1:
+        main()
+    else:
+        raise SystemExit("Usage: publish-platform-release.py [--recover TAG SHA]")
