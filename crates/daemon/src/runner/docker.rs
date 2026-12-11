@@ -383,7 +383,9 @@ async fn pull_image(docker: &Docker, image: &str) -> Result<()> {
     let options = CreateImageOptionsBuilder::new().from_image(image).build();
     let mut stream = docker.create_image(Some(options), None, None);
     while let Some(next) = stream.next().await {
-        next.with_context(|| format!("Failed to pull image '{image}'"))?;
+        next.with_context(|| {
+            format!("Failed to pull image '{image}'. For private registries, authenticate using Docker CLI and pre-pull the image on the engine used by HomeRun")
+        })?;
     }
     docker
         .inspect_image(image)

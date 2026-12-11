@@ -117,7 +117,7 @@ Check the runner's error message / logs in the runner detail view — it include
 <details>
 <summary><strong>Image pull fails for a private registry</strong></summary>
 
-HomeRun pulls images using the Docker daemon's own credential store — log in with `docker login <registry>` on the host first (Docker Desktop's usual auth flow), the same as you would for any other `docker run` against that registry.
+HomeRun does not read Docker CLI credential helpers or forward registry credentials. For private images, use `docker login <registry>` and `docker pull <image>` on the same Docker engine that HomeRun connects to. HomeRun reuses a locally present image; its automatic pull is unauthenticated. Do not put registry passwords into the runner image name or environment configuration.
 
 </details>
 
