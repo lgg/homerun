@@ -35,8 +35,9 @@ pub async fn uninstall_service(
 pub async fn service_status(
     State(_state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let installed = tokio::task::spawn_blocking(crate::platform::service::is_daemon_installed)
+    let installed = tokio::task::spawn_blocking(crate::platform::service::try_is_daemon_installed)
         .await
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     Ok(Json(json!({ "installed": installed })))
 }
