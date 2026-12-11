@@ -70,7 +70,7 @@ jobs:
           pipx install pre-commit
           SKIP=no-commit-to-branch,cargo-test,cargo-clippy pre-commit run --all-files --show-diff-on-failure
       - name: Run Rust tests
-        run: cargo test --locked --workspace --all-targets
+        run: cargo test --locked --workspace --all-targets --no-fail-fast
       - name: Run Rust clippy
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Smoke-test CLI
