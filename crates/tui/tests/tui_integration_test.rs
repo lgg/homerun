@@ -383,16 +383,18 @@ async fn login_flow_with_mock_daemon() {
     assert_eq!(flow.user_code, "TEST-CODE");
     assert_eq!(flow.device_code, "DC_TEST");
 
-    // Step 2: Poll — not yet authorized, returns None
-    let result = client
+    // Step 2: A terminal authorization denial must be an error.
+    let error = client
         .poll_device_flow(&flow.device_code, flow.interval)
         .await
-        .unwrap();
-    assert!(result.is_none());
+        .unwrap_err();
+    assert!(error.to_string().contains("Authorization denied by user."));
+    assert!(error.to_string().contains("401"));
 
     // Step 3: Check auth status — still unauthenticated
     let status = client.auth_status().await.unwrap();
     assert!(!status.authenticated);
+    assert!(status.user.is_none());
 }
 
 // ---------------------------------------------------------------------------
