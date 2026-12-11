@@ -244,6 +244,8 @@ export function RunnerDetail() {
   } = useJobSteps(id, runner?.state === "busy");
   const { history, refresh: refreshHistory, error: historyError } = useJobHistory(id);
   const [rerunStatusError, setRerunStatusError] = useState<string | null>(null);
+  const historyRef = useRef(history);
+  historyRef.current = history;
   const [expandedHistoryIndices, setExpandedHistoryIndices] = useState<Set<number>>(new Set());
   const expandedHistoryRef = useRef<HTMLDivElement | null>(null);
   const [deletingHistoryEntries, setDeletingHistoryEntries] = useState<Set<string>>(new Set());
@@ -251,7 +253,6 @@ export function RunnerDetail() {
   const [rerunningEntries, setRerunningEntries] = useState<Map<string, "loading" | "queued">>(
     new Map(),
   );
-  const rerunTimers = useRef<Map<string, number>>(new Map());
   const [clearingHistory, setClearingHistory] = useState(false);
 
   useEffect(() => {
@@ -267,7 +268,7 @@ export function RunnerDetail() {
       let error: string | null = null;
       for (const [key] of queuedEntries) {
         if (cancelled) return;
-        const entry = history.find((item) => item.started_at === key);
+        const entry = historyRef.current.find((item) => item.started_at === key);
         if (!entry?.run_url) continue;
         try {
           const result = await api.getRunStatus(id, entry.run_url);
@@ -292,14 +293,12 @@ export function RunnerDetail() {
       cancelled = true;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [rerunningEntries, id, history]);
+  }, [rerunningEntries, id]);
 
-  // Cleanup all timers on unmount
   useEffect(() => {
-    return () => {
-      for (const t of rerunTimers.current.values()) clearTimeout(t);
-    };
-  }, []);
+    setRerunningEntries(new Map());
+    setRerunStatusError(null);
+  }, [id]);
 
   useEffect(() => {
     if (expandedHistoryIndices.size > 0 && expandedHistoryRef.current) {
@@ -329,6 +328,7 @@ export function RunnerDetail() {
     if (!id) return;
     const generation = ++logsGeneration.current;
     setRunnerLogsError(null);
+    setLogs([]);
     let cancelled = false;
     let timer: number | undefined;
 

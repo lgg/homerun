@@ -1,5 +1,5 @@
 use crate::runner::types::JobHistoryEntry;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -42,13 +42,27 @@ pub fn save(history_dir: &Path, runner_id: &str, entries: &[JobHistoryEntry]) ->
     crate::persistence::atomic_write(&path, content.as_bytes(), Some(0o600))
 }
 
+pub async fn save_async(
+    history_dir: &Path,
+    runner_id: &str,
+    entries: &[JobHistoryEntry],
+) -> Result<()> {
+    let history_dir = history_dir.to_path_buf();
+    let runner_id = runner_id.to_string();
+    let entries = entries.to_vec();
+    tokio::task::spawn_blocking(move || save(&history_dir, &runner_id, &entries))
+        .await
+        .context("history persistence task failed")?
+}
+
 /// Delete a runner's history file.
 pub fn delete(history_dir: &Path, runner_id: &str) -> Result<()> {
     let path = history_dir.join(format!("{}.json", runner_id));
-    if path.exists() {
-        std::fs::remove_file(path)?;
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
     }
-    Ok(())
 }
 
 /// Extract the numeric run ID from a GitHub Actions run URL.

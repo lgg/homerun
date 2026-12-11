@@ -10,6 +10,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 pub enum AppEvent {
     /// A key press from the terminal.
     Key(KeyEvent),
+    InputError(String),
     /// Periodic tick for polling daemon state.
     Tick,
     /// A runner event from the daemon WebSocket.
@@ -32,17 +33,20 @@ pub fn start_event_loop(
     // Crossterm event polling (blocking, so run in a blocking task)
     tokio::task::spawn_blocking(move || {
         while !key_tx.is_closed() {
-            match event::poll(tick_rate.min(Duration::from_millis(100))) {
-                Ok(true) => {
-                    if let Ok(CrosstermEvent::Key(key)) = event::read() {
-                        if key_tx.send(AppEvent::Key(key)).is_err() {
-                            break;
-                        }
+            let input = match event::poll(tick_rate.min(Duration::from_millis(250))) {
+                Ok(true) => event::read(),
+                Ok(false) => continue,
+                Err(error) => Err(error),
+            };
+            match input {
+                Ok(CrosstermEvent::Key(key)) => {
+                    if key_tx.send(AppEvent::Key(key)).is_err() {
+                        break;
                     }
                 }
-                Ok(false) => {}
+                Ok(_) => {}
                 Err(error) => {
-                    eprintln!("Terminal input failed: {error}");
+                    let _ = key_tx.send(AppEvent::InputError(error.to_string()));
                     break;
                 }
             }
@@ -53,6 +57,7 @@ pub fn start_event_loop(
     // Tick timer
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(tick_rate);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
             if tick_tx.send(AppEvent::Tick).is_err() {

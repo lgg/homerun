@@ -167,7 +167,9 @@ pub async fn deregister(docker: &Docker, work_dir: &Path, image: &str, token: &s
         .context("Failed to start runner deregistration container")?;
     let wait_result = wait_container(docker, &container_id).await;
     let cleanup_result = remove_container(docker, &container_id).await;
-    let exit_code = wait_result.context("Failed while waiting for runner deregistration")?;
+    let exit_code = wait_result
+        .context("Failed while waiting for runner deregistration")?
+        .context("Deregistration container disappeared before confirming its exit code")?;
     cleanup_result?;
     if exit_code != 0 {
         anyhow::bail!("Runner deregistration container exited with code {exit_code}");
@@ -310,21 +312,21 @@ pub async fn container_stats(docker: &Docker, container_id: &str) -> Result<Cont
     })
 }
 
-/// Waits for the container to exit and returns its exit code.
-pub async fn wait_container(docker: &Docker, container_id: &str) -> Result<i64> {
+/// Wait for a confirmed exit. A missing container has no known exit code.
+pub async fn wait_container(docker: &Docker, container_id: &str) -> Result<Option<i64>> {
     let options = WaitContainerOptionsBuilder::new()
         .condition("not-running")
         .build();
     let mut stream = docker.wait_container(container_id, Some(options));
     match stream.next().await {
-        Some(Ok(response)) => Ok(response.status_code),
+        Some(Ok(response)) => Ok(Some(response.status_code)),
         Some(Err(e)) => {
             // DockerContainerWaitError still carries the real exit code.
             match e {
-                bollard::errors::Error::DockerContainerWaitError { code, .. } => Ok(code),
+                bollard::errors::Error::DockerContainerWaitError { code, .. } => Ok(Some(code)),
                 bollard::errors::Error::DockerResponseServerError {
                     status_code: 404, ..
-                } => Ok(0),
+                } => Ok(None),
                 error => Err(error).context("Failed waiting for container to exit"),
             }
         }

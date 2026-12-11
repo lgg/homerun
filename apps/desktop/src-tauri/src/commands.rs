@@ -552,8 +552,10 @@ pub async fn start_scan(
             let body = serde_json::json!({ "path": path, "scan_id": scan_id }).to_string();
             let event_scan_id = scan_id.clone();
             let result = scan_client
-                .stream_sse("POST", "/scan/local/stream", Some(body), move |data| {
-                    let _ = app.emit("scan-progress", data);
+                .stream_scan_progress("/scan/local/stream", body, &scan_id, move |data| {
+                    if let Err(error) = app.emit("scan-progress", data) {
+                        eprintln!("Failed to deliver scan progress: {error}");
+                    }
                 })
                 .await;
             if let Err(error) = result {
@@ -579,8 +581,10 @@ pub async fn start_scan(
             let body = serde_json::json!({ "scan_id": scan_id }).to_string();
             let event_scan_id = scan_id.clone();
             let result = scan_client
-                .stream_sse("POST", "/scan/remote/stream", Some(body), move |data| {
-                    let _ = app.emit("scan-progress", data);
+                .stream_scan_progress("/scan/remote/stream", body, &scan_id, move |data| {
+                    if let Err(error) = app.emit("scan-progress", data) {
+                        eprintln!("Failed to deliver scan progress: {error}");
+                    }
                 })
                 .await;
             if let Err(error) = result {

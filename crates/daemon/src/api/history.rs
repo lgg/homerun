@@ -34,7 +34,11 @@ pub async fn clear_runner_history(
         .await
         .ok_or_else(|| (StatusCode::NOT_FOUND, format!("Runner '{id}' not found")))?;
 
-    state.runner_manager.delete_job_history(&id).await;
+    state
+        .runner_manager
+        .delete_job_history(&id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(StatusCode::NO_CONTENT)
 }
 

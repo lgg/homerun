@@ -558,62 +558,90 @@ impl DaemonClient {
         Ok(text)
     }
 
-    /// Consume an SSE response incrementally and invoke `on_data` for every
-    /// complete data payload. This deliberately does not buffer the response,
-    /// allowing scan progress and cancellation to remain live.
-    pub async fn stream_sse<F>(
+    /// Forward complete scan events. A scan is only complete after its terminal event.
+    pub async fn stream_scan_progress<F>(
         &self,
-        method: &str,
         path: &str,
-        body: Option<String>,
+        body: String,
+        scan_id: &str,
         mut on_data: F,
     ) -> Result<(), String>
     where
         F: FnMut(String) + Send,
     {
-        let response = self.send_request(method, path, body).await?;
+        let response = self.send_request("POST", path, Some(body)).await?;
         let status = response.status();
         if !status.is_success() {
-            let collected = response
-                .into_body()
-                .collect()
-                .await
-                .map_err(|e| format!("Failed to read scan error response: {e}"))?;
+            let collected = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                response.into_body().collect(),
+            )
+            .await
+            .map_err(|_| "Timed out reading scan error response".to_string())?
+            .map_err(|e| format!("Failed to read scan error response: {e}"))?;
             let text = String::from_utf8_lossy(&collected.to_bytes()).to_string();
             return Err(format!("Daemon returned {status}: {text}"));
         }
 
         let mut body = response.into_body();
-        let mut buffer = String::new();
-        while let Some(frame) = body.frame().await {
-            let frame = frame.map_err(|e| format!("Failed to read scan stream: {e}"))?;
+        let mut buffer = Vec::new();
+        loop {
+            let frame = tokio::time::timeout(
+                std::time::Duration::from_secs(45),
+                body.frame(),
+            )
+            .await
+            .map_err(|_| "Scan progress stream timed out".to_string())?
+            .ok_or_else(|| "Scan progress stream ended before completion".to_string())?
+            .map_err(|e| format!("Failed to read scan stream: {e}"))?;
             let Ok(data) = frame.into_data() else {
                 continue;
             };
-            buffer.push_str(&String::from_utf8_lossy(&data));
+            buffer.extend_from_slice(&data);
 
             loop {
-                let boundary = buffer
-                    .find("\n\n")
-                    .map(|index| (index, 2))
-                    .or_else(|| buffer.find("\r\n\r\n").map(|index| (index, 4)));
+                let lf = buffer.windows(2).position(|part| part == b"\n\n");
+                let crlf = buffer.windows(4).position(|part| part == b"\r\n\r\n");
+                let boundary = match (lf, crlf) {
+                    (Some(lf), Some(crlf)) if crlf < lf => Some((crlf, 4)),
+                    (Some(lf), _) => Some((lf, 2)),
+                    (None, Some(crlf)) => Some((crlf, 4)),
+                    (None, None) => None,
+                };
                 let Some((index, delimiter_len)) = boundary else {
                     break;
                 };
-                let event = buffer[..index].to_string();
-                buffer.drain(..index + delimiter_len);
+                let event = std::str::from_utf8(&buffer[..index])
+                    .map_err(|e| format!("Invalid UTF-8 in scan stream: {e}"))?;
                 let data = event
                     .lines()
                     .filter_map(|line| line.strip_prefix("data:"))
                     .map(str::trim_start)
                     .collect::<Vec<_>>()
                     .join("\n");
-                if !data.is_empty() {
-                    on_data(data);
+                buffer.drain(..index + delimiter_len);
+                if data.is_empty() {
+                    continue;
+                }
+                let value: serde_json::Value = serde_json::from_str(&data)
+                    .map_err(|e| format!("Invalid scan event: {e}"))?;
+                if value.get("scan_id").and_then(serde_json::Value::as_str) != Some(scan_id) {
+                    return Err("Scan event has an unexpected operation ID".to_string());
+                }
+                let event_type = value
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| "Scan event has no event type".to_string())?;
+                let terminal = matches!(event_type, "done" | "cancelled" | "failed");
+                on_data(data);
+                if terminal {
+                    return Ok(());
                 }
             }
+            if buffer.len() > 1024 * 1024 {
+                return Err("Scan event exceeds the maximum supported size".to_string());
+            }
         }
-        Ok(())
     }
 
     // --- API methods ---

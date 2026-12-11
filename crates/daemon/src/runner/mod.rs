@@ -394,7 +394,7 @@ impl RunnerManager {
                 }
                 if changed {
                     if let Err(e) =
-                        history::save(&self.config.history_dir(), other_id, other_entries)
+                        history::save_async(&self.config.history_dir(), other_id, other_entries).await
                     {
                         tracing::warn!("Failed to save rerun annotation for {other_id}: {e}");
                     }
@@ -659,7 +659,7 @@ impl RunnerManager {
                             }
                         }
                         if let Err(e) =
-                            history::save(&self.config.history_dir(), runner_id, entries)
+                            history::save_async(&self.config.history_dir(), runner_id, entries).await
                         {
                             tracing::warn!("Failed to backfill job_number for {runner_id}: {e}");
                         }
@@ -1191,12 +1191,14 @@ impl RunnerManager {
         container: Option<types::ContainerConfig>,
     ) -> Result<RunnerInfo> {
         self.create_with_intent(
-            repo_full_name,
-            name,
-            labels,
-            mode,
+            types::CreateRunnerRequest {
+                repo_full_name: repo_full_name.to_string(),
+                name,
+                labels,
+                mode,
+                container,
+            },
             group_id,
-            container,
             false,
         )
         .await
@@ -1212,33 +1214,34 @@ impl RunnerManager {
         container: Option<types::ContainerConfig>,
     ) -> Result<RunnerInfo> {
         self.create_with_intent(
-            repo_full_name,
-            name,
-            labels,
-            mode,
+            types::CreateRunnerRequest {
+                repo_full_name: repo_full_name.to_string(),
+                name,
+                labels,
+                mode,
+                container,
+            },
             group_id,
-            container,
             true,
         )
         .await
     }
 
-    // This private adapter mirrors the public creation inputs and adds one
-    // atomic persistence flag. Keeping the arguments explicit avoids a second,
-    // duplicative request type solely for internal transaction handling.
-    #[allow(clippy::too_many_arguments)]
     async fn create_with_intent(
         &self,
-        repo_full_name: &str,
-        name: Option<String>,
-        labels: Option<Vec<String>>,
-        mode: Option<RunnerMode>,
+        request: types::CreateRunnerRequest,
         group_id: Option<String>,
-        container: Option<types::ContainerConfig>,
         desired: bool,
     ) -> Result<RunnerInfo> {
-        Self::validate_create_request(
+        let types::CreateRunnerRequest {
             repo_full_name,
+            name,
+            labels,
+            mode,
+            container,
+        } = request;
+        Self::validate_create_request(
+            &repo_full_name,
             name.as_deref(),
             mode.as_ref(),
             container.as_ref(),
@@ -1921,9 +1924,16 @@ impl RunnerManager {
         // references this runner. A failed write therefore cannot resurrect a
         // deleted runner with a missing work directory on the next launch.
         self.processes.write().await.remove(id);
-        self.delete_job_history(id).await;
+        if let Err(error) = self.delete_job_history(id).await {
+            tracing::warn!(runner_id = %id, %error, "Deleted runner history cleanup failed");
+        }
         if let Some(runner) = removed {
-            let _ = std::fs::remove_dir_all(&runner.config.work_dir);
+            let work_dir = runner.config.work_dir;
+            if let Err(error) = tokio::fs::remove_dir_all(&work_dir).await {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(path = %work_dir.display(), %error, "Deleted runner directory cleanup failed");
+                }
+            }
         }
         Ok(())
     }
@@ -2587,7 +2597,9 @@ impl RunnerManager {
                                 let mut hist = job_history_arc.write().await;
                                 let entries = hist.entry(rid.clone()).or_default();
                                 history::append(entries, entry.clone(), &self_name);
-                                if let Err(e) = history::save(&history_dir, &rid, entries) {
+                                if let Err(e) =
+                                    history::save_async(&history_dir, &rid, entries).await
+                                {
                                     tracing::warn!("Failed to save job history for {}: {}", rid, e);
                                 }
 
@@ -2623,11 +2635,13 @@ impl RunnerManager {
                                                 }
                                             }
                                             if changed {
-                                                if let Err(e) = history::save(
+                                                if let Err(e) = history::save_async(
                                                     &history_dir,
                                                     other_id,
                                                     other_entries,
-                                                ) {
+                                                )
+                                                .await
+                                                {
                                                     tracing::warn!("Failed to save rerun annotation for {other_id}: {e}");
                                                 }
                                                 let _ = event_tx_stdout.send(RunnerEvent {
@@ -2790,7 +2804,10 @@ impl RunnerManager {
                                             if let Err(error) = docker::remove_container(&docker, &container_id).await {
                                                 tracing::warn!(%runner_id, %error, "Exited container cleanup failed");
                                             }
-                                            break format!("exit code {code}");
+                                            break match code {
+                                                Some(code) => format!("exit code {code}"),
+                                                None => "container no longer exists".to_string(),
+                                            };
                                         }
                                         Err(error) => {
                                             tracing::warn!(%runner_id, %error, "Container exit unconfirmed; retaining supervision");
@@ -3186,7 +3203,7 @@ impl RunnerManager {
         let mut hist = self.job_history.write().await;
         let entries = hist.entry(runner_id.to_string()).or_default();
         history::append(entries, entry.clone(), &runner_name);
-        if let Err(e) = history::save(&self.config.history_dir(), runner_id, entries) {
+        if let Err(e) = history::save_async(&self.config.history_dir(), runner_id, entries).await {
             tracing::warn!("Failed to save job history for {}: {}", runner_id, e);
         }
         drop(hist);
@@ -3202,11 +3219,15 @@ impl RunnerManager {
     }
 
     /// Delete job history for a runner.
-    pub async fn delete_job_history(&self, runner_id: &str) {
-        self.job_history.write().await.remove(runner_id);
-        if let Err(e) = history::delete(&self.config.history_dir(), runner_id) {
-            tracing::warn!("Failed to delete job history for {}: {}", runner_id, e);
-        }
+    pub async fn delete_job_history(&self, runner_id: &str) -> Result<()> {
+        let mut hist = self.job_history.write().await;
+        let history_dir = self.config.history_dir();
+        let id = runner_id.to_string();
+        tokio::task::spawn_blocking(move || history::delete(&history_dir, &id))
+            .await
+            .context("history deletion task failed")??;
+        hist.remove(runner_id);
+        Ok(())
     }
 
     /// Delete a single job history entry by its `started_at` timestamp.
@@ -3218,12 +3239,13 @@ impl RunnerManager {
         let entries = hist
             .get_mut(runner_id)
             .ok_or_else(|| anyhow::anyhow!("No history for runner"))?;
-        let before = entries.len();
-        entries.retain(|e| e.started_at != ts);
-        if entries.len() == before {
+        let mut updated = entries.clone();
+        updated.retain(|e| e.started_at != ts);
+        if updated.len() == entries.len() {
             anyhow::bail!("No matching history entry found");
         }
-        history::save(&self.config.history_dir(), runner_id, entries)?;
+        history::save_async(&self.config.history_dir(), runner_id, &updated).await?;
+        *entries = updated;
         Ok(())
     }
 

@@ -248,6 +248,7 @@ async fn run_tui() -> Result<()> {
                         handle_action(&client, &mut app, action, event_tx.clone()).await;
                     }
                 }
+                AppEvent::InputError(message) => return Err(anyhow::anyhow!(message)),
                 AppEvent::Tick => {
                     poll_counter += 1;
                     // Refresh runners every tick

@@ -57,10 +57,12 @@ pub fn atomic_write(path: &Path, contents: &[u8], unix_mode: Option<u32>) -> Res
         std::fs::rename(&temp, path)
             .with_context(|| format!("Failed to replace {}", path.display()))?;
 
+        // The replacement is already committed. A directory sync failure
+        // means crash durability is uncertain, not that the old file remains.
         #[cfg(unix)]
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .with_context(|| format!("Failed to sync {}", parent.display()))?;
+        if let Err(error) = File::open(parent).and_then(|directory| directory.sync_all()) {
+            tracing::warn!(path = %parent.display(), %error, "State replaced but directory sync failed");
+        }
         Ok(())
     })();
 
@@ -99,6 +101,16 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp"))
             .count();
         assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn failed_replacement_preserves_existing_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state");
+        std::fs::create_dir(&path).unwrap();
+        assert!(atomic_write(&path, b"new", Some(0o600)).is_err());
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[cfg(unix)]

@@ -61,7 +61,15 @@ describe("useJobSteps", () => {
     mockedApi.getRunnerSteps.mockResolvedValue({
       job_name: "CI",
       steps_discovered: 1,
-      steps: [{ number: 1, name: "Build", status: "succeeded" }],
+      steps: [
+        {
+          number: 1,
+          name: "Build",
+          status: "succeeded",
+          started_at: null,
+          completed_at: null,
+        },
+      ],
     });
     mockedApi.getStepLogs
       .mockRejectedValueOnce(new Error("offline"))
