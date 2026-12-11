@@ -9,6 +9,19 @@ This file is auto-generated from [Conventional Commits](https://www.conventional
 
 ---
 
+## [0.12.7](https://github.com/lgg/homerun/compare/v0.12.6...v0.12.7) (2026-12-11)
+
+### Reliability and code quality
+
+- Harden runner lifecycle admission, shutdown and recovery; wait for admitted state mutations and scan commits.
+- Preserve confirmed runner identity, credential state and complete persisted snapshots when external operations fail.
+- Improve GitHub Actions run and job validation, workflow inspection, log parsing, bounded caches and streaming error reporting.
+- Retain cache transaction ownership after request cancellation and publish validated runner cache markers atomically.
+- Reject partial Docker metrics and distinguish failed image inspection from a missing image.
+- Validate runner version caches, write them atomically, and surface inaccessible or damaged data.
+- Separate launchd output from structured daemon logs; distinguish service inspection errors from confirmed absence.
+- Strengthen regression tests for failure paths, concurrency, log persistence and shutdown.
+
 ## [0.12.6](https://github.com/lgg/homerun/compare/v0.12.5...v0.12.6) (2026-12-11)
 
 ### Reliability and code quality
