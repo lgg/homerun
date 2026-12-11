@@ -492,14 +492,16 @@ mod tests {
         use tower::ServiceExt;
         let state = AppState::new_test();
         state.close_mutation_admission();
-        let app = Router::new().route("/mutation", post(|| async {
-            panic!("Closed admission must reject the handler");
-            #[allow(unreachable_code)]
-            ()
+        let invoked = Arc::new(AtomicBool::new(false));
+        let handler_invoked = invoked.clone();
+        let app = Router::new().route("/mutation", post(move || {
+            let handler_invoked = handler_invoked.clone();
+            async move { handler_invoked.store(true, Ordering::SeqCst); }
         })).layer(axum::middleware::from_fn_with_state(state, complete_mutation));
         let response = app.oneshot(Request::builder().method("POST")
             .uri("/mutation").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!invoked.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

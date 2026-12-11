@@ -540,9 +540,8 @@ fn extract_annotation_message(json: &str) -> Result<Option<String>> {
 
 /// Parse raw GitHub Actions job log text into sections by step name.
 ///
-/// The log format uses `##[group]Step Name` / `##[endgroup]` markers to delimit
-/// steps, with each line prefixed by a 29-character timestamp
-/// (`2026-03-23T07:54:51.0000000Z `).
+/// The log format uses `##[group]Step Name` / `##[endgroup]` markers.
+/// A line may have an RFC 3339 timestamp prefix with variable fractional precision.
 ///
 /// Returns a `Vec<(step_name, log_content)>`.
 pub fn parse_job_log_sections(raw_log: &str) -> Vec<(String, String)> {

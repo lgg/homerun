@@ -75,7 +75,7 @@ async fn drain_and_shutdown(state: &AppState, preserve_services: bool) -> anyhow
         state.runner_manager.wait_for_lifecycle_operations_to_finish().await;
         Ok::<_, anyhow::Error>(permit)
     }).await;
-    let _admitted = match drain {
+    let admitted = match drain {
         Ok(Ok(permit)) => permit,
         outcome => {
             // No runner stop has started. Existing operations retain ownership
@@ -122,7 +122,7 @@ async fn drain_and_shutdown(state: &AppState, preserve_services: bool) -> anyhow
     if !failures.is_empty() {
         state.runner_manager.cancel_shutdown_operation().await;
         state.reopen_mutation_admission();
-        drop(_admitted);
+        drop(admitted);
         for id in stopped.into_iter().chain(failures.iter().map(|(id, _)| id.clone())) {
             state.runner_manager.schedule_recovery(id);
         }

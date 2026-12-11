@@ -76,7 +76,7 @@ pub struct RerunRequest {
 /// Handles both formats:
 /// - "https://github.com/owner/repo/actions/runs/12345"
 /// - "https://github.com/owner/repo/actions/runs/12345/job/67890"
-fn parse_run_id(run_url: &str) -> Option<u64> {
+fn parse_run_id(run_url: &str, expected_owner: &str, expected_repo: &str) -> Option<u64> {
     let url = reqwest::Url::parse(run_url).ok()?;
     if url.scheme() != "https" || url.host_str() != Some("github.com")
         || !url.username().is_empty() || url.password().is_some() || url.port().is_some()
@@ -86,7 +86,8 @@ fn parse_run_id(run_url: &str) -> Option<u64> {
     let parts: Vec<_> = url.path_segments()?.collect();
     match parts.as_slice() {
         [owner, repo, "actions", "runs", id] | [owner, repo, "actions", "runs", id, "job", _]
-            if !owner.is_empty() && !repo.is_empty() => id.parse::<u64>().ok().filter(|id| *id > 0),
+            if owner.eq_ignore_ascii_case(expected_owner) && repo.eq_ignore_ascii_case(expected_repo) =>
+                id.parse::<u64>().ok().filter(|id| *id > 0),
         _ => None,
     }
 }
@@ -102,7 +103,7 @@ pub async fn rerun_workflow(
         .await
         .ok_or_else(|| (StatusCode::NOT_FOUND, format!("Runner '{id}' not found")))?;
 
-    let run_id = parse_run_id(&req.run_url)
+    let run_id = parse_run_id(&req.run_url, &runner.config.repo_owner, &runner.config.repo_name)
         .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid run_url".to_string()))?;
 
     let token = state.auth.token().await.ok_or_else(|| {
@@ -153,7 +154,7 @@ pub async fn get_run_status(
         .await
         .ok_or_else(|| (StatusCode::NOT_FOUND, format!("Runner '{id}' not found")))?;
 
-    let run_id = parse_run_id(&req.run_url)
+    let run_id = parse_run_id(&req.run_url, &runner.config.repo_owner, &runner.config.repo_name)
         .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid run_url".to_string()))?;
 
     let token = state.auth.token().await.ok_or_else(|| {
@@ -195,30 +196,32 @@ mod tests {
     #[test]
     fn test_parse_run_id_simple_url() {
         let url = "https://github.com/owner/repo/actions/runs/12345";
-        assert_eq!(parse_run_id(url), Some(12345));
+        assert_eq!(parse_run_id(url, "owner", "repo"), Some(12345));
     }
 
     #[test]
     fn test_parse_run_id_with_job_suffix() {
         let url = "https://github.com/owner/repo/actions/runs/12345/job/67890";
-        assert_eq!(parse_run_id(url), Some(12345));
+        assert_eq!(parse_run_id(url, "owner", "repo"), Some(12345));
     }
 
     #[test]
     fn test_parse_run_id_invalid_url() {
-        assert_eq!(parse_run_id("not-a-url"), None);
+        assert_eq!(parse_run_id("not-a-url", "owner", "repo"), None);
     }
 
     #[test]
     fn rejects_run_ids_from_other_hosts_and_non_action_paths() {
-        assert_eq!(parse_run_id("https://example.com/owner/repo/actions/runs/123"), None);
-        assert_eq!(parse_run_id("https://github.com/owner/repo/runs/123"), None);
-        assert_eq!(parse_run_id("https://github.com/owner/repo/actions/runs/0"), None);
+        assert_eq!(parse_run_id("https://example.com/owner/repo/actions/runs/123", "owner", "repo"), None);
+        assert_eq!(parse_run_id("https://github.com/owner/repo/runs/123", "owner", "repo"), None);
+        assert_eq!(parse_run_id("https://github.com/owner/repo/actions/runs/0", "owner", "repo"), None);
+        assert_eq!(parse_run_id("https://github.com/other/repo/actions/runs/123", "owner", "repo"), None);
+        assert_eq!(parse_run_id("https://github.com/OWNER/REPO/actions/runs/123", "owner", "repo"), Some(123));
     }
 
     #[test]
     fn test_parse_run_id_no_runs_segment() {
-        assert_eq!(parse_run_id("https://github.com/owner/repo"), None);
+        assert_eq!(parse_run_id("https://github.com/owner/repo", "owner", "repo"), None);
     }
 
     #[tokio::test]

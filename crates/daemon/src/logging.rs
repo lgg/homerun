@@ -209,7 +209,7 @@ struct MessageVisitor {
 fn sensitive_field(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     ["token", "password", "secret", "authorization", "credential"]
-        .iter().any(|needle| name.contains(needle))
+        .iter().any(|needle| name.contains(*needle))
 }
 
 fn limit_message(mut message: String) -> String {

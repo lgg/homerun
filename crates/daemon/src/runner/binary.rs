@@ -53,11 +53,11 @@ pub fn detect_platform() -> (&'static str, &'static str) {
 /// Returns the version string without the "v" prefix (e.g., "2.321.0").
 pub async fn get_latest_runner_version() -> Result<String> {
     let octocrab = octocrab::instance();
-    let release = octocrab
-        .repos("actions", "runner")
-        .releases()
-        .get_latest()
+    let repos = octocrab.repos("actions", "runner");
+    let releases = repos.releases();
+    let release = tokio::time::timeout(std::time::Duration::from_secs(30), releases.get_latest())
         .await
+        .context("Latest runner version request timed out")?
         .context("Failed to fetch latest runner release from GitHub")?;
 
     let tag = release.tag_name;
