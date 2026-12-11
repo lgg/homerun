@@ -16,17 +16,27 @@ pub fn is_bad_credentials(err: &anyhow::Error) -> bool {
 pub struct GitHubClient {
     octocrab: octocrab::Octocrab,
     token: String,
+    http: reqwest::Client,
 }
 
 impl GitHubClient {
     pub fn new(token: Option<String>) -> Result<Self> {
-        let Some(token) = token else {
+        let Some(token) = token.filter(|value| !value.trim().is_empty()) else {
             bail!("Not authenticated — please login first");
         };
         let octocrab = octocrab::Octocrab::builder()
             .personal_token(token.clone())
             .build()?;
-        Ok(Self { octocrab, token })
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(30))
+            .build()?;
+        Ok(Self { octocrab, token, http })
+    }
+
+    pub(crate) fn credential_fingerprint(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(self.token.as_bytes()).into()
     }
 
     pub async fn list_repos(&self) -> Result<Vec<RepoInfo>> {
@@ -240,25 +250,16 @@ impl GitHubClient {
         }
 
         let route = format!("/repos/{owner}/{repo}/actions/runs?status=in_progress");
-        let runs: RunsResponse = match self.octocrab.get(&route, None::<&()>).await {
-            Ok(r) => r,
-            Err(_) => return Ok(None),
-        };
+        let runs: RunsResponse = self.octocrab.get(&route, None::<&()>).await
+            .context("Cannot list workflow runs")?;
 
         for run in runs.workflow_runs {
             let jobs_route = format!("/repos/{owner}/{repo}/actions/runs/{}/jobs", run.id);
-            let jobs: JobsResponse = match self.octocrab.get(&jobs_route, None::<&()>).await {
-                Ok(j) => j,
-                Err(_) => continue,
-            };
+            let jobs: JobsResponse = self.octocrab.get(&jobs_route, None::<&()>).await
+                .context("Cannot list workflow jobs")?;
 
-            // Match by runner_name if available, otherwise fall back to job name
-            let matched_job = jobs.jobs.iter().find(|j| {
-                if let Some(rn) = j.runner_name.as_deref() {
-                    rn == runner_name
-                } else {
-                    j.name == job_name
-                }
+             let matched_job = jobs.jobs.iter().find(|job| {
+                job.runner_name.as_deref() == Some(runner_name) && job.name == job_name
             });
 
             if let Some(job) = matched_job {
@@ -328,24 +329,16 @@ impl GitHubClient {
 
         // Query recent runs (no status filter) to catch just-completed runs
         let route = format!("/repos/{owner}/{repo}/actions/runs?per_page=5");
-        let runs: RunsResponse = match self.octocrab.get(&route, None::<&()>).await {
-            Ok(r) => r,
-            Err(_) => return Ok(None),
-        };
+        let runs: RunsResponse = self.octocrab.get(&route, None::<&()>).await
+            .context("Cannot list workflow runs")?;
 
         for run in runs.workflow_runs {
             let jobs_route = format!("/repos/{owner}/{repo}/actions/runs/{}/jobs", run.id);
-            let jobs: JobsResponse = match self.octocrab.get(&jobs_route, None::<&()>).await {
-                Ok(j) => j,
-                Err(_) => continue,
-            };
+            let jobs: JobsResponse = self.octocrab.get(&jobs_route, None::<&()>).await
+                .context("Cannot list workflow jobs")?;
 
-            let matched_job = jobs.jobs.iter().find(|j| {
-                if let Some(rn) = j.runner_name.as_deref() {
-                    rn == runner_name
-                } else {
-                    j.name == job_name
-                }
+            let matched_job = jobs.jobs.iter().find(|job| {
+                job.runner_name.as_deref() == Some(runner_name) && job.name == job_name
             });
 
             if let Some(job) = matched_job {
@@ -395,7 +388,7 @@ impl GitHubClient {
     pub async fn rerun_workflow(&self, owner: &str, repo: &str, run_id: u64) -> Result<()> {
         let url =
             format!("https://api.github.com/repos/{owner}/{repo}/actions/runs/{run_id}/rerun");
-        let client = reqwest::Client::new();
+        let client = &self.http;
         let response = client
             .post(&url)
             .header("Authorization", format!("Bearer {}", self.token))
@@ -419,7 +412,7 @@ impl GitHubClient {
     /// plain text. Since octocrab expects JSON responses, we use reqwest directly.
     pub async fn get_job_logs(&self, owner: &str, repo: &str, job_id: u64) -> Result<String> {
         let url = format!("https://api.github.com/repos/{owner}/{repo}/actions/jobs/{job_id}/logs");
-        let client = reqwest::Client::new();
+        let client = &self.http;
         let response = client
             .get(&url)
             .header("Authorization", format!("Bearer {}", self.token))
@@ -435,8 +428,19 @@ impl GitHubClient {
             );
         }
 
-        let body = response.text().await?;
-        Ok(body)
+        const MAX_LOG_BYTES: usize = 8 * 1024 * 1024;
+        if response.content_length().is_some_and(|size| size > MAX_LOG_BYTES as u64) {
+            bail!("Job log exceeds the 8 MiB retrieval limit");
+        }
+        let mut response = response;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_LOG_BYTES {
+                bail!("Job log exceeds the 8 MiB retrieval limit");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     /// Fetch the error/failure message for a completed job via check-run annotations.
@@ -474,19 +478,13 @@ impl GitHubClient {
         let mut job_id = None;
         for run in runs.workflow_runs {
             let jobs_route = format!("/repos/{owner}/{repo}/actions/runs/{}/jobs", run.id);
-            if let Ok(jobs) = self
-                .octocrab
-                .get::<JobsResponse, _, _>(&jobs_route, None::<&()>)
-                .await
-            {
-                if let Some(j) = jobs
-                    .jobs
-                    .iter()
-                    .find(|j| j.runner_name.as_deref() == Some(runner_name) || j.name == job_name)
-                {
-                    job_id = Some(j.id);
-                    break;
-                }
+            let jobs: JobsResponse = self.octocrab.get(&jobs_route, None::<&()>).await
+                .context("Cannot list jobs for failure annotations")?;
+            if let Some(job) = jobs.jobs.iter().find(|job| {
+                job.runner_name.as_deref() == Some(runner_name) && job.name == job_name
+            }) {
+                job_id = Some(job.id);
+                break;
             }
         }
 
@@ -511,7 +509,7 @@ impl GitHubClient {
     ) -> Result<Option<String>> {
         let url =
             format!("https://api.github.com/repos/{owner}/{repo}/check-runs/{job_id}/annotations");
-        let client = reqwest::Client::new();
+        let client = &self.http;
         let response = client
             .get(&url)
             .header("Authorization", format!("Bearer {}", self.token))
@@ -520,24 +518,24 @@ impl GitHubClient {
             .send()
             .await?;
 
-        if !response.status().is_success() {
-            return Ok(None);
-        }
-
+        let response = response.error_for_status()?;
         let body = response.text().await?;
-        Ok(extract_annotation_message(&body))
+        extract_annotation_message(&body)
     }
 }
 
 /// Extract the first annotation message from a GitHub check-run annotations JSON response.
-fn extract_annotation_message(json: &str) -> Option<String> {
+fn extract_annotation_message(json: &str) -> Result<Option<String>> {
     #[derive(Deserialize)]
     struct Annotation {
         message: Option<String>,
+        annotation_level: Option<String>,
     }
 
-    let annotations: Vec<Annotation> = serde_json::from_str(json).ok()?;
-    annotations.into_iter().find_map(|a| a.message)
+    let annotations: Vec<Annotation> = serde_json::from_str(json)?;
+    Ok(annotations.into_iter()
+        .filter(|annotation| annotation.annotation_level.as_deref() == Some("failure"))
+        .find_map(|annotation| annotation.message))
 }
 
 /// Parse raw GitHub Actions job log text into sections by step name.
@@ -553,9 +551,9 @@ pub fn parse_job_log_sections(raw_log: &str) -> Vec<(String, String)> {
     let mut current_lines: Vec<String> = Vec::new();
 
     for line in raw_log.lines() {
-        // Strip the timestamp prefix (29 chars: 28 for timestamp + 'Z', then a space)
-        let content = if line.len() > 29 { &line[29..] } else { line };
-        let content = content.trim_start();
+        let content = line.split_once(' ')
+            .filter(|(prefix, _)| chrono::DateTime::parse_from_rfc3339(prefix).is_ok())
+            .map_or(line, |(_, content)| content);
 
         if let Some(name) = content.strip_prefix("##[group]") {
             // Close any open section before starting a new one
@@ -612,11 +610,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_github_client_empty_token_creates_ok() {
-        // An empty token string is still a Some(...), so it should build successfully
-        // — authentication errors only surface when making actual API calls.
-        let result = GitHubClient::new(Some(String::new()));
-        assert!(result.is_ok());
+    async fn test_github_client_rejects_empty_token() {
+        assert!(GitHubClient::new(Some(String::new())).is_err());
+        assert!(GitHubClient::new(Some("  ".into())).is_err());
     }
 
     #[test]
@@ -762,10 +758,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_list_repos_with_empty_token_returns_err() {
-        // An empty string token will fail GitHub's API validation
-        let client = GitHubClient::new(Some(String::new())).unwrap();
-        let result = client.list_repos().await;
-        assert!(result.is_err(), "expected error with empty token");
+        assert!(GitHubClient::new(Some(String::new())).is_err());
     }
 
     #[test]
@@ -797,6 +790,12 @@ mod tests {
     }
 
     #[test]
+    fn log_parser_preserves_unicode_without_timestamp_and_indentation() {
+        let sections = parse_job_log_sections("##[group]Build\nабвгдежзийклмнопрстуфхцчшщ\n2026-03-23T07:54:51.000Z   indented\n##[endgroup]");
+        assert_eq!(sections, vec![("Build".into(), "абвгдежзийклмнопрстуфхцчшщ\n  indented".into())]);
+    }
+
+    #[test]
     fn test_parse_job_log_empty_input() {
         let sections = parse_job_log_sections("");
         assert!(sections.is_empty());
@@ -804,12 +803,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_list_workflows_with_labels_empty_token_returns_error() {
-        let client = GitHubClient::new(Some(String::new())).unwrap();
-        let labels = vec!["self-hosted".to_string()];
-        let result = client
-            .list_workflows_with_labels("any-owner", "any-repo", &labels)
-            .await;
-        assert!(result.is_err());
+        assert!(GitHubClient::new(Some(String::new())).is_err());
     }
 
     #[test]
@@ -818,7 +812,7 @@ mod tests {
             {"message": "Canceling since a higher priority waiting request exists", "annotation_level": "failure"},
             {"message": "The operation was canceled.", "annotation_level": "failure"}
         ]"#;
-        let result = extract_annotation_message(json);
+        let result = extract_annotation_message(json).unwrap();
         assert_eq!(
             result.as_deref(),
             Some("Canceling since a higher priority waiting request exists")
@@ -830,7 +824,7 @@ mod tests {
         let json = r#"[
             {"message": "Process completed with exit code 1.", "annotation_level": "failure"}
         ]"#;
-        let result = extract_annotation_message(json);
+        let result = extract_annotation_message(json).unwrap();
         assert_eq!(
             result.as_deref(),
             Some("Process completed with exit code 1.")
@@ -840,34 +834,33 @@ mod tests {
     #[test]
     fn test_extract_annotation_message_empty_annotations() {
         let json = "[]";
-        let result = extract_annotation_message(json);
+        let result = extract_annotation_message(json).unwrap();
         assert!(result.is_none());
     }
 
     #[test]
     fn test_extract_annotation_message_no_message_field() {
         let json = r#"[{"annotation_level": "failure"}]"#;
-        let result = extract_annotation_message(json);
+        let result = extract_annotation_message(json).unwrap();
         assert!(result.is_none());
     }
 
     #[test]
     fn test_extract_annotation_message_null_message() {
         let json = r#"[{"message": null}]"#;
-        let result = extract_annotation_message(json);
+        let result = extract_annotation_message(json).unwrap();
         assert!(result.is_none());
     }
 
     #[test]
     fn test_extract_annotation_message_invalid_json() {
-        let result = extract_annotation_message("not json");
-        assert!(result.is_none());
+        assert!(extract_annotation_message("not json").is_err());
     }
 
     #[test]
     fn test_extract_annotation_message_skips_null_finds_real() {
-        let json = r#"[{"message": null}, {"message": "Real error"}]"#;
-        let result = extract_annotation_message(json);
+        let json = r#"[{"message": null, "annotation_level": "failure"}, {"message": "Warning", "annotation_level": "warning"}, {"message": "Real error", "annotation_level": "failure"}]"#;
+        let result = extract_annotation_message(json).unwrap();
         assert_eq!(result.as_deref(), Some("Real error"));
     }
 }

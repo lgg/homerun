@@ -77,9 +77,18 @@ pub struct RerunRequest {
 /// - "https://github.com/owner/repo/actions/runs/12345"
 /// - "https://github.com/owner/repo/actions/runs/12345/job/67890"
 fn parse_run_id(run_url: &str) -> Option<u64> {
-    let parts: Vec<&str> = run_url.split('/').collect();
-    let runs_idx = parts.iter().position(|&p| p == "runs")?;
-    parts.get(runs_idx + 1)?.parse().ok()
+    let url = reqwest::Url::parse(run_url).ok()?;
+    if url.scheme() != "https" || url.host_str() != Some("github.com")
+        || !url.username().is_empty() || url.password().is_some() || url.port().is_some()
+    {
+        return None;
+    }
+    let parts: Vec<_> = url.path_segments()?.collect();
+    match parts.as_slice() {
+        [owner, repo, "actions", "runs", id] | [owner, repo, "actions", "runs", id, "job", _]
+            if !owner.is_empty() && !repo.is_empty() => id.parse::<u64>().ok().filter(|id| *id > 0),
+        _ => None,
+    }
 }
 
 pub async fn rerun_workflow(
@@ -198,6 +207,13 @@ mod tests {
     #[test]
     fn test_parse_run_id_invalid_url() {
         assert_eq!(parse_run_id("not-a-url"), None);
+    }
+
+    #[test]
+    fn rejects_run_ids_from_other_hosts_and_non_action_paths() {
+        assert_eq!(parse_run_id("https://example.com/owner/repo/actions/runs/123"), None);
+        assert_eq!(parse_run_id("https://github.com/owner/repo/runs/123"), None);
+        assert_eq!(parse_run_id("https://github.com/owner/repo/actions/runs/0"), None);
     }
 
     #[test]

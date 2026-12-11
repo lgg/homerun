@@ -1696,66 +1696,41 @@ impl RunnerManager {
         &self,
         runner_id: &str,
         step_number: u16,
-    ) -> Option<crate::api::steps::StepLogsResponse> {
-        // 1. Get step info to find the step name
-        let steps_response = self.get_steps(runner_id).await?;
-        let step = steps_response
-            .steps
-            .iter()
-            .find(|s| s.number == step_number)?;
+    ) -> Result<Option<crate::api::steps::StepLogsResponse>> {
+        let Some(steps_response) = self.get_steps(runner_id).await else { return Ok(None) };
+        let Some(step) = steps_response.steps.iter().find(|step| step.number == step_number) else {
+            return Ok(None);
+        };
         let step_name = step.name.clone();
-
-        // 2. Get job_id from job_context
-        let runners = self.runners.read().await;
-        let runner = runners.get(runner_id)?;
-        let job_id = runner.job_context.as_ref()?.job_id?;
-        let owner = runner.config.repo_owner.clone();
-        let repo = runner.config.repo_name.clone();
-        drop(runners);
-
-        // 3. Get auth token (same pattern as start_job_context_poller)
-        let token = self.current_auth_token().await;
-        let token = token?;
-        let gh = crate::github::GitHubClient::new(Some(token)).ok()?;
-
-        // 4. Fetch via cache
-        let raw_log = match self
-            .step_log_cache
-            .get_or_fetch(job_id, &gh, &owner, &repo)
-            .await
-        {
-            Ok(log) => log,
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to fetch job logs for runner {} (job_id={}): {:#}",
-                    runner_id,
-                    job_id,
-                    e
-                );
-                return None;
-            }
+        let (job_id, owner, repo) = {
+            let runners = self.runners.read().await;
+            let Some(runner) = runners.get(runner_id) else { return Ok(None) };
+            let Some(job_id) = runner.job_context.as_ref().and_then(|context| context.job_id) else {
+                return Ok(None);
+            };
+            (job_id, runner.config.repo_owner.clone(), runner.config.repo_name.clone())
         };
+        let token = self.current_auth_token().await.context("Authentication required for step logs")?;
+        let gh = GitHubClient::new(Some(token.clone()))?;
+        let raw_log = self.step_log_cache.get_or_fetch(job_id, &gh, &owner, &repo).await?;
+        if self.current_auth_token().await.as_deref() != Some(token.as_str()) {
+            bail!("Authentication changed while fetching step logs");
+        }
+        let still_current = self.runners.read().await.get(runner_id)
+            .and_then(|runner| runner.job_context.as_ref())
+            .and_then(|context| context.job_id) == Some(job_id);
+        if !still_current {
+            return Ok(None);
+        }
         let sections = crate::github::parse_job_log_sections(&raw_log);
-
-        // 5. Match by step name (not index)
-        let section = match sections.iter().find(|(name, _)| name == &step_name) {
-            Some(s) => s,
-            None => {
-                tracing::debug!(
-                    "Step '{}' not found in job log sections (found: {:?})",
-                    step_name,
-                    sections.iter().map(|(n, _)| n).collect::<Vec<_>>()
-                );
-                return None;
-            }
+        let Some(section) = sections.iter().find(|(name, _)| name == &step_name) else {
+            return Ok(None);
         };
-        let lines: Vec<String> = section.1.lines().map(|l| l.to_string()).collect();
-
-        Some(crate::api::steps::StepLogsResponse {
+        Ok(Some(crate::api::steps::StepLogsResponse {
             step_number,
             step_name,
-            lines,
-        })
+            lines: section.1.lines().map(str::to_owned).collect(),
+        }))
     }
 
     pub async fn has_active_process(&self, id: &str) -> bool {

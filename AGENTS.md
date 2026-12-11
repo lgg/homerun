@@ -60,3 +60,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and the pull request checklist.
 - API shutdown and OS signals must share the same lifecycle admission barrier. Cancellation and durable commit must have an explicit linearization point.
 
 - Shutdown must drain already-admitted durable mutations and scan commits before releasing process ownership. Remote named-pipe clients are not admitted to the local daemon IPC endpoint.
+
+- Bound cache memory by both entry count and item size. Scope private cached data to the credential and repository, and do not cache error responses as successful data.
+- Log parsing must preserve UTF-8 and meaningful whitespace. A missing result must not hide a failed upstream request or malformed response.
+- Match GitHub jobs by confirmed runner identity and job name rather than a name-only fallback. Download large archives incrementally with limits rather than buffering entire archives in memory.

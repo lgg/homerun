@@ -62,6 +62,9 @@ pub async fn get_latest_runner_version() -> Result<String> {
 
     let tag = release.tag_name;
     let version = tag.strip_prefix('v').unwrap_or(&tag).to_string();
+    if version.split('.').count() != 3 || !version.split('.').all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())) {
+        anyhow::bail!("Unexpected runner version tag");
+    }
     Ok(version)
 }
 
@@ -75,7 +78,7 @@ pub async fn ensure_runner_binary(cache_dir: &Path) -> Result<PathBuf> {
     let version = get_latest_runner_version()
         .await
         .context("Failed to determine latest runner version")?;
-    let runner_dir = cache_dir.join(format!("runner-{version}"));
+    let runner_dir = cache_dir.join(format!("runner-{version}-{os}-{arch}"));
     fetch_and_cache(runner_dir, &version, os, arch).await
 }
 
@@ -124,7 +127,7 @@ async fn fetch_and_cache(
     // A previous download/extraction may have died after creating `run.sh`
     // but before the archive was complete. Never layer a new extraction over
     // a directory whose completeness is unknown.
-    if runner_dir.exists() {
+    if runner_dir.try_exists()? {
         tracing::warn!(
             "Discarding incomplete runner cache at {:?} before re-download",
             runner_dir
@@ -144,7 +147,11 @@ async fn fetch_and_cache(
 
     tracing::info!("Downloading runner from {}", url);
 
-    let response = reqwest::get(&url)
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(300))
+        .build()?;
+    let response = client.get(&url).send()
         .await
         .with_context(|| format!("Failed to download runner from {url}"))?;
 
@@ -155,14 +162,23 @@ async fn fetch_and_cache(
     let ext = if os == "win" { "zip" } else { "tar.gz" };
     let archive_path = runner_dir.join(format!("actions-runner-{os}-{arch}-{version}.{ext}"));
 
-    let bytes = response
-        .bytes()
-        .await
-        .context("Failed to read runner archive bytes")?;
-
-    tokio::fs::write(&archive_path, &bytes)
-        .await
-        .with_context(|| format!("Failed to write runner archive to {:?}", archive_path))?;
+    use tokio::io::AsyncWriteExt;
+    const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+    if response.content_length().is_some_and(|size| size > MAX_ARCHIVE_BYTES) {
+        anyhow::bail!("Runner archive exceeds the download size limit");
+    }
+    let mut response = response;
+    let mut archive = tokio::fs::File::create(&archive_path).await?;
+    let mut downloaded = 0u64;
+    while let Some(chunk) = response.chunk().await? {
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if downloaded > MAX_ARCHIVE_BYTES {
+            anyhow::bail!("Runner archive exceeds the download size limit");
+        }
+        archive.write_all(&chunk).await?;
+    }
+    archive.sync_all().await?;
+    drop(archive);
 
     tracing::info!("Extracting runner archive to {:?}", runner_dir);
 
@@ -184,6 +200,7 @@ async fn fetch_and_cache(
         .context("Zip extraction task panicked")??;
     } else {
         let status = tokio::process::Command::new("tar")
+            .kill_on_drop(true)
             .arg("xzf")
             .arg(&archive_path)
             .arg("-C")

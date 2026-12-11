@@ -30,10 +30,17 @@ pub async fn get_step_logs(
     State(state): State<AppState>,
     Path((id, step_number)): Path<(String, u16)>,
 ) -> Result<Json<StepLogsResponse>, StatusCode> {
-    state
-        .runner_manager
-        .get_step_logs(&id, step_number)
-        .await
+    if state.runner_manager.get(&id).await.is_none() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if state.auth.token().await.is_none() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    state.runner_manager.get_step_logs(&id, step_number).await
+        .map_err(|error| {
+            tracing::warn!(runner_id = %id, %error, "Cannot retrieve step logs");
+            StatusCode::BAD_GATEWAY
+        })?
         .map(Json)
         .ok_or(StatusCode::NOT_FOUND)
 }

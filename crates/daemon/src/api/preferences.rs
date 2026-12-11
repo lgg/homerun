@@ -22,7 +22,6 @@ pub async fn update_preferences(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     *config = updated;
-    drop(config);
 
     state
         .notifications
@@ -30,6 +29,7 @@ pub async fn update_preferences(
     state
         .notifications
         .set_job_completions(prefs.notify_job_completions);
+    drop(config);
 
     Ok(Json(prefs))
 }
