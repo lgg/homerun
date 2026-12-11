@@ -78,10 +78,13 @@ impl AppState {
 
     #[cfg(test)]
     pub fn new_test() -> Self {
-        let config = Config::with_base_dir(tempfile::tempdir().unwrap().keep().join(".homerun"));
+        let directory = Arc::new(tempfile::tempdir().unwrap());
+        let config = Config::with_base_dir(directory.path().join(".homerun"));
         config.ensure_dirs().unwrap();
         let daemon_logs = DaemonLogState::new(&config.log_dir());
-        Self::new(config, daemon_logs)
+        let mut state = Self::new(config, daemon_logs);
+        state.runner_manager.retain_test_directory(directory);
+        state
     }
 
     /// Create a test AppState with a pre-authenticated AuthManager.
@@ -698,4 +701,17 @@ mod tests {
         let runners = state.runner_manager.list().await;
         assert!(runners.is_empty());
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn fixture_directory_lives_until_last_manager_clone() {
+    let state = AppState::new_test();
+    let base = state.config.read().await.base_dir().to_path_buf();
+    let manager = state.runner_manager.clone();
+    assert!(base.exists());
+    drop(state);
+    assert!(base.exists());
+    drop(manager);
+    assert!(!base.exists());
 }

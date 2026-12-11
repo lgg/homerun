@@ -133,6 +133,8 @@ pub struct RunnerManager {
     step_watcher: WorkerLogWatcher,
     pub step_log_cache: step_log_cache::StepLogCache,
     job_history: Arc<RwLock<HashMap<String, Vec<types::JobHistoryEntry>>>>,
+    #[cfg(test)]
+    _test_directory: Option<Arc<tempfile::TempDir>>,
 }
 
 /// Recursively copy the contents of `src` directory into `dst` directory.
@@ -219,7 +221,14 @@ impl RunnerManager {
             step_watcher: WorkerLogWatcher::new(),
             step_log_cache: step_log_cache::StepLogCache::new(),
             job_history: Arc::new(RwLock::new(HashMap::new())),
+            #[cfg(test)]
+            _test_directory: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retain_test_directory(&mut self, directory: Arc<tempfile::TempDir>) {
+        self._test_directory = Some(directory);
     }
 
     /// Attach an `AuthManager` so the runner manager can invalidate auth
@@ -643,31 +652,35 @@ impl RunnerManager {
                 } else {
                     (RunnerState::Offline, None)
                 }
-            } else if is_service {
-                // Service runners survive daemon restart — always check if process is alive
-                match find_runner_pid(&entry.config.work_dir).await? {
-                    Some(pid) if entry.was_running => (RunnerState::Online, Some(pid)),
-                    Some(_) => {
+            } else {
+                let reconciliation: Result<(RunnerState, Option<u32>)> = async {
+                    if is_service {
+                        match find_runner_pid(&entry.config.work_dir).await? {
+                            Some(pid) if entry.was_running => return Ok((RunnerState::Online, Some(pid))),
+                            Some(_) => kill_orphaned_processes(&entry.config.work_dir).await?,
+                            None => {}
+                        }
+                    } else if entry.was_running || entry.may_have_process.unwrap_or(true) {
                         kill_orphaned_processes(&entry.config.work_dir).await?;
-                        (RunnerState::Offline, None)
                     }
-                    None => {
-                        // Service runner's process died — should be restarted
+                    Ok((RunnerState::Offline, None))
+                }
+                .await;
+                match reconciliation {
+                    Ok((state, pid)) => {
+                        if entry.was_running && state == RunnerState::Offline {
+                            need_restart.push(id.clone());
+                        }
+                        (state, pid)
+                    }
+                    Err(error) => {
+                        restore_error = Some(format!("Previous native process status unconfirmed: {error:#}"));
                         if entry.was_running {
                             need_restart.push(id.clone());
                         }
-                        (RunnerState::Offline, None)
+                        (RunnerState::Error, None)
                     }
                 }
-            } else if entry.was_running || entry.may_have_process.unwrap_or(true) {
-                // Reconcile native processes even after an interrupted explicit stop.
-                kill_orphaned_processes(&entry.config.work_dir).await?;
-                if entry.was_running {
-                    need_restart.push(id.clone());
-                }
-                (RunnerState::Offline, None)
-            } else {
-                (RunnerState::Offline, None)
             };
             if entry.was_running || (is_service && state == RunnerState::Online) {
                 desired_running.insert(id.clone());
@@ -3012,6 +3025,24 @@ impl RunnerManager {
         self.desired_running.read().await.contains(runner_id)
     }
 
+    // Remove recovery ownership while holding the same lock used by scheduling.
+    // If an exit is already visible, retain ownership and handle that exit.
+    async fn finish_recovery_if_inactive(&self, runner_id: &str) -> bool {
+        let mut recovering = self.recovering.lock().await;
+        let should_recover = self.is_desired_running(runner_id).await
+            && self.get(runner_id).await.is_some_and(|runner| {
+                matches!(
+                    runner.state,
+                    RunnerState::Offline | RunnerState::Error | RunnerState::Registering | RunnerState::Stopping
+                )
+            });
+        if should_recover {
+            return false;
+        }
+        recovering.remove(runner_id);
+        true
+    }
+
     /// Keep retrying a runner that the user expects to be online. Retries are
     /// de-duplicated and back off to one attempt per minute. Explicit Stop or
     /// Delete clears `desired_running`, which cancels the loop.
@@ -3032,12 +3063,12 @@ impl RunnerManager {
                 let delay_secs = BACKOFF_SECS[attempt.min(BACKOFF_SECS.len() - 1)];
                 tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
 
-                if !manager.is_desired_running(&runner_id).await {
-                    break;
+                if manager.finish_recovery_if_inactive(&runner_id).await {
+                    return;
                 }
 
                 let Some(info) = manager.get(&runner_id).await else {
-                    break;
+                    continue;
                 };
                 match info.state {
                     RunnerState::Offline | RunnerState::Error => {}
@@ -3046,9 +3077,8 @@ impl RunnerManager {
                         // alive so it can resume if that attempt fails.
                         continue;
                     }
-                    RunnerState::Online | RunnerState::Busy => break,
-                    RunnerState::Stopping => continue,
-                    RunnerState::Creating | RunnerState::Deleting => break,
+                    RunnerState::Online | RunnerState::Busy | RunnerState::Stopping
+                    | RunnerState::Creating | RunnerState::Deleting => continue,
                 }
 
                 let Some(token) = manager.current_auth_token().await else {
@@ -3080,6 +3110,16 @@ impl RunnerManager {
                     continue;
                 }
 
+                // The user may have stopped this runner while recovery waited for admission.
+                if !manager.is_desired_running(&runner_id).await
+                    || !manager.get(&runner_id).await.is_some_and(|runner| {
+                        matches!(runner.state, RunnerState::Offline | RunnerState::Error)
+                    })
+                {
+                    manager.finish_start_operation(&runner_id).await;
+                    continue;
+                }
+
                 match manager.start_existing_reserved(&runner_id, &token).await {
                     Ok(()) => {
                         manager.finish_start_operation(&runner_id).await;
@@ -3088,7 +3128,8 @@ impl RunnerManager {
                             attempt = attempt + 1,
                             "Runner recovered after an unexpected exit"
                         );
-                        break;
+                        attempt = 0;
+                        continue;
                     }
                     Err(error) => {
                         attempt += 1;
@@ -3113,8 +3154,6 @@ impl RunnerManager {
                     }
                 }
             }
-
-            manager.recovering.lock().await.remove(&runner_id);
         });
     }
 
@@ -3509,6 +3548,27 @@ mod tests {
         assert_eq!(entry.line, "hello");
         assert_eq!(entry.runner_id, "test");
         assert_eq!(entry.stream, "stdout");
+    }
+
+    #[tokio::test]
+    async fn recovery_owner_is_retained_when_runner_exits_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::with_base_dir(dir.path().join(".homerun"));
+        config.ensure_dirs().unwrap();
+        let manager = RunnerManager::new(config);
+        let runner = manager
+            .create("owner/repo", None, None, None, None, None)
+            .await
+            .unwrap();
+        let id = runner.config.id;
+        manager.desired_running.write().await.insert(id.clone());
+        manager.recovering.lock().await.insert(id.clone());
+        manager.runners.write().await.get_mut(&id).unwrap().state = RunnerState::Error;
+        assert!(!manager.finish_recovery_if_inactive(&id).await);
+        assert!(manager.recovering.lock().await.contains(&id));
+        manager.runners.write().await.get_mut(&id).unwrap().state = RunnerState::Online;
+        assert!(manager.finish_recovery_if_inactive(&id).await);
+        assert!(!manager.recovering.lock().await.contains(&id));
     }
 
     #[tokio::test]
