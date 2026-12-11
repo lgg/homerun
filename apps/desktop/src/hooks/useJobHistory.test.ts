@@ -27,7 +27,11 @@ describe("useJobHistory", () => {
   it("coalesces manual refreshes and fetches again after the active request", async () => {
     let finish: ((entries: Awaited<ReturnType<typeof api.getRunnerHistory>>) => void) | undefined;
     mockedApi.getRunnerHistory
-      .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }))
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      )
       .mockResolvedValue([]);
     const { result, unmount } = renderHook(() => useJobHistory("runner-1"));
     let refresh: Promise<void> | undefined;

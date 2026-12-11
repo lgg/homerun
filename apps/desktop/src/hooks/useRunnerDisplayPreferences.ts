@@ -34,7 +34,8 @@ export function useRunnerDisplayPreferences(): RunnerDisplayPreferences {
           reportedFailure = true;
         }
       } finally {
-        if (!cancelled) timer = window.setTimeout(() => void refresh(), reportedFailure ? 5000 : 2000);
+        if (!cancelled)
+          timer = window.setTimeout(() => void refresh(), reportedFailure ? 5000 : 2000);
       }
     }
 

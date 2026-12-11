@@ -329,9 +329,12 @@ describe("useNotifications", () => {
     const consoleSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     mockInvoke.mockRejectedValueOnce(new Error("unavailable")).mockResolvedValue(undefined);
     const prefs = makePrefs();
-    const { rerender, unmount } = renderHook(({ runners, prefs }) => useNotifications(runners, prefs), {
-      initialProps: { runners: [makeRunner({ name: "r1", state: "offline" })], prefs },
-    });
+    const { rerender, unmount } = renderHook(
+      ({ runners, prefs }) => useNotifications(runners, prefs),
+      {
+        initialProps: { runners: [makeRunner({ name: "r1", state: "offline" })], prefs },
+      },
+    );
     try {
       rerender({ runners: [makeRunner({ name: "r1", state: "online" })], prefs });
       await act(async () => vi.advanceTimersByTimeAsync(3000));

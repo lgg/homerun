@@ -7,7 +7,9 @@ export function useJobHistory(runnerId: string | undefined) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const refreshGeneration = useRef(0);
-  const activeRequest = useRef<{ id: string; promise: Promise<void>; queued: boolean } | null>(null);
+  const activeRequest = useRef<{ id: string; promise: Promise<void>; queued: boolean } | null>(
+    null,
+  );
 
   const fetchHistory = useCallback((): Promise<void> => {
     if (!runnerId) return Promise.resolve();

@@ -287,7 +287,7 @@ homerun --no-tui daemon autostart disable
 | Desktop app        | Tauri 2.0 + React + TypeScript                                               |
 | Process management | `tokio::process` + `sysinfo`                                                 |
 | GitHub API         | `octocrab` crate                                                             |
-| Auth token storage | OS credential store (Keychain / Credential Manager / Secret Service)        |
+| Auth token storage | OS credential store (Keychain / Credential Manager / Secret Service)         |
 | Log streaming      | Server-Sent Events (SSE)                                                     |
 | Real-time updates  | WebSocket                                                                    |
 | Auto-start         | macOS launchd / Windows Registry Run; Linux manual                           |
