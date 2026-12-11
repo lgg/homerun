@@ -44,3 +44,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and the pull request checklist.
 - Bound event queues and coalesce refresh signals; background reads must not block input processing.
 - Store credentials in a platform credential store. Migrate legacy secrets only after secure storage succeeds; never silently fall back to plaintext.
 - Add negative-path tests for each affected variant. During a multi-pass audit, keep CI and releases deferred until the maintainer explicitly authorizes final validation.
+
+- Ensure streaming producers have bounded queues, backpressure and disconnect cancellation. Reject duplicate operations that would race to overwrite the same snapshot.
+- Treat authentication failures and unsupported credentials explicitly; do not retry permanent authorization failures as if they were pending.
+- Verify permissions at the resource actually being accessed, not only its parent object's metadata.

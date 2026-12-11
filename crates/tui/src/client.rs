@@ -564,9 +564,7 @@ impl DaemonClient {
         let (status, text) = self
             .raw_request("POST", "/auth/device/poll", Some(payload.to_string()))
             .await?;
-        if status == 401 {
-            Ok(None)
-        } else if (200..300).contains(&status) {
+        if (200..300).contains(&status) {
             let auth: AuthStatus = serde_json::from_str(&text)?;
             Ok(Some(auth))
         } else {

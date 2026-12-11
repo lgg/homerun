@@ -1054,6 +1054,7 @@ version = "0.12.6"
 dependencies = [
  "anyhow",
  "axum",
+ "base64",
  "bollard",
  "chrono",
  "clap",

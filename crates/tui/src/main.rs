@@ -517,68 +517,26 @@ async fn handle_action(
             let target = runners.saturating_sub(1).max(1) as u8;
             client.scale_group(gid, target).await.map(|_| ())
         }
-        Action::RefreshRunners => {
-            if let Ok(runners) = client.list_runners().await {
-                app.runners = runners;
+        Action::RefreshRunners => bounded_poll(client.list_runners()).await.map(|data| {
+                app.runners = data;
                 app.rebuild_display_items();
-            }
-            Ok(())
-        }
-        Action::RefreshRepos => {
-            if let Ok(repos) = client.list_repos().await {
-                app.repos = repos;
-            }
-            Ok(())
-        }
-        Action::RefreshMetrics => {
-            if let Ok(metrics) = client.get_metrics().await {
-                app.metrics = Some(metrics);
-            }
-            Ok(())
-        }
-        Action::RefreshDaemonLogs => {
-            refresh_daemon_logs(client, app).await;
-            Ok(())
-        }
-        Action::StartDaemon => {
-            match homerun::daemon_lifecycle::start_daemon().await {
-                Ok(()) => {
-                    app.daemon_connected = true;
-                    if let Ok(runners) = client.list_runners().await {
-                        app.runners = runners;
-                        app.rebuild_display_items();
-                    }
-                }
-                Err(e) => {
-                    app.status_message = Some(format!("Error: {e}"));
-                }
-            }
-            Ok(())
-        }
-        Action::StopDaemon => {
-            match homerun::daemon_lifecycle::stop_daemon().await {
-                Ok(()) => app.daemon_connected = false,
-                Err(e) => {
-                    app.status_message = Some(format!("Error: {e}"));
-                }
-            }
-            Ok(())
-        }
-        Action::RestartDaemon => {
-            match homerun::daemon_lifecycle::restart_daemon().await {
-                Ok(()) => {
-                    app.daemon_connected = true;
-                    if let Ok(runners) = client.list_runners().await {
-                        app.runners = runners;
-                        app.rebuild_display_items();
-                    }
-                }
-                Err(e) => {
-                    app.status_message = Some(format!("Error: {e}"));
-                }
-            }
-            Ok(())
-        }
+            }),
+        Action::RefreshRepos => bounded_poll(client.list_repos()).await.map(|data| {
+                app.repos = data;
+            }),
+        Action::RefreshMetrics => bounded_poll(client.get_metrics()).await.map(|data| {
+                app.metrics = Some(data);
+            }),
+        Action::RefreshDaemonLogs => refresh_daemon_logs(client, app).await,
+        Action::StartDaemon => homerun::daemon_lifecycle::start_daemon().await.map(|_| {
+            app.daemon_connected = true;
+        }),
+        Action::StopDaemon => homerun::daemon_lifecycle::stop_daemon().await.map(|_| {
+            app.daemon_connected = false;
+        }),
+        Action::RestartDaemon => homerun::daemon_lifecycle::restart_daemon().await.map(|_| {
+            app.daemon_connected = true;
+        }),
         Action::StartLogin => {
             match client.start_device_flow().await {
                 Ok(flow) => {
@@ -596,6 +554,7 @@ async fn handle_action(
                     app.login_state = Some(homerun::app::LoginState::Error {
                         message: e.to_string(),
                     });
+                    return;
                 }
             }
             Ok(())
@@ -605,30 +564,7 @@ async fn handle_action(
     match result {
         Ok(_) => {
             app.status_message = Some(format!("{:?} succeeded", action));
-            // Refresh runners after any runner/group mutation action
-            match &action {
-                Action::AddRunner(_)
-                | Action::StartRunner(_)
-                | Action::StopRunner(_)
-                | Action::RestartRunner(_)
-                | Action::DeleteRunner(_)
-                | Action::StartGroup(_)
-                | Action::StopGroup(_)
-                | Action::RestartGroup(_)
-                | Action::DeleteGroup(_)
-                | Action::ScaleUp(_)
-                | Action::ScaleDown(_) => {
-                    if let Ok(runners) = client.list_runners().await {
-                        app.runners = runners;
-                        if app.selected_runner_index >= app.runners.len() && !app.runners.is_empty()
-                        {
-                            app.selected_runner_index = app.runners.len() - 1;
-                        }
-                        app.rebuild_display_items();
-                    }
-                }
-                _ => {}
-            }
+
         }
         Err(e) => {
             app.status_message = Some(format!("Error: {e}"));
@@ -636,21 +572,17 @@ async fn handle_action(
     }
 }
 
-async fn refresh_daemon_logs(client: &DaemonClient, app: &mut App) {
+async fn refresh_daemon_logs(client: &DaemonClient, app: &mut App) -> Result<()> {
     let level = Some(app.daemon_log_level.as_str());
     let search = if app.daemon_search.is_empty() {
         None
     } else {
         Some(app.daemon_search.as_str())
     };
-    if let Ok(logs) = client
-        .get_daemon_logs_recent(level, Some(500), search)
-        .await
-    {
-        let was_following = app.daemon_follow;
-        app.daemon_logs = logs;
-        if was_following && !app.daemon_logs.is_empty() {
-            app.daemon_log_scroll = app.daemon_logs.len().saturating_sub(1);
-        }
+    let logs = bounded_poll(client.get_daemon_logs_recent(level, Some(500), search)).await?;
+    app.daemon_logs = logs;
+    if app.daemon_follow {
+        app.daemon_log_scroll = app.daemon_logs.len().saturating_sub(1);
     }
+    Ok(())
 }

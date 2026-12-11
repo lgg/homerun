@@ -24,7 +24,7 @@ use crate::server::AppState;
 
 #[derive(Clone, Default)]
 pub struct ScanState {
-    active_scans: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    active_scans: Arc<Mutex<HashMap<String, (String, CancellationToken)>>>,
     persistence_lock: Arc<Mutex<()>>,
 }
 
@@ -33,12 +33,22 @@ impl ScanState {
         Self::default()
     }
 
-    pub async fn register(&self, scan_id: String, cancel: CancellationToken) {
-        self.active_scans.lock().await.insert(scan_id, cancel);
+    pub async fn register(
+        &self,
+        scan_id: String,
+        scan_type: &str,
+        cancel: CancellationToken,
+    ) -> Result<(), (StatusCode, String)> {
+        let mut active = self.active_scans.lock().await;
+        if active.contains_key(&scan_id) || active.values().any(|(kind, _)| kind == scan_type) {
+            return Err((StatusCode::CONFLICT, "A scan of this type or ID is already active".into()));
+        }
+        active.insert(scan_id, (scan_type.to_owned(), cancel));
+        Ok(())
     }
 
     pub async fn cancel(&self, scan_id: &str) -> bool {
-        if let Some(token) = self.active_scans.lock().await.get(scan_id).cloned() {
+        if let Some((_, token)) = self.active_scans.lock().await.get(scan_id).cloned() {
             token.cancel();
             true
         } else {
@@ -153,7 +163,7 @@ async fn persist_scan_outcome(
 pub async fn scan_local_stream(
     State(state): State<AppState>,
     Json(body): Json<LocalStreamRequest>,
-) -> Sse<impl futures::stream::Stream<Item = Result<Event, Infallible>>> {
+) -> Result<Sse<impl futures::stream::Stream<Item = Result<Event, Infallible>>>, (StatusCode, String)> {
     let labels = state.config.read().await.preferences.scan_labels.clone();
     let results_path = state.config.read().await.scan_results_path();
     let scan_id = body
@@ -163,20 +173,31 @@ pub async fn scan_local_stream(
     let cancel = CancellationToken::new();
     state
         .scan_state
-        .register(scan_id.clone(), cancel.clone())
-        .await;
+        .register(scan_id.clone(), "local", cancel.clone())
+        .await?;
 
     let scan_state = state.scan_state.clone();
-    let (tx, rx) = mpsc::unbounded_channel::<ScanProgressEvent>();
+    let (tx, rx) = mpsc::channel::<ScanProgressEvent>(64);
     let progress_tx = tx.clone();
     let task_scan_id = scan_id.clone();
 
     tokio::spawn(async move {
-        let result =
-            scan_local_with_progress(&body.path, &labels, &task_scan_id, cancel, move |event| {
-                let _ = progress_tx.send(event);
-            })
-            .await;
+        let scan = scan_local_with_progress(&body.path, &labels, &task_scan_id, cancel.clone(), move |event| {
+            let tx = progress_tx.clone();
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(30), tx.send(event))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("Scan client is not consuming progress"))?
+                    .map_err(|_| anyhow::anyhow!("Scan client disconnected"))
+            }
+        });
+        let result = tokio::select! {
+            result = scan => result,
+            _ = tx.closed() => {
+                scan_state.remove(&task_scan_id).await;
+                return;
+            }
+        };
 
         match result {
             Ok(outcome) if outcome.cancelled => {
@@ -185,7 +206,7 @@ pub async fn scan_local_stream(
                     scan_type: "local".to_string(),
                     checked: outcome.checked,
                     total: outcome.total,
-                });
+                }).await;
             }
             Ok(outcome) => {
                 match persist_scan_outcome(&scan_state, &results_path, "local", &outcome).await {
@@ -195,14 +216,14 @@ pub async fn scan_local_stream(
                             scan_type: "local".to_string(),
                             total_found: outcome.results.len(),
                             total_checked: outcome.checked,
-                        });
+                        }).await;
                     }
                     Err(error) => {
                         let _ = tx.send(ScanProgressEvent::Failed {
                             scan_id: task_scan_id.clone(),
                             scan_type: "local".to_string(),
                             message: format!("Failed to persist local scan results: {error:#}"),
-                        });
+                        }).await;
                     }
                 }
             }
@@ -211,14 +232,14 @@ pub async fn scan_local_stream(
                     scan_id: task_scan_id.clone(),
                     scan_type: "local".to_string(),
                     message: error.to_string(),
-                });
+                }).await;
             }
         }
         scan_state.remove(&task_scan_id).await;
     });
 
-    let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx).map(stream_event);
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(stream_event);
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 pub async fn scan_remote_stream(
@@ -237,20 +258,31 @@ pub async fn scan_remote_stream(
     let cancel = CancellationToken::new();
     state
         .scan_state
-        .register(scan_id.clone(), cancel.clone())
-        .await;
+        .register(scan_id.clone(), "remote", cancel.clone())
+        .await?;
 
     let scan_state = state.scan_state.clone();
-    let (tx, rx) = mpsc::unbounded_channel::<ScanProgressEvent>();
+    let (tx, rx) = mpsc::channel::<ScanProgressEvent>(64);
     let progress_tx = tx.clone();
     let task_scan_id = scan_id.clone();
 
     tokio::spawn(async move {
-        let result =
-            scan_remote_with_progress(&client, &labels, &task_scan_id, cancel, move |event| {
-                let _ = progress_tx.send(event);
-            })
-            .await;
+        let scan = scan_remote_with_progress(&client, &labels, &task_scan_id, cancel.clone(), move |event| {
+            let tx = progress_tx.clone();
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(30), tx.send(event))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("Scan client is not consuming progress"))?
+                    .map_err(|_| anyhow::anyhow!("Scan client disconnected"))
+            }
+        });
+        let result = tokio::select! {
+            result = scan => result,
+            _ = tx.closed() => {
+                scan_state.remove(&task_scan_id).await;
+                return;
+            }
+        };
 
         match result {
             Ok(outcome) if outcome.cancelled => {
@@ -259,7 +291,7 @@ pub async fn scan_remote_stream(
                     scan_type: "remote".to_string(),
                     checked: outcome.checked,
                     total: outcome.total,
-                });
+                }).await;
             }
             Ok(outcome) => {
                 match persist_scan_outcome(&scan_state, &results_path, "remote", &outcome).await {
@@ -269,14 +301,14 @@ pub async fn scan_remote_stream(
                             scan_type: "remote".to_string(),
                             total_found: outcome.results.len(),
                             total_checked: outcome.checked,
-                        });
+                        }).await;
                     }
                     Err(error) => {
                         let _ = tx.send(ScanProgressEvent::Failed {
                             scan_id: task_scan_id.clone(),
                             scan_type: "remote".to_string(),
                             message: format!("Failed to persist remote scan results: {error:#}"),
-                        });
+                        }).await;
                     }
                 }
             }
@@ -285,13 +317,13 @@ pub async fn scan_remote_stream(
                     scan_id: task_scan_id.clone(),
                     scan_type: "remote".to_string(),
                     message: error.to_string(),
-                });
+                }).await;
             }
         }
         scan_state.remove(&task_scan_id).await;
     });
 
-    let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx).map(stream_event);
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(stream_event);
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
@@ -459,7 +491,9 @@ mod tests {
     async fn test_scan_state_registers_and_cancels_by_id() {
         let state = super::ScanState::new();
         let token = tokio_util::sync::CancellationToken::new();
-        state.register("scan-1".to_string(), token.clone()).await;
+        state.register("scan-1".to_string(), "local", token.clone()).await.unwrap();
+        assert!(state.register("scan-1".to_string(), "remote", token.clone()).await.is_err());
+        assert!(state.register("scan-2".to_string(), "local", token.clone()).await.is_err());
 
         assert!(state.contains("scan-1").await);
         assert!(state.cancel("scan-1").await);

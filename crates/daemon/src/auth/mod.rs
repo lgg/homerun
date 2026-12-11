@@ -97,10 +97,17 @@ impl AuthManager {
 
     /// Attempt to restore a previously saved token from the credential store on startup.
     pub async fn try_restore(&self) -> Result<()> {
-        let Some(token) = keychain::get_token(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).await? else {
+        let generation = self.begin_auth_attempt();
+        let token = {
+            let _commit = self.commit_lock.lock().await;
+            if !self.is_current_attempt(generation) {
+                return Ok(());
+            }
+            keychain::get_token(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).await?
+        };
+        let Some(token) = token else {
             return Ok(());
         };
-        let generation = self.begin_auth_attempt();
         match self.validate_token(&token).await {
             Ok(user) => {
                 let _commit = self.commit_lock.lock().await;
@@ -146,9 +153,9 @@ impl AuthManager {
         // Invalidate every in-flight PAT/device-flow attempt before touching state.
         self.begin_auth_attempt();
         let _commit = self.commit_lock.lock().await;
-        let delete_result = keychain::delete_token(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).await;
+        keychain::delete_token(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).await?;
         *self.state.write().await = None;
-        delete_result
+        Ok(())
     }
 
     pub async fn status(&self) -> AuthStatus {
@@ -201,10 +208,12 @@ impl AuthManager {
     /// On success, stores the token in the credential store and returns the GitHubUser.
     pub async fn poll_device_flow(&self, device_code: &str, interval: u64) -> Result<GitHubUser> {
         let generation = self.begin_auth_attempt();
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()?;
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_secs(DEVICE_FLOW_TIMEOUT_SECS);
-        let mut poll_interval = interval;
+        let mut poll_interval = interval.clamp(1, 60);
 
         loop {
             if !self.is_current_attempt(generation) {
@@ -214,7 +223,11 @@ impl AuthManager {
                 return Err(anyhow!("Device flow authorization timed out"));
             }
 
-            tokio::time::sleep(std::time::Duration::from_secs(poll_interval)).await;
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            tokio::time::sleep(std::time::Duration::from_secs(poll_interval).min(remaining)).await;
+            if std::time::Instant::now() >= deadline {
+                return Err(anyhow!("Device flow authorization timed out"));
+            }
             if !self.is_current_attempt(generation) {
                 return Err(anyhow!("Device flow was cancelled or superseded"));
             }
@@ -230,7 +243,7 @@ impl AuthManager {
                 .send()
                 .await?;
 
-            let poll: PollResponse = response.json().await?;
+            let poll: PollResponse = response.error_for_status()?.json().await?;
 
             if let Some(token) = poll.access_token {
                 let user = self.validate_token(&token).await?;
@@ -250,7 +263,7 @@ impl AuthManager {
             match poll.error.as_deref() {
                 Some("authorization_pending") => {}
                 Some("slow_down") => {
-                    poll_interval = poll.interval.unwrap_or(poll_interval + 5);
+                    poll_interval = poll.interval.unwrap_or(poll_interval.saturating_add(5)).max(1);
                 }
                 Some("expired_token") => {
                     return Err(anyhow!("Device flow code expired. Please start again."));

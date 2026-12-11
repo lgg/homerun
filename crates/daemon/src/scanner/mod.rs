@@ -337,7 +337,7 @@ async fn check_workflows_dir(
 /// Phase 1 discovers all repos with `.github/workflows/` dirs, then phase 2
 /// checks each repo's workflow files for matching labels, emitting progress
 /// events throughout.
-pub async fn scan_local_with_progress<F>(
+pub async fn scan_local_with_progress<F, Fut>(
     workspace_dir: &Path,
     labels: &[String],
     scan_id: &str,
@@ -345,7 +345,8 @@ pub async fn scan_local_with_progress<F>(
     on_progress: F,
 ) -> Result<ScanOutcome>
 where
-    F: Fn(ScanProgressEvent) + Send,
+    F: Fn(ScanProgressEvent) -> Fut + Send,
+    Fut: std::future::Future<Output = Result<()>> + Send,
 {
     let repos = tokio::select! {
         result = discover_local_repos(workspace_dir) => result?,
@@ -364,7 +365,7 @@ where
         scan_id: scan_id.to_string(),
         scan_type: scan_type.clone(),
         total,
-    });
+    }).await?;
 
     let mut results = Vec::new();
     let mut checked = 0;
@@ -387,11 +388,17 @@ where
             repo: full_name.clone(),
             index: index + 1,
             total,
-        });
+        }).await?;
 
+        let checked_result = tokio::select! {
+            result = check_workflows_dir(&workflows_dir, &repo_root, labels) => result,
+            _ = cancel.cancelled() => return Ok(ScanOutcome {
+                results, checked, total, cancelled: true, failed_repos,
+            }),
+        };
         checked = index + 1;
         let (workflow_files, matched_labels) =
-            match check_workflows_dir(&workflows_dir, &repo_root, labels).await {
+            match checked_result {
                 Ok(matches) => matches,
                 Err(error) => {
                     failed_repos.push(full_name.clone());
@@ -400,7 +407,7 @@ where
                         scan_type: scan_type.clone(),
                         repo: Some(full_name),
                         message: format!("{error:#}"),
-                    });
+                    }).await?;
                     continue;
                 }
             };
@@ -417,7 +424,7 @@ where
                 scan_id: scan_id.to_string(),
                 scan_type: scan_type.clone(),
                 repo: repo.clone(),
-            });
+            }).await?;
             results.push(repo);
         }
     }
@@ -427,7 +434,7 @@ where
         results,
         checked,
         total,
-        cancelled: false,
+        cancelled: cancel.is_cancelled(),
         failed_repos,
     })
 }
@@ -512,7 +519,7 @@ pub async fn scan_remote(
 }
 
 /// Remote scan with progress. Fetches repo list first (phase 1), then checks each (phase 2).
-pub async fn scan_remote_with_progress<F>(
+pub async fn scan_remote_with_progress<F, Fut>(
     github_client: &GitHubClient,
     labels: &[String],
     scan_id: &str,
@@ -520,7 +527,8 @@ pub async fn scan_remote_with_progress<F>(
     on_progress: F,
 ) -> Result<ScanOutcome>
 where
-    F: Fn(ScanProgressEvent) + Send,
+    F: Fn(ScanProgressEvent) -> Fut + Send,
+    Fut: std::future::Future<Output = Result<()>> + Send,
 {
     let repos = tokio::select! {
         result = github_client.list_repos() => result?,
@@ -539,7 +547,7 @@ where
         scan_id: scan_id.to_string(),
         scan_type: scan_type.clone(),
         total,
-    });
+    }).await?;
 
     let mut results = Vec::new();
     let mut checked = 0;
@@ -562,12 +570,15 @@ where
             repo: repo.full_name.clone(),
             index: index + 1,
             total,
-        });
+        }).await?;
 
-        match github_client
-            .list_workflows_with_labels(&repo.owner, &repo.name, labels)
-            .await
-        {
+        let checked_result = tokio::select! {
+            result = github_client.list_workflows_with_labels(&repo.owner, &repo.name, labels) => result,
+            _ = cancel.cancelled() => return Ok(ScanOutcome {
+                results, checked, total, cancelled: true, failed_repos,
+            }),
+        };
+        match checked_result {
             Ok((workflow_files, matched_labels)) => {
                 if !workflow_files.is_empty() {
                     let discovered = DiscoveredRepo {
@@ -581,7 +592,7 @@ where
                         scan_id: scan_id.to_string(),
                         scan_type: scan_type.clone(),
                         repo: discovered.clone(),
-                    });
+                    }).await?;
                     results.push(discovered);
                 }
             }
@@ -592,7 +603,7 @@ where
                     scan_type: scan_type.clone(),
                     repo: Some(repo.full_name.clone()),
                     message: error.to_string(),
-                });
+                }).await?;
             }
         }
         checked = index + 1;
@@ -603,7 +614,7 @@ where
         results,
         checked,
         total,
-        cancelled: false,
+        cancelled: cancel.is_cancelled(),
         failed_repos,
     })
 }
@@ -1017,7 +1028,7 @@ mod tests {
             &["self-hosted".into()],
             "partial-test",
             CancellationToken::new(),
-            |_| {},
+            |_| async { Ok(()) },
         ).await.unwrap();
         assert_eq!(outcome.failed_repos, vec!["test/project"]);
         assert!(outcome.results.is_empty());
@@ -1051,6 +1062,7 @@ mod tests {
                     ScanProgressEvent::Failed { .. } => "failed",
                 };
                 events_clone.lock().unwrap().push(tag.to_string());
+                std::future::ready(Ok(()))
             })
             .await
             .unwrap();
@@ -1078,7 +1090,7 @@ mod tests {
         cancel.cancel();
 
         let labels = vec!["self-hosted".to_string()];
-        let results = scan_local_with_progress(tmp.path(), &labels, "test-cancel", cancel, |_| {})
+        let results = scan_local_with_progress(tmp.path(), &labels, "test-cancel", cancel, |_| async { Ok(()) })
             .await
             .unwrap();
         assert!(results.results.is_empty());

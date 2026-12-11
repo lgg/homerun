@@ -1,14 +1,16 @@
 pub mod types;
 
 use anyhow::{bail, Context, Result};
+use base64::Engine;
 use serde::Deserialize;
 use types::{RepoInfo, RunnerRegistration};
 
 /// Check whether an `anyhow::Error` wraps a GitHub 401 "Bad credentials" response.
 pub fn is_bad_credentials(err: &anyhow::Error) -> bool {
-    let msg = format!("{err:#}");
-    // octocrab surfaces 401s as "GitHub: Bad credentials" or with status 401
-    msg.contains("Bad credentials") || msg.contains("status code 401")
+    matches!(
+        err.downcast_ref::<octocrab::Error>(),
+        Some(octocrab::Error::GitHub { source, .. }) if source.status_code.as_u16() == 401
+    )
 }
 
 pub struct GitHubClient {
@@ -77,7 +79,7 @@ impl GitHubClient {
         #[derive(Deserialize)]
         struct ContentItem {
             name: String,
-            download_url: Option<String>,
+            sha: String,
             #[serde(rename = "type")]
             item_type: String,
         }
@@ -86,13 +88,20 @@ impl GitHubClient {
         let items: Vec<ContentItem> = match self.octocrab.get(route, None::<&()>).await {
             Ok(v) => v,
             Err(octocrab::Error::GitHub { source, .. }) if source.status_code.as_u16() == 404 => {
-                // A private or inaccessible repository can also return 404.
-                // Verify access to the repository before treating the folder as absent.
-                let _: serde_json::Value = self
-                    .octocrab
-                    .get(format!("/repos/{owner}/{repo}"), None::<&()>)
-                    .await
-                    .context("Cannot verify repository access")?;
+                // Metadata access does not prove Contents permission. Verify
+                // the parent directories before accepting a missing folder.
+                let root: Vec<ContentItem> = self.octocrab
+                    .get(format!("/repos/{owner}/{repo}/contents"), None::<&()>)
+                    .await.context("Cannot verify repository contents access")?;
+                if !root.iter().any(|item| item.name == ".github" && item.item_type == "dir") {
+                    return Ok((Vec::new(), Vec::new()));
+                }
+                let parent: Vec<ContentItem> = self.octocrab
+                    .get(format!("/repos/{owner}/{repo}/contents/.github"), None::<&()>)
+                    .await.context("Cannot verify .github directory access")?;
+                if parent.iter().any(|item| item.name == "workflows" && item.item_type == "dir") {
+                    bail!("Workflow directory exists but cannot be read");
+                }
                 return Ok((Vec::new(), Vec::new()));
             }
             Err(error) => return Err(error).context("Cannot list repository workflows"),
@@ -113,26 +122,22 @@ impl GitHubClient {
                 continue;
             }
 
-            let download_url = item
-                .download_url
-                .context("Workflow file has no download URL")?;
-            let response = self
-                .octocrab
-                ._get(download_url)
-                .await
-                .with_context(|| format!("Cannot download workflow {}", item.name))?;
-            if !response.status().is_success() {
-                bail!(
-                    "Cannot download workflow {}: HTTP {}",
-                    item.name,
-                    response.status()
-                );
+            #[derive(Deserialize)]
+            struct Blob {
+                content: String,
+                encoding: String,
             }
-            let content = self
-                .octocrab
-                .body_to_string(response)
-                .await
-                .with_context(|| format!("Cannot read workflow {}", item.name))?;
+            if item.sha.len() != 40 || !item.sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                bail!("Invalid workflow blob identifier");
+            }
+            let blob: Blob = self.octocrab
+                .get(format!("/repos/{owner}/{repo}/git/blobs/{}", item.sha), None::<&()>)
+                .await.with_context(|| format!("Cannot read workflow {}", item.name))?;
+            if blob.encoding != "base64" {
+                bail!("Unsupported workflow encoding: {}", blob.encoding);
+            }
+            let encoded: String = blob.content.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            let content = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(encoded)?)?;
 
             let file_matches = crate::workflow::matching_runs_on_labels(&content, labels)
                 .with_context(|| format!("Invalid workflow {}", item.name))?;

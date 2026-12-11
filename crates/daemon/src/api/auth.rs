@@ -157,11 +157,6 @@ mod tests {
             )
             .await
             .unwrap();
-        // Either NO_CONTENT (ok) or INTERNAL_SERVER_ERROR (keychain error on some systems)
-        let status = response.status();
-        assert!(
-            status == StatusCode::NO_CONTENT || status == StatusCode::INTERNAL_SERVER_ERROR,
-            "unexpected status: {status}"
-        );
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
     }
 }
