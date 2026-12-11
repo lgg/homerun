@@ -152,6 +152,7 @@ pub struct RunnerManager {
     step_watcher: WorkerLogWatcher,
     pub step_log_cache: step_log_cache::StepLogCache,
     job_history: Arc<RwLock<HashMap<String, Vec<types::JobHistoryEntry>>>>,
+    dirty_history: Arc<Mutex<HashSet<String>>>,
     #[cfg(test)]
     _test_directory: Option<Arc<tempfile::TempDir>>,
 }
@@ -240,6 +241,7 @@ impl RunnerManager {
             step_watcher: WorkerLogWatcher::new(),
             step_log_cache: step_log_cache::StepLogCache::new(),
             job_history: Arc::new(RwLock::new(HashMap::new())),
+            dirty_history: Arc::new(Mutex::new(HashSet::new())),
             #[cfg(test)]
             _test_directory: None,
         }
@@ -277,6 +279,8 @@ impl RunnerManager {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
             loop {
                 interval.tick().await;
+
+                manager.retry_dirty_history().await;
 
                 // Collect busy runners missing job_context
                 let needs_context: Vec<(String, String, String, String, String, i64)> = {
@@ -371,105 +375,6 @@ impl RunnerManager {
                 }
             }
         });
-    }
-
-    /// After recording a job completion, check all OTHER runners' history for
-    /// entries with the same `run_id`. If found, annotate them with
-    /// `latest_attempt` so the UI shows the re-run result.
-    async fn annotate_cross_runner_reruns(
-        &self,
-        source_runner_id: &str,
-        entry: &types::JobHistoryEntry,
-    ) {
-        let run_id = match entry
-            .run_url
-            .as_deref()
-            .and_then(history::extract_run_id_from_url)
-        {
-            Some(id) => id,
-            None => return,
-        };
-
-        let source_runner_name = {
-            let map = self.runners.read().await;
-            match map.get(source_runner_id) {
-                Some(r) => r.config.name.clone(),
-                None => return,
-            }
-        };
-
-        let attempt = types::RunAttempt {
-            attempt: 0, // not available from local data; displayed as "re-run"
-            succeeded: entry.succeeded,
-            runner_name: source_runner_name,
-            completed_at: entry.completed_at,
-            run_url: entry.run_url.clone(),
-        };
-
-        // Phase 1: annotate history entries and collect affected runner IDs
-        let mut annotated_runners: Vec<String> = Vec::new();
-        {
-            let mut hist = self.job_history.write().await;
-            for (other_id, other_entries) in hist.iter_mut() {
-                if other_id == source_runner_id {
-                    continue;
-                }
-                let mut changed = false;
-                for e in other_entries.iter_mut() {
-                    if e.job_name == entry.job_name
-                        && e.run_url
-                            .as_deref()
-                            .and_then(history::extract_run_id_from_url)
-                            == Some(run_id)
-                    {
-                        e.latest_attempt = Some(attempt.clone());
-                        changed = true;
-                    }
-                }
-                if changed {
-                    if let Err(e) =
-                        history::save_async(&self.config.history_dir(), other_id, other_entries)
-                            .await
-                    {
-                        tracing::warn!("Failed to save rerun annotation for {other_id}: {e}");
-                    }
-                    annotated_runners.push(other_id.clone());
-                }
-            }
-        }
-
-        // Phase 2: update last_completed_job and emit events for affected runners
-        if !annotated_runners.is_empty() {
-            let mut runners = self.runners.write().await;
-            for other_id in &annotated_runners {
-                if let Some(r) = runners.get_mut(other_id) {
-                    if let Some(ref mut lc) = r.last_completed_job {
-                        if lc
-                            .run_url
-                            .as_deref()
-                            .and_then(history::extract_run_id_from_url)
-                            == Some(run_id)
-                        {
-                            lc.latest_attempt = Some(attempt.clone());
-                        }
-                    }
-                }
-                tracing::info!(
-                    source = %source_runner_id,
-                    target = %other_id,
-                    run_id,
-                    job = %entry.job_name,
-                    succeeded = entry.succeeded,
-                    "Annotated cross-runner re-run"
-                );
-                let _ = self.event_tx.send(RunnerEvent {
-                    runner_id: other_id.clone(),
-                    event_type: "state_changed".to_string(),
-                    data: serde_json::json!({"rerun_updated": true}),
-                    timestamp: chrono::Utc::now(),
-                });
-            }
-        }
     }
 
     async fn next_runner_number(&self, repo_name: &str) -> u32 {
@@ -2474,8 +2379,6 @@ impl RunnerManager {
             let parse_stdout_events = !cfg!(windows) || config.mode == RunnerMode::Container;
             let runners = self.runners.clone();
             let step_watcher = self.step_watcher.clone();
-            let job_history_arc = self.job_history.clone();
-            let history_dir = self.config.history_dir();
             let event_tx_stdout = self.event_tx.clone();
             let auth_manager_for_logs = self.clone();
             let rid = id.to_string();
@@ -2702,74 +2605,8 @@ impl RunnerManager {
                                 }
                             };
 
-                            // Record history via cloned Arcs
-                            if let Some((entry, _runner_name, _duration_secs)) = history_entry {
-                                let self_name = {
-                                    let map = runners.read().await;
-                                    map.get(&rid)
-                                        .map(|r| r.config.name.clone())
-                                        .unwrap_or_default()
-                                };
-                                let mut hist = job_history_arc.write().await;
-                                let entries = hist.entry(rid.clone()).or_default();
-                                history::append(entries, entry.clone(), &self_name);
-                                if let Err(e) =
-                                    history::save_async(&history_dir, &rid, entries).await
-                                {
-                                    tracing::warn!("Failed to save job history for {}: {}", rid, e);
-                                }
-
-                                // Annotate other runners' history entries for the same run_id
-                                if let Some(run_id) = entry
-                                    .run_url
-                                    .as_deref()
-                                    .and_then(history::extract_run_id_from_url)
-                                {
-                                    if !self_name.is_empty() {
-                                        let runner_name = self_name.clone();
-                                        let attempt = types::RunAttempt {
-                                            attempt: 0,
-                                            succeeded: entry.succeeded,
-                                            runner_name,
-                                            completed_at: entry.completed_at,
-                                            run_url: entry.run_url.clone(),
-                                        };
-                                        for (other_id, other_entries) in hist.iter_mut() {
-                                            if *other_id == rid {
-                                                continue;
-                                            }
-                                            let mut changed = false;
-                                            for e in other_entries.iter_mut() {
-                                                if e.job_name == entry.job_name
-                                                    && e.run_url
-                                                        .as_deref()
-                                                        .and_then(history::extract_run_id_from_url)
-                                                        == Some(run_id)
-                                                {
-                                                    e.latest_attempt = Some(attempt.clone());
-                                                    changed = true;
-                                                }
-                                            }
-                                            if changed {
-                                                if let Err(e) = history::save_async(
-                                                    &history_dir,
-                                                    other_id,
-                                                    other_entries,
-                                                )
-                                                .await
-                                                {
-                                                    tracing::warn!("Failed to save rerun annotation for {other_id}: {e}");
-                                                }
-                                                let _ = event_tx_stdout.send(RunnerEvent {
-                                                    runner_id: other_id.clone(),
-                                                    event_type: "state_changed".to_string(),
-                                                    data: serde_json::json!({"rerun_updated": true}),
-                                                    timestamp: chrono::Utc::now(),
-                                                });
-                                            }
-                                        }
-                                    }
-                                }
+                            if let Some((entry, _, _)) = history_entry {
+                                auth_manager_for_logs.record_job_history(&rid, entry).await;
                             }
 
                             // Emit state event
@@ -3383,20 +3220,34 @@ impl RunnerManager {
     /// Record a completed job in history, then annotate other runners' entries
     /// for the same workflow run with `latest_attempt`.
     pub async fn record_job_history(&self, runner_id: &str, entry: types::JobHistoryEntry) {
-        let runner_name = {
-            let map = self.runners.read().await;
-            map.get(runner_id)
-                .map(|r| r.config.name.clone())
-                .unwrap_or_default()
-        };
         let mut hist = self.job_history.write().await;
-        let entries = hist.entry(runner_id.to_string()).or_default();
-        history::append(entries, entry.clone(), &runner_name);
-        if let Err(e) = history::save_async(&self.config.history_dir(), runner_id, entries).await {
-            tracing::warn!("Failed to save job history for {}: {}", runner_id, e);
+        if !self.runners.read().await.contains_key(runner_id) {
+            return;
         }
-        drop(hist);
-        self.annotate_cross_runner_reruns(runner_id, &entry).await;
+        let entries = hist.entry(runner_id.to_string()).or_default();
+        history::append(entries, entry, "");
+        let mut dirty = self.dirty_history.lock().await;
+        match history::save_async(&self.config.history_dir(), runner_id, entries).await {
+            Ok(()) => { dirty.remove(runner_id); }
+            Err(error) => {
+                dirty.insert(runner_id.to_string());
+                tracing::error!(runner = runner_id, %error, "Job history not persisted; retry pending");
+            }
+        }
+    }
+
+    async fn retry_dirty_history(&self) {
+        let hist = self.job_history.write().await;
+        let mut dirty = self.dirty_history.lock().await;
+        let pending: Vec<_> = dirty.iter().cloned().collect();
+        for id in pending {
+            if let Some(entries) = hist.get(&id) {
+                if history::save_async(&self.config.history_dir(), &id, entries).await.is_err() {
+                    continue;
+                }
+            }
+            dirty.remove(&id);
+        }
     }
 
     /// Get job history for a runner (newest first).
@@ -3416,6 +3267,7 @@ impl RunnerManager {
             .await
             .context("history deletion task failed")??;
         hist.remove(runner_id);
+        self.dirty_history.lock().await.remove(runner_id);
         Ok(())
     }
 
@@ -3435,6 +3287,7 @@ impl RunnerManager {
         }
         history::save_async(&self.config.history_dir(), runner_id, &updated).await?;
         *entries = updated;
+        self.dirty_history.lock().await.remove(runner_id);
         Ok(())
     }
 
@@ -5987,7 +5840,7 @@ name"
     }
 
     #[tokio::test]
-    async fn test_annotate_cross_runner_reruns() {
+    async fn test_distinct_cross_runner_jobs_are_not_annotated_as_reruns() {
         let manager = create_test_manager();
 
         // Create two runners
@@ -6060,16 +5913,15 @@ name"
             job_number: 0,
         };
 
-        // Record on runner-2 — should annotate runner-1's entry
+        // Distinct job IDs cannot establish rerun identity.
         manager.record_job_history("r2", rerun_entry).await;
 
-        // Check runner-1's entry got annotated
+        // Check runner-1's original result remains unchanged
         let hist = manager.job_history.read().await;
         let r1_entries = hist.get("r1").unwrap();
         assert_eq!(r1_entries.len(), 1);
-        let la = r1_entries[0].latest_attempt.as_ref().unwrap();
-        assert!(la.succeeded);
-        assert_eq!(la.runner_name, "runner-2");
+        assert!(r1_entries[0].latest_attempt.is_none());
+        assert!(!r1_entries[0].succeeded);
 
         // Check runner-2's entry was recorded
         let r2_entries = hist.get("r2").unwrap();
