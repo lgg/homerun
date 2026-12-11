@@ -13,6 +13,39 @@ pub fn is_bad_credentials(err: &anyhow::Error) -> bool {
     )
 }
 
+#[derive(Deserialize)]
+struct CorrelatedJob {
+    id: u64,
+    name: String,
+    runner_name: Option<String>,
+    status: String,
+    started_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl CorrelatedJob {
+    fn matches(&self, runner: &str, name: &str, started_at_micros: i64, active: bool) -> bool {
+        self.runner_name.as_deref() == Some(runner)
+            && self.name == name
+            && (self.status == "in_progress" || (!active && self.status == "completed"))
+            && self.started_at.is_some_and(|time| time.timestamp_micros().abs_diff(started_at_micros) <= 120_000_000)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn correlation_rejects_stale_and_unassigned_jobs() {
+    let now = chrono::Utc::now();
+    let mut job = CorrelatedJob { id: 1, name: "Build".into(), runner_name: Some("runner".into()), status: "in_progress".into(), started_at: Some(now) };
+    assert!(job.matches("runner", "Build", now.timestamp_micros(), true));
+    assert!(!job.matches("other", "Build", now.timestamp_micros(), true));
+    assert!(!job.matches("runner", "Build", now.timestamp_micros() - 180_000_000, false));
+    job.status = "completed".into();
+    assert!(!job.matches("runner", "Build", now.timestamp_micros(), true));
+    assert!(job.matches("runner", "Build", now.timestamp_micros(), false));
+    job.runner_name = None;
+    assert!(!job.matches("runner", "Build", now.timestamp_micros(), false));
+}
+
 pub struct GitHubClient {
     octocrab: octocrab::Octocrab,
     token: String,
@@ -233,102 +266,28 @@ impl GitHubClient {
         })
     }
 
-    /// Find the in-progress workflow run that matches this runner.
-    ///
-    /// Matches by job name (from runner stdout) against the GitHub API's job
-    /// list, since the `runner_name` field on jobs may not be populated yet
-    /// while a job is still in progress.
+    /// Correlate by runner identity, exact job name and observed start time.
+    /// No match is returned only after all pages in the bounded search completed.
     pub async fn get_active_run_for_runner(
-        &self,
-        owner: &str,
-        repo: &str,
-        runner_name: &str,
-        job_name: &str,
+        &self, owner: &str, repo: &str, runner_name: &str, job_name: &str, started_at_micros: i64,
     ) -> Result<Option<crate::runner::types::JobContext>> {
-        #[derive(Deserialize)]
-        struct WorkflowRun {
-            id: u64,
-            head_branch: String,
-            html_url: String,
-            pull_requests: Vec<PullRequestRef>,
-        }
-
-        #[derive(Deserialize)]
-        struct PullRequestRef {
-            number: u64,
-            url: String,
-        }
-
-        #[derive(Deserialize)]
-        struct RunsResponse {
-            workflow_runs: Vec<WorkflowRun>,
-        }
-
-        #[derive(Deserialize)]
-        struct RunJob {
-            id: u64,
-            name: String,
-            runner_name: Option<String>,
-        }
-
-        #[derive(Deserialize)]
-        struct JobsResponse {
-            jobs: Vec<RunJob>,
-        }
-
-        let route = format!("/repos/{owner}/{repo}/actions/runs?status=in_progress");
-        let runs: RunsResponse = self
-            .octocrab
-            .get(&route, None::<&()>)
-            .await
-            .context("Cannot list workflow runs")?;
-
-        for run in runs.workflow_runs {
-            let jobs_route = format!("/repos/{owner}/{repo}/actions/runs/{}/jobs", run.id);
-            let jobs: JobsResponse = self
-                .octocrab
-                .get(&jobs_route, None::<&()>)
-                .await
-                .context("Cannot list workflow jobs")?;
-
-            let matched_job = jobs.jobs.iter().find(|job| {
-                job.runner_name.as_deref() == Some(runner_name) && job.name == job_name
-            });
-
-            if let Some(job) = matched_job {
-                let (pr_number, pr_url) = if let Some(pr) = run.pull_requests.first() {
-                    let html_url = pr
-                        .url
-                        .replace("api.github.com/repos", "github.com")
-                        .replace("/pulls/", "/pull/");
-                    (Some(pr.number), Some(html_url))
-                } else {
-                    (None, None)
-                };
-
-                return Ok(Some(crate::runner::types::JobContext {
-                    branch: run.head_branch,
-                    pr_number,
-                    pr_url,
-                    run_url: run.html_url,
-                    job_id: Some(job.id),
-                }));
-            }
-        }
-
-        Ok(None)
+        self.find_job_context(owner, repo, runner_name, job_name, started_at_micros, true).await
     }
 
-    /// Find a recent workflow run matching a job name (any status).
-    /// Used at job completion to fill in missing context for fast jobs
-    /// that complete before the periodic poller can fetch their context.
     pub async fn get_recent_run_for_job(
-        &self,
-        owner: &str,
-        repo: &str,
-        runner_name: &str,
-        job_name: &str,
+        &self, owner: &str, repo: &str, runner_name: &str, job_name: &str, started_at_micros: i64,
     ) -> Result<Option<crate::runner::types::JobContext>> {
+        self.find_job_context(owner, repo, runner_name, job_name, started_at_micros, false).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn find_job_context(
+        &self, owner: &str, repo: &str, runner_name: &str, job_name: &str,
+        started_at_micros: i64, active: bool,
+    ) -> Result<Option<crate::runner::types::JobContext>> {
+        const PAGE_SIZE: usize = 100;
+        const MAX_PAGES: usize = 10;
+        const MAX_REQUESTS: usize = 200;
         #[derive(Deserialize)]
         struct WorkflowRun {
             id: u64,
@@ -336,72 +295,59 @@ impl GitHubClient {
             html_url: String,
             pull_requests: Vec<PullRequestRef>,
         }
-
         #[derive(Deserialize)]
         struct PullRequestRef {
             number: u64,
             url: String,
         }
-
         #[derive(Deserialize)]
         struct RunsResponse {
             workflow_runs: Vec<WorkflowRun>,
         }
-
-        #[derive(Deserialize)]
-        struct RunJob {
-            id: u64,
-            name: String,
-            runner_name: Option<String>,
-        }
-
         #[derive(Deserialize)]
         struct JobsResponse {
-            jobs: Vec<RunJob>,
+            jobs: Vec<CorrelatedJob>,
         }
 
-        // Query recent runs (no status filter) to catch just-completed runs
-        let route = format!("/repos/{owner}/{repo}/actions/runs?per_page=5");
-        let runs: RunsResponse = self
-            .octocrab
-            .get(&route, None::<&()>)
-            .await
-            .context("Cannot list workflow runs")?;
-
-        for run in runs.workflow_runs {
-            let jobs_route = format!("/repos/{owner}/{repo}/actions/runs/{}/jobs", run.id);
-            let jobs: JobsResponse = self
-                .octocrab
-                .get(&jobs_route, None::<&()>)
-                .await
-                .context("Cannot list workflow jobs")?;
-
-            let matched_job = jobs.jobs.iter().find(|job| {
-                job.runner_name.as_deref() == Some(runner_name) && job.name == job_name
-            });
-
-            if let Some(job) = matched_job {
-                let (pr_number, pr_url) = if let Some(pr) = run.pull_requests.first() {
-                    let html_url = pr
-                        .url
-                        .replace("api.github.com/repos", "github.com")
-                        .replace("/pulls/", "/pull/");
-                    (Some(pr.number), Some(html_url))
-                } else {
-                    (None, None)
-                };
-
-                return Ok(Some(crate::runner::types::JobContext {
-                    branch: run.head_branch,
-                    pr_number,
-                    pr_url,
-                    run_url: run.html_url,
-                    job_id: Some(job.id),
-                }));
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let mut requests = 0;
+            let mut found = None;
+            let filter = if active { "&status=in_progress" } else { "" };
+            for page in 1..=MAX_PAGES {
+                requests += 1;
+                if requests > MAX_REQUESTS { bail!("Job lookup request budget exhausted"); }
+                let route = format!("/repos/{owner}/{repo}/actions/runs?per_page={PAGE_SIZE}&page={page}{filter}");
+                let runs: RunsResponse = self.octocrab.get(route, None::<&()>).await.context("Cannot list workflow runs")?;
+                let run_count = runs.workflow_runs.len();
+                for run in runs.workflow_runs {
+                    for job_page in 1..=MAX_PAGES {
+                        requests += 1;
+                        if requests > MAX_REQUESTS { bail!("Job lookup request budget exhausted"); }
+                        let route = format!("/repos/{owner}/{repo}/actions/runs/{}/jobs?filter=all&per_page={PAGE_SIZE}&page={job_page}", run.id);
+                        let jobs: JobsResponse = self.octocrab.get(route, None::<&()>).await.context("Cannot list workflow jobs")?;
+                        let count = jobs.jobs.len();
+                        for job in jobs.jobs {
+                            if !job.matches(runner_name, job_name, started_at_micros, active) { continue; }
+                            let (pr_number, pr_url) = run.pull_requests.first().map_or((None, None), |pr| {
+                                (Some(pr.number), Some(pr.url.replace("api.github.com/repos", "github.com").replace("/pulls/", "/pull/")))
+                            });
+                            let candidate = crate::runner::types::JobContext {
+                                branch: run.head_branch.clone(), pr_number, pr_url,
+                                run_url: run.html_url.clone(), job_id: Some(job.id),
+                            };
+                            if found.as_ref().is_some_and(|previous: &crate::runner::types::JobContext| previous.job_id != candidate.job_id) {
+                                bail!("Ambiguous GitHub job correlation");
+                            }
+                            found = Some(candidate);
+                        }
+                        if count < PAGE_SIZE { break; }
+                        if job_page == MAX_PAGES { bail!("Job lookup pagination limit reached"); }
+                    }
+                }
+                if run_count < PAGE_SIZE { return Ok(found); }
             }
-        }
-
-        Ok(None)
+            bail!("Workflow run lookup pagination limit reached");
+        }).await.context("GitHub job lookup timed out; result incomplete")?
     }
 
     /// Check the status of a workflow run. Returns (status, conclusion).

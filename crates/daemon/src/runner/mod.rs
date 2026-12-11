@@ -70,6 +70,24 @@ pub struct LogEntry {
 
 const RECENT_LOGS_MAX: usize = 500;
 
+fn unique_log_section<'a>(sections: &'a [(String, String)], name: &str) -> Result<Option<&'a (String, String)>> {
+    let mut matching = sections.iter().filter(|(candidate, _)| candidate == name);
+    let first = matching.next();
+    if matching.next().is_some() {
+        bail!("Multiple log sections match the requested step");
+    }
+    Ok(first)
+}
+
+#[cfg(test)]
+#[test]
+fn ambiguous_step_sections_do_not_select_first_match() {
+    let sections = vec![("Build".into(), "first".into()), ("Build".into(), "second".into())];
+    assert!(unique_log_section(&sections, "Build").is_err());
+    assert!(unique_log_section(&sections, "Test").unwrap().is_none());
+    assert_eq!(unique_log_section(&sections[..1], "Build").unwrap().unwrap().1, "first");
+}
+
 fn should_apply_job_context(
     state: &RunnerState,
     current_job: Option<&str>,
@@ -302,7 +320,7 @@ impl RunnerManager {
                     needs_context
                 {
                     match gh
-                        .get_active_run_for_runner(&owner, &repo, &runner_name, &job_name)
+                        .get_active_run_for_runner(&owner, &repo, &runner_name, &job_name, job_started_at_micros)
                         .await
                     {
                         Ok(Some(ctx)) => {
@@ -1001,20 +1019,20 @@ impl RunnerManager {
 
                 match parse_job_event(payload) {
                     Some(JobEvent::Started(job_name)) => {
+                        let started_at = chrono::Utc::now();
                         {
                             let mut map = manager.runners.write().await;
-                            if let Some(r) = map.get_mut(runner_id) {
-                                if r.state != RunnerState::Online {
-                                    continue;
-                                }
-                                r.state = RunnerState::Busy;
-                                r.current_job = Some(job_name.clone());
-                                r.job_started_at = Some(chrono::Utc::now());
+                            let Some(r) = map.get_mut(runner_id) else { continue; };
+                            if r.state != RunnerState::Online {
+                                continue;
                             }
+                            r.state = RunnerState::Busy;
+                            r.current_job = Some(job_name.clone());
+                            r.job_started_at = Some(started_at);
                         }
                         manager.emit_state_event(runner_id, "busy");
                         step_watcher
-                            .start_watching(runner_id, &job_name, work_dir)
+                            .start_watching_for_job(runner_id, &job_name, work_dir, Some(started_at))
                             .await;
                         // Spawn step-watcher polling task
                         let sw = step_watcher.clone();
@@ -1749,35 +1767,20 @@ impl RunnerManager {
         runner_id: &str,
         step_number: u16,
     ) -> Result<Option<crate::api::steps::StepLogsResponse>> {
-        let Some(steps_response) = self.get_steps(runner_id).await else {
-            return Ok(None);
-        };
-        let Some(step) = steps_response
-            .steps
-            .iter()
-            .find(|step| step.number == step_number)
-        else {
-            return Ok(None);
-        };
-        let step_name = step.name.clone();
-        let (job_id, owner, repo) = {
+        let (job_id, started_at, owner, repo) = {
             let runners = self.runners.read().await;
-            let Some(runner) = runners.get(runner_id) else {
-                return Ok(None);
-            };
-            let Some(job_id) = runner
-                .job_context
-                .as_ref()
-                .and_then(|context| context.job_id)
-            else {
-                return Ok(None);
-            };
-            (
-                job_id,
-                runner.config.repo_owner.clone(),
-                runner.config.repo_name.clone(),
-            )
+            let Some(runner) = runners.get(runner_id) else { return Ok(None); };
+            let Some(job_id) = runner.job_context.as_ref().and_then(|context| context.job_id) else { return Ok(None); };
+            let Some(started_at) = runner.job_started_at else { return Ok(None); };
+            if runner.state != RunnerState::Busy { return Ok(None); }
+            (job_id, started_at, runner.config.repo_owner.clone(), runner.config.repo_name.clone())
         };
+        let Some(steps_response) = self.step_watcher.get_steps_for_job(runner_id, started_at).await else { return Ok(None); };
+        let Some(step) = steps_response.steps.iter().find(|step| step.number == step_number) else { return Ok(None); };
+        let step_name = step.name.clone();
+        if steps_response.steps.iter().filter(|step| step.name == step_name).count() != 1 {
+            bail!("Step name is ambiguous; refusing to return another step's logs");
+        }
         let token = self
             .current_auth_token()
             .await
@@ -1795,14 +1798,16 @@ impl RunnerManager {
             .read()
             .await
             .get(runner_id)
-            .and_then(|runner| runner.job_context.as_ref())
-            .and_then(|context| context.job_id)
-            == Some(job_id);
+            .is_some_and(|runner| {
+                runner.state == RunnerState::Busy
+                    && runner.job_started_at == Some(started_at)
+                    && runner.job_context.as_ref().and_then(|context| context.job_id) == Some(job_id)
+            });
         if !still_current {
             return Ok(None);
         }
         let sections = crate::github::parse_job_log_sections(&raw_log);
-        let Some(section) = sections.iter().find(|(name, _)| name == &step_name) else {
+        let Some(section) = unique_log_section(&sections, &step_name)? else {
             return Ok(None);
         };
         Ok(Some(crate::api::steps::StepLogsResponse {
@@ -2493,6 +2498,7 @@ impl RunnerManager {
                     // Lines look like: "2026-03-21 19:49:31Z: Running job: TypeScript (type check + build)"
                     match parse_job_event(&line) {
                         Some(JobEvent::Started(job_name)) => {
+                            let started_at = chrono::Utc::now();
                             let work_dir = {
                                 let mut map = runners.write().await;
                                 if let Some(r) = map.get_mut(&rid) {
@@ -2501,7 +2507,7 @@ impl RunnerManager {
                                     }
                                     r.state = RunnerState::Busy;
                                     r.current_job = Some(job_name.clone());
-                                    r.job_started_at = Some(chrono::Utc::now());
+                                    r.job_started_at = Some(started_at);
                                     Some(r.config.work_dir.clone())
                                 } else {
                                     None
@@ -2509,7 +2515,7 @@ impl RunnerManager {
                             };
                             if let Some(work_dir) = work_dir {
                                 step_watcher
-                                    .start_watching(&rid, &job_name, &work_dir)
+                                    .start_watching_for_job(&rid, &job_name, &work_dir, Some(started_at))
                                     .await;
                                 // Spawn step-watcher polling task
                                 let sw = step_watcher.clone();
@@ -2559,23 +2565,26 @@ impl RunnerManager {
                                                 r.config.repo_owner.clone(),
                                                 r.config.repo_name.clone(),
                                                 r.current_job.clone(),
+                                                r.job_started_at.map(|time| time.timestamp_micros()),
                                             )
                                         })
                                     };
-                                    if let Some((name, owner, repo, Some(job_name))) = info {
+                                    if let Some((name, owner, repo, Some(job_name), Some(started_at))) = info {
                                         let token =
                                             auth_manager_for_logs.current_auth_token().await;
                                         if let Some(token) = token {
                                             if let Ok(gh) = GitHubClient::new(Some(token)) {
                                                 if let Ok(Some(ctx)) = gh
                                                     .get_recent_run_for_job(
-                                                        &owner, &repo, &name, &job_name,
+                                                        &owner, &repo, &name, &job_name, started_at,
                                                     )
                                                     .await
                                                 {
                                                     let mut map = runners.write().await;
                                                     if let Some(r) = map.get_mut(&rid) {
-                                                        r.job_context = Some(ctx);
+                                                        if should_apply_job_context(&r.state, r.current_job.as_deref(), r.job_started_at.as_ref(), r.job_context.is_some(), &job_name, started_at) {
+                                                            r.job_context = Some(ctx);
+                                                        }
                                                     }
                                                 }
                                             }
@@ -3432,7 +3441,7 @@ impl RunnerManager {
     /// Try to fetch job context from GitHub for a runner that's missing it.
     /// Called at job completion for fast jobs that finish before the poller runs.
     pub async fn fetch_missing_job_context(&self, runner_id: &str) -> Option<types::JobContext> {
-        let (runner_name, owner, repo, job_name) = {
+        let (runner_name, owner, repo, job_name, started_at) = {
             let map = self.runners.read().await;
             let r = map.get(runner_id)?;
             (
@@ -3440,6 +3449,7 @@ impl RunnerManager {
                 r.config.repo_owner.clone(),
                 r.config.repo_name.clone(),
                 r.current_job.clone()?,
+                r.job_started_at?.timestamp_micros(),
             )
         };
 
@@ -3447,7 +3457,7 @@ impl RunnerManager {
         let gh = GitHubClient::new(Some(token)).ok()?;
 
         match gh
-            .get_recent_run_for_job(&owner, &repo, &runner_name, &job_name)
+            .get_recent_run_for_job(&owner, &repo, &runner_name, &job_name, started_at)
             .await
         {
             Ok(ctx) => ctx,

@@ -113,6 +113,7 @@ pub fn parse_step_event(line: &str) -> Option<StepEvent> {
 /// Internal state for tracking a single runner's step progress.
 struct RunnerStepState {
     job_name: String,
+    job_started_at: Option<DateTime<Utc>>,
     steps: Vec<StepInfo>,
     file_offset: u64,
     log_path: Option<PathBuf>,
@@ -146,9 +147,17 @@ impl WorkerLogWatcher {
     /// Stores the work directory; the actual log file is discovered lazily
     /// during the first `poll()` call, avoiding races when the Worker
     /// process hasn't spawned yet.
+    #[cfg(test)]
     pub async fn start_watching(&self, runner_id: &str, job_name: &str, work_dir: &Path) {
+        self.start_watching_for_job(runner_id, job_name, work_dir, None).await;
+    }
+
+    pub(super) async fn start_watching_for_job(
+        &self, runner_id: &str, job_name: &str, work_dir: &Path, job_started_at: Option<DateTime<Utc>>,
+    ) {
         let state = RunnerStepState {
             job_name: job_name.to_string(),
+            job_started_at,
             steps: Vec::new(),
             file_offset: 0,
             log_path: None,
@@ -223,6 +232,23 @@ impl WorkerLogWatcher {
         }
 
         true
+    }
+
+    pub(super) async fn get_steps_for_job(
+        &self,
+        runner_id: &str,
+        job_started_at: DateTime<Utc>,
+    ) -> Option<StepsResponse> {
+        let map = self.step_state.read().await;
+        let state = map.get(runner_id)?;
+        if state.job_started_at != Some(job_started_at) {
+            return None;
+        }
+        Some(StepsResponse {
+            job_name: state.job_name.clone(),
+            steps: state.steps.clone(),
+            steps_discovered: state.steps.len(),
+        })
     }
 
     /// Get the current step state for a runner.
@@ -309,6 +335,19 @@ fn find_latest_worker_log(work_dir: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[tokio::test]
+    async fn stale_job_cannot_read_new_job_steps() {
+        let watcher = WorkerLogWatcher::new();
+        let dir = tempfile::tempdir().unwrap();
+        let first = Utc::now();
+        let second = first + chrono::Duration::seconds(1);
+        watcher.start_watching_for_job("runner", "same", dir.path(), Some(first)).await;
+        assert!(watcher.get_steps_for_job("runner", first).await.is_some());
+        watcher.start_watching_for_job("runner", "same", dir.path(), Some(second)).await;
+        assert!(watcher.get_steps_for_job("runner", first).await.is_none());
+        assert!(watcher.get_steps_for_job("runner", second).await.is_some());
+    }
 
     #[test]
     fn test_parse_step_discovered() {
