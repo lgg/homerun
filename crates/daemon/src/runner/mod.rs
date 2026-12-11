@@ -394,7 +394,8 @@ impl RunnerManager {
                 }
                 if changed {
                     if let Err(e) =
-                        history::save_async(&self.config.history_dir(), other_id, other_entries).await
+                        history::save_async(&self.config.history_dir(), other_id, other_entries)
+                            .await
                     {
                         tracing::warn!("Failed to save rerun annotation for {other_id}: {e}");
                     }
@@ -659,7 +660,8 @@ impl RunnerManager {
                             }
                         }
                         if let Err(e) =
-                            history::save_async(&self.config.history_dir(), runner_id, entries).await
+                            history::save_async(&self.config.history_dir(), runner_id, entries)
+                                .await
                         {
                             tracing::warn!("Failed to backfill job_number for {runner_id}: {e}");
                         }
