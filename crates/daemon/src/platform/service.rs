@@ -56,7 +56,7 @@ mod macos {
     <key>KeepAlive</key>
     <true/>
     <key>StandardOutPath</key>
-    <string>{home}/.homerun/logs/daemon.log</string>
+    <string>{home}/.homerun/logs/daemon.stdout.log</string>
     <key>StandardErrorPath</key>
     <string>{home}/.homerun/logs/daemon.err</string>
 </dict>
@@ -86,7 +86,7 @@ mod macos {
         }
 
         let plist = build_plist(daemon_path)?;
-        std::fs::write(&plist_path, &plist)
+        crate::persistence::atomic_write(&plist_path, plist.as_bytes(), Some(0o600))
             .with_context(|| format!("Failed to write plist to {}", plist_path.display()))?;
 
         tracing::info!("Wrote launchd plist to {}", plist_path.display());
@@ -110,7 +110,7 @@ mod macos {
     pub fn uninstall_daemon_service() -> Result<()> {
         let plist_path = plist_path()?;
 
-        if plist_path.exists() {
+        if plist_path.try_exists()? {
             let status = std::process::Command::new("launchctl")
                 .arg("unload")
                 .arg("-w")
