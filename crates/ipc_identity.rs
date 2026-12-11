@@ -37,7 +37,7 @@ pub(super) fn current_user_sid() -> io::Result<String> {
     }
     let result = unsafe {
         let mut length = 0;
-        while *sid.add(length) != 0 && length < 256 {
+        while length < 256 && *sid.add(length) != 0 {
             length += 1;
         }
         if length == 256 {

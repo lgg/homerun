@@ -94,8 +94,7 @@ pub async fn configure_and_start_container(
         docker, work_dir, image, &format!("homerun-configure-{name}"),
         helper_env, vec![CONFIGURE_SCRIPT.to_string()],
     ).await.context("Failed to start runner registration helper")?;
-    let result = finish_helper(docker, &helper_id, "registration").await;
-    result?;
+    finish_helper(docker, &helper_id, "registration").await?;
     // The registration credential is not passed to the long-lived container.
     let env = runtime_env(extra_env);
     let container_id = create_and_start(

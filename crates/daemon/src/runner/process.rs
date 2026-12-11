@@ -1,4 +1,6 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use std::path::Path;
 use std::process::Stdio;
 use tokio::process::{Child, Command};
@@ -7,6 +9,85 @@ use crate::platform::process::{config_script, configure_process_group, run_scrip
 use crate::platform::shell::SHELL_PATH;
 
 pub use crate::platform::process::{find_runner_pid, kill_orphaned_processes};
+
+const CONFIG_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_CAPTURE_BYTES: usize = 16 * 1024;
+
+struct ScriptOutput {
+    status: std::process::ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+async fn capture_bounded(mut reader: impl AsyncRead + Unpin) -> std::io::Result<String> {
+    let mut buffer = [0; 8192];
+    let mut captured = Vec::new();
+    let mut truncated = false;
+    loop {
+        let read = reader.read(&mut buffer).await?;
+        if read == 0 { break; }
+        let keep = read.min(MAX_CAPTURE_BYTES.saturating_sub(captured.len()));
+        captured.extend_from_slice(&buffer[..keep]);
+        truncated |= keep < read;
+    }
+    let mut result = String::from_utf8_lossy(&captured).into_owned();
+    if truncated { result.push_str(" [output truncated]"); }
+    Ok(result)
+}
+
+async fn run_script_bounded(command: &mut Command, deadline: Duration) -> Result<ScriptOutput> {
+    command.kill_on_drop(true).stdout(Stdio::piped()).stderr(Stdio::piped());
+    configure_process_group(command);
+    let mut child = command.spawn()?;
+    let stdout = child.stdout.take().context("Script stdout unavailable")?;
+    let stderr = child.stderr.take().context("Script stderr unavailable")?;
+    let outcome = tokio::time::timeout(deadline, async {
+        let (status, stdout, stderr) = tokio::try_join!(
+            child.wait(), capture_bounded(stdout), capture_bounded(stderr)
+        )?;
+        Ok::<_, std::io::Error>(ScriptOutput { status, stdout, stderr })
+    }).await;
+    match outcome {
+        Ok(Ok(output)) => Ok(output),
+        failure => {
+            // Only signal a root whose child handle still owns its PID.
+            // If it has already been reaped we cannot prove descendants are gone.
+            let cleanup = if let Some(pid) = child.id() {
+                #[cfg(unix)]
+                let stopped = crate::platform::process::signal_process_group(pid, libc::SIGKILL);
+                #[cfg(windows)]
+                let stopped = crate::platform::process::terminate_process_tree(pid).await;
+                match stopped {
+                    Ok(()) => tokio::time::timeout(Duration::from_secs(10), child.wait())
+                        .await
+                        .context("Timed out reaping configuration script")?
+                        .map(|_| ()).map_err(anyhow::Error::from),
+                    Err(error) => Err(error),
+                }
+            } else {
+                Err(anyhow::anyhow!("Root script already exited; descendant cleanup cannot be confirmed"))
+            };
+            let reason = match failure {
+                Ok(Err(error)) => format!("Script I/O failed: {error}"),
+                Err(_) => "Runner configuration script timed out".to_string(),
+                Ok(Ok(_)) => unreachable!(),
+            };
+            if let Err(error) = cleanup {
+                anyhow::bail!("{reason}; cleanup failed: {error:#}");
+            }
+            anyhow::bail!("{reason}");
+        }
+    }
+}
+
+fn redact_detail(output: &ScriptOutput, token: &str) -> String {
+    let detail = if !output.stderr.trim().is_empty() {
+        output.stderr.trim()
+    } else {
+        output.stdout.trim()
+    };
+    if token.is_empty() { detail.to_owned() } else { detail.replace(token, "[redacted]") }
+}
 
 pub async fn configure_runner(
     runner_dir: &Path,
@@ -31,8 +112,7 @@ pub async fn configure_runner(
     if let Some(ref path) = *SHELL_PATH {
         config_cmd.env("PATH", path);
     }
-    config_cmd.kill_on_drop(true);
-    let output = config_cmd
+    config_cmd
         .args([
             "--url",
             url,
@@ -45,20 +125,11 @@ pub async fn configure_runner(
             "--unattended",
             "--replace",
         ])
-        .current_dir(runner_dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await?;
+        .current_dir(runner_dir);
+    let output = run_script_bounded(&mut config_cmd, CONFIG_TIMEOUT).await?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let detail = if !stderr.is_empty() {
-            stderr.trim().to_string()
-        } else {
-            stdout.trim().to_string()
-        };
+        let detail = redact_detail(&output, token);
         anyhow::bail!(
             "{} failed (exit {}): {}",
             script,
@@ -113,23 +184,12 @@ pub fn clean_runner_config(runner_dir: &Path) -> Result<()> {
 
 pub async fn remove_runner(runner_dir: &Path, token: &str) -> Result<()> {
     let script = config_script();
-    let output = Command::new(runner_dir.join(&script))
-        .kill_on_drop(true)
-        .args(["remove", "--token", token])
-        .current_dir(runner_dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await?;
+    let mut command = Command::new(runner_dir.join(&script));
+    command.args(["remove", "--token", token]).current_dir(runner_dir);
+    let output = run_script_bounded(&mut command, CONFIG_TIMEOUT).await?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let detail = if !stderr.trim().is_empty() {
-            stderr.trim()
-        } else {
-            stdout.trim()
-        };
+        let detail = redact_detail(&output, token);
         anyhow::bail!(
             "{} remove failed (exit {}): {}",
             script,
@@ -143,6 +203,23 @@ pub async fn remove_runner(runner_dir: &Path, token: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn capture_drains_large_output_with_bounded_memory() {
+        let data = vec![b'x'; MAX_CAPTURE_BYTES * 8];
+        let result = capture_bounded(data.as_slice()).await.unwrap();
+        assert!(result.ends_with(" [output truncated]"));
+        assert_eq!(result.len(), MAX_CAPTURE_BYTES + " [output truncated]".len());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hung_configuration_is_terminated_and_reaped() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exec sleep 30"]);
+        let error = run_script_bounded(&mut command, Duration::from_millis(100)).await.err().unwrap();
+        assert!(error.to_string().contains("timed out"));
+    }
 
     #[tokio::test]
     async fn test_configure_runner_fails_without_script() {

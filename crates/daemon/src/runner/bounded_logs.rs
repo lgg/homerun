@@ -15,6 +15,7 @@ pub(super) fn limit_line(mut line: String) -> String {
         }
         line.truncate(end);
         line.push_str(TRUNCATED);
+        line.shrink_to_fit();
     }
     line
 }
