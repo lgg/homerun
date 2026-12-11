@@ -9,6 +9,14 @@ This file is auto-generated from [Conventional Commits](https://www.conventional
 
 ---
 
+## [0.12.10](https://github.com/lgg/homerun/compare/v0.12.9...v0.12.10) (2026-12-11)
+
+### Build and distribution
+
+- Apply the frontend and documentation formatting reported by the repository quality checks.
+- Align the mock device authorization endpoint with the daemon's terminal response contract; verify authorization denial, incorrect codes and successful authorization without masking HTTP errors.
+- Validate the corrected revision on a new immutable release tag.
+
 ## [0.12.9](https://github.com/lgg/homerun/compare/v0.12.8...v0.12.9) (2026-12-11)
 
 ### Build and distribution
