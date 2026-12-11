@@ -6,7 +6,22 @@ use crate::server::AppState;
 pub async fn shutdown_daemon(
     State(state): State<AppState>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
-    if crate::platform::service::is_daemon_installed() {
+    let installed = tokio::task::spawn_blocking(crate::platform::service::is_daemon_installed)
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Cannot inspect daemon service: {error}") })),
+            )
+        })?;
+    shutdown_with_service_status(state, installed).await
+}
+
+async fn shutdown_with_service_status(
+    state: AppState,
+    installed: bool,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
+    if installed {
         let msg = if cfg!(target_os = "macos") {
             "Daemon is managed by launchd. Uninstall the service first or use `launchctl unload`."
         } else if cfg!(windows) {
@@ -158,31 +173,60 @@ pub(crate) async fn shutdown_from_signal(state: &AppState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::Body;
-    use axum::http::Request;
-    use tower::ServiceExt;
-
-    use crate::server::{create_router, AppState};
 
     #[tokio::test]
     async fn shutdown_signals_server_without_terminating_test_process() {
         let state = AppState::new_test();
         let shutdown = state.shutdown.clone();
-        let response = create_router(state)
-            .oneshot(Request::builder().method("POST").uri("/daemon/shutdown")
-                .body(Body::empty()).unwrap()).await.unwrap();
-        if response.status() == StatusCode::CONFLICT {
-            assert!(!shutdown.is_cancelled());
-            return;
-        }
-        assert_eq!(response.status(), StatusCode::ACCEPTED);
-        tokio::time::timeout(std::time::Duration::from_secs(2), shutdown.cancelled()).await.unwrap();
+        let (status, body) = shutdown_with_service_status(state, false).await.unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(body.0["active_runners"], 0);
+        tokio::time::timeout(std::time::Duration::from_secs(2), shutdown.cancelled())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
-    async fn test_shutdown_returns_accepted_or_conflict() {
-        let app = create_router(AppState::new_test());
-        let response = app
+    async fn shutdown_blocked_when_service_installed() {
+        let state = AppState::new_test();
+        let shutdown = state.shutdown.clone();
+        let (status, body) = shutdown_with_service_status(state.clone(), true)
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        let message = body.0["error"].as_str().unwrap();
+        assert!(message.contains("service") || message.contains("launchd"));
+        assert!(!shutdown.is_cancelled());
+
+        // Rejection must not leave the lifecycle admission barrier closed.
+        let (status, _) = shutdown_with_service_status(state, false).await.unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        tokio::time::timeout(std::time::Duration::from_secs(2), shutdown.cancelled())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn duplicate_shutdown_cannot_acquire_lifecycle_admission() {
+        let state = AppState::new_test();
+        state.runner_manager.begin_shutdown_operation().await.unwrap();
+        let (status, _) = shutdown_with_service_status(state.clone(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(!state.shutdown.is_cancelled());
+        state.runner_manager.cancel_shutdown_operation().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_http_route_matches_service_status() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let state = AppState::new_test();
+        let installed = tokio::task::spawn_blocking(crate::platform::service::is_daemon_installed)
+            .await
+            .unwrap();
+        let response = crate::server::create_router(state)
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -192,69 +236,11 @@ mod tests {
             )
             .await
             .unwrap();
-        // On machines where the daemon is registered as a service,
-        // shutdown returns CONFLICT; otherwise ACCEPTED.
-        let status = response.status();
-        assert!(
-            status == StatusCode::ACCEPTED || status == StatusCode::CONFLICT,
-            "expected ACCEPTED or CONFLICT, got {status}"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_shutdown_blocked_when_service_installed() {
-        // Since we can't easily mock is_daemon_installed(), we test the actual state.
-        // The handler calls is_daemon_installed() internally, so we just verify the
-        // response is one of the two valid outcomes.
-        let app = create_router(AppState::new_test());
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/daemon/shutdown")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        let status = response.status();
-        assert!(
-            status == StatusCode::ACCEPTED || status == StatusCode::CONFLICT,
-            "expected ACCEPTED or CONFLICT, got {status}"
-        );
-
-        if status == StatusCode::CONFLICT {
-            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert!(json["error"].as_str().unwrap().contains("service"));
-        }
-    }
-
-    #[tokio::test]
-    async fn test_shutdown_returns_active_runners_count() {
-        let app = create_router(AppState::new_test());
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/daemon/shutdown")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        if response.status() == StatusCode::CONFLICT {
-            return; // Daemon is installed as a service — shutdown blocked
-        }
-        assert_eq!(response.status(), StatusCode::ACCEPTED);
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        // No runners in test state, so active_runners should be 0
-        assert_eq!(json["active_runners"], 0);
+        let expected = if installed {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::ACCEPTED
+        };
+        assert_eq!(response.status(), expected);
     }
 }
