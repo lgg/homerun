@@ -52,3 +52,6 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and the pull request checklist.
 - Check process ownership and identity before termination; never kill a process or container based solely on a name or an unverified PID.
 - Acquire exclusive daemon ownership before restoring or modifying runner state. Do not equate desired-running intent with confirmed process absence.
 - Keep TUI input responsive during explicit operations as well as periodic refreshes. Validate individual group results and distinguish accepted requests from completed operations.
+
+- Authentication is a single authoritative state: never cache or republish a stale token after logout, and bind device polling to the issued code and generation. A delayed 401 must not invalidate a newer credential.
+- Check filesystem metadata errors explicitly; a missing file is not the same as denied access. Reject incomplete scans before persisting a snapshot.

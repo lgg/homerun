@@ -233,11 +233,18 @@ impl RunnerManager {
         *t = token;
     }
 
+    async fn current_auth_token(&self) -> Option<String> {
+        match &self.auth_manager {
+            Some(auth) => auth.token().await,
+            None => self.auth_token.read().await.clone(),
+        }
+    }
+
     /// Spawn a background task that periodically checks busy runners missing
     /// `job_context` and fetches branch/PR info from the GitHub API.
     pub fn start_job_context_poller(&self) {
         let runners = self.runners.clone();
-        let auth_token = self.auth_token.clone();
+        let manager = self.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
             loop {
@@ -273,10 +280,7 @@ impl RunnerManager {
                     continue;
                 }
 
-                let token = {
-                    let t = auth_token.read().await;
-                    t.clone()
-                };
+                let token = manager.current_auth_token().await;
                 let Some(token) = token else {
                     continue;
                 };
@@ -1044,7 +1048,7 @@ impl RunnerManager {
                                 });
                                 drop(map);
                                 if let Some((owner, repo, runner_name, job_name, job_id)) = info {
-                                    let token = manager.auth_token.read().await.clone();
+                                    let token = manager.current_auth_token().await;
                                     if let Some(token) = token {
                                         if let Ok(gh) =
                                             crate::github::GitHubClient::new(Some(token))
@@ -1579,7 +1583,7 @@ impl RunnerManager {
                     continue;
                 }
 
-                let token = self.auth_token.read().await.clone();
+                let token = self.current_auth_token().await;
                 match self
                     .delete_idle_for_scale(&runner.config.id, token.as_deref())
                     .await
@@ -1710,10 +1714,7 @@ impl RunnerManager {
         drop(runners);
 
         // 3. Get auth token (same pattern as start_job_context_poller)
-        let token = {
-            let t = self.auth_token.read().await;
-            t.clone()
-        };
+        let token = self.current_auth_token().await;
         let token = token?;
         let gh = crate::github::GitHubClient::new(Some(token)).ok()?;
 
@@ -2160,7 +2161,13 @@ impl RunnerManager {
     /// Downloads runner binary if needed, removes stale configuration via
     /// the config script's remove command, then runs the config script to register before starting the runner script.
     async fn do_register_and_start(&self, id: &str, auth_token: &str) -> Result<()> {
-        self.set_auth_token(Some(auth_token.to_string())).await;
+        if self.auth_manager.is_some() {
+            if self.current_auth_token().await.as_deref() != Some(auth_token) {
+                bail!("Authentication changed before runner startup");
+            }
+        } else {
+            self.set_auth_token(Some(auth_token.to_string())).await;
+        }
 
         // API unit tests use a dedicated sentinel token. Do not let their
         // background auto-start tasks download/configure a real GitHub Actions
@@ -2242,10 +2249,15 @@ impl RunnerManager {
             Ok(reg) => reg,
             Err(e) => {
                 if crate::github::is_bad_credentials(&e) {
-                    tracing::warn!("GitHub token is invalid (Bad credentials), logging out");
-                    self.set_auth_token(None).await;
                     if let Some(ref auth) = self.auth_manager {
-                        let _ = auth.logout().await;
+                        if let Err(error) = auth.invalidate_token_if_current(auth_token).await {
+                            tracing::error!(%error, "Cannot remove rejected credential from system store");
+                        }
+                    } else {
+                        let mut token = self.auth_token.write().await;
+                        if token.as_deref() == Some(auth_token) {
+                            *token = None;
+                        }
                     }
                 }
                 return Err(e).context("Failed to get registration token");
@@ -2396,7 +2408,7 @@ impl RunnerManager {
             let job_history_arc = self.job_history.clone();
             let history_dir = self.config.history_dir();
             let event_tx_stdout = self.event_tx.clone();
-            let auth_token_clone = self.auth_token.clone();
+            let auth_manager_for_logs = self.clone();
             let rid = id.to_string();
             tokio::spawn(async move {
                 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -2496,7 +2508,7 @@ impl RunnerManager {
                                         })
                                     };
                                     if let Some((name, owner, repo, Some(job_name))) = info {
-                                        let token = auth_token_clone.read().await.clone();
+                                        let token = auth_manager_for_logs.current_auth_token().await;
                                         if let Some(token) = token {
                                             if let Ok(gh) = GitHubClient::new(Some(token)) {
                                                 if let Ok(Some(ctx)) = gh
@@ -2532,7 +2544,7 @@ impl RunnerManager {
                                     })
                                 };
                                 if let Some((owner, repo, runner_name, job_name, job_id)) = info {
-                                    let token = auth_token_clone.read().await.clone();
+                                    let token = auth_manager_for_logs.current_auth_token().await;
                                     if let Some(token) = token {
                                         if let Ok(gh) =
                                             crate::github::GitHubClient::new(Some(token))
@@ -2990,7 +3002,7 @@ impl RunnerManager {
                     RunnerState::Creating | RunnerState::Deleting => break,
                 }
 
-                let Some(token) = manager.auth_token.read().await.clone() else {
+                let Some(token) = manager.current_auth_token().await else {
                     {
                         let mut runners = manager.runners.write().await;
                         if let Some(runner) = runners.get_mut(&runner_id) {
@@ -3322,7 +3334,7 @@ impl RunnerManager {
             )
         };
 
-        let token = self.auth_token.read().await.clone()?;
+        let token = self.current_auth_token().await?;
         let gh = GitHubClient::new(Some(token)).ok()?;
 
         match gh

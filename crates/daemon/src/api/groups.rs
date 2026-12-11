@@ -380,14 +380,7 @@ pub async fn scale_group(
                 .to_string(),
         ));
     }
-    if let Some(token) = token.as_ref() {
-        state
-            .runner_manager
-            .set_auth_token(Some(token.to_string()))
-            .await;
-    }
-
-    let response = state
+     let response = state
         .runner_manager
         .scale_group(&group_id, req.count)
         .await

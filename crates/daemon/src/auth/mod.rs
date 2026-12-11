@@ -49,11 +49,19 @@ struct AuthState {
     user: GitHubUser,
 }
 
+struct PendingDeviceFlow {
+    code: String,
+    generation: u64,
+    deadline: std::time::Instant,
+    interval: u64,
+}
+
 #[derive(Clone)]
 pub struct AuthManager {
     state: Arc<RwLock<Option<AuthState>>>,
     generation: Arc<AtomicU64>,
     commit_lock: Arc<Mutex<()>>,
+    pending_device_flow: Arc<Mutex<Option<PendingDeviceFlow>>>,
 }
 
 impl Default for AuthManager {
@@ -68,6 +76,7 @@ impl AuthManager {
             state: Arc::new(RwLock::new(None)),
             generation: Arc::new(AtomicU64::new(0)),
             commit_lock: Arc::new(Mutex::new(())),
+            pending_device_flow: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -84,11 +93,18 @@ impl AuthManager {
             }))),
             generation: Arc::new(AtomicU64::new(0)),
             commit_lock: Arc::new(Mutex::new(())),
+            pending_device_flow: Arc::new(Mutex::new(None)),
         }
     }
 
     fn begin_auth_attempt(&self) -> u64 {
         self.generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    async fn reserve_attempt(&self) -> u64 {
+        let _commit = self.commit_lock.lock().await;
+        *self.pending_device_flow.lock().await = None;
+        self.begin_auth_attempt()
     }
 
     fn is_current_attempt(&self, generation: u64) -> bool {
@@ -97,7 +113,7 @@ impl AuthManager {
 
     /// Attempt to restore a previously saved token from the credential store on startup.
     pub async fn try_restore(&self) -> Result<()> {
-        let generation = self.begin_auth_attempt();
+        let generation = self.reserve_attempt().await;
         let token = {
             let _commit = self.commit_lock.lock().await;
             if !self.is_current_attempt(generation) {
@@ -134,7 +150,7 @@ impl AuthManager {
 
     /// Validate the PAT via the GitHub API, store it in the credential store, and update state.
     pub async fn login_with_pat(&self, token: &str) -> Result<GitHubUser> {
-        let generation = self.begin_auth_attempt();
+        let generation = self.reserve_attempt().await;
         let user = self.validate_token(token).await?;
         let _commit = self.commit_lock.lock().await;
         if !self.is_current_attempt(generation) {
@@ -150,12 +166,24 @@ impl AuthManager {
 
     /// Remove the token from the credential store and clear in-memory state.
     pub async fn logout(&self) -> Result<()> {
-        // Invalidate every in-flight PAT/device-flow attempt before touching state.
-        self.begin_auth_attempt();
         let _commit = self.commit_lock.lock().await;
+        self.begin_auth_attempt();
+        *self.pending_device_flow.lock().await = None;
         keychain::delete_token(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).await?;
         *self.state.write().await = None;
         Ok(())
+    }
+
+    /// A delayed HTTP 401 may refer to a credential that has already been replaced.
+    pub async fn invalidate_token_if_current(&self, rejected: &str) -> Result<bool> {
+        let _commit = self.commit_lock.lock().await;
+        if self.token().await.as_deref() != Some(rejected) {
+            return Ok(false);
+        }
+        // Do not supersede a newer login that is still being validated.
+        *self.state.write().await = None;
+        keychain::delete_token(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).await?;
+        Ok(true)
     }
 
     pub async fn status(&self) -> AuthStatus {
@@ -184,7 +212,7 @@ impl AuthManager {
     pub async fn start_device_flow(&self) -> Result<DeviceFlowResponse> {
         // A newly requested code supersedes any older poll immediately, even
         // while GitHub is still returning this new code.
-        self.begin_auth_attempt();
+        let generation = self.reserve_attempt().await;
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(20))
             .build()?;
@@ -203,19 +231,47 @@ impl AuthManager {
         }
 
         let flow: DeviceFlowResponse = response.json().await?;
+        let _commit = self.commit_lock.lock().await;
+        if !self.is_current_attempt(generation) {
+            return Err(anyhow!("Device flow was superseded"));
+        }
+        if flow.device_code.is_empty() || flow.expires_in == 0 || flow.interval == 0 {
+            return Err(anyhow!("Invalid device flow response from GitHub"));
+        }
+        *self.pending_device_flow.lock().await = Some(PendingDeviceFlow {
+            code: flow.device_code.clone(),
+            generation,
+            deadline: std::time::Instant::now()
+                + std::time::Duration::from_secs(flow.expires_in.min(DEVICE_FLOW_TIMEOUT_SECS)),
+            interval: flow.interval,
+        });
         Ok(flow)
     }
 
     /// Poll GitHub until the device is authorized or until timeout.
     /// On success, stores the token in the credential store and returns the GitHubUser.
-    pub async fn poll_device_flow(&self, device_code: &str, interval: u64) -> Result<GitHubUser> {
-        let generation = self.begin_auth_attempt();
+    async fn claim_device_flow(&self, device_code: &str) -> Result<PendingDeviceFlow> {
+        let _commit = self.commit_lock.lock().await;
+        let mut pending = self.pending_device_flow.lock().await;
+        let flow = pending.as_ref().ok_or_else(|| anyhow!("No pending device flow; start again"))?;
+        if flow.code != device_code || !self.is_current_attempt(flow.generation) {
+            return Err(anyhow!("Device flow was cancelled or superseded"));
+        }
+        if std::time::Instant::now() >= flow.deadline {
+            *pending = None;
+            return Err(anyhow!("Device flow code expired"));
+        }
+        pending.take().ok_or_else(|| anyhow!("Device flow already claimed"))
+    }
+
+    pub async fn poll_device_flow(&self, device_code: &str, _interval: u64) -> Result<GitHubUser> {
+        let flow = self.claim_device_flow(device_code).await?;
+        let generation = flow.generation;
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(20))
             .build()?;
-        let deadline =
-            std::time::Instant::now() + std::time::Duration::from_secs(DEVICE_FLOW_TIMEOUT_SECS);
-        let mut poll_interval = interval.clamp(1, 60);
+        let deadline = flow.deadline;
+        let mut poll_interval = flow.interval;
 
         loop {
             if !self.is_current_attempt(generation) {
@@ -246,6 +302,9 @@ impl AuthManager {
                 .await?;
 
             let poll: PollResponse = response.error_for_status()?.json().await?;
+            if std::time::Instant::now() >= deadline {
+                return Err(anyhow!("Device flow authorization timed out"));
+            }
 
             if let Some(token) = poll.access_token {
                 let user = self.validate_token(&token).await?;
@@ -265,7 +324,7 @@ impl AuthManager {
             match poll.error.as_deref() {
                 Some("authorization_pending") => {}
                 Some("slow_down") => {
-                    poll_interval = poll.interval.unwrap_or(poll_interval.saturating_add(5)).max(1);
+                    poll_interval = poll.interval.unwrap_or(0).max(poll_interval.saturating_add(5));
                 }
                 Some("expired_token") => {
                     return Err(anyhow!("Device flow code expired. Please start again."));
@@ -314,6 +373,7 @@ mod tests {
             }))),
             generation: Arc::new(AtomicU64::new(0)),
             commit_lock: Arc::new(Mutex::new(())),
+            pending_device_flow: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -512,6 +572,31 @@ mod tests {
         let manager = authenticated_manager("specific_login_name");
         let status = manager.status().await;
         assert_eq!(status.user.unwrap().login, "specific_login_name");
+    }
+
+    #[tokio::test]
+    async fn stale_device_code_cannot_claim_or_supersede_new_flow() {
+        let manager = AuthManager::new();
+        let generation = manager.reserve_attempt().await;
+        *manager.pending_device_flow.lock().await = Some(PendingDeviceFlow {
+            code: "new".into(),
+            generation,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+            interval: 5,
+        });
+        assert!(manager.claim_device_flow("old").await.is_err());
+        assert!(manager.is_current_attempt(generation));
+        assert!(manager.claim_device_flow("new").await.is_ok());
+        assert!(manager.claim_device_flow("new").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn delayed_bad_credentials_does_not_invalidate_replacement() {
+        let manager = authenticated_manager("current");
+        assert!(!manager.invalidate_token_if_current("old-token").await.unwrap());
+        assert!(manager.status().await.authenticated);
+        assert!(manager.invalidate_token_if_current("ghp_fake_test_token").await.unwrap());
+        assert!(!manager.status().await.authenticated);
     }
 
     #[tokio::test]

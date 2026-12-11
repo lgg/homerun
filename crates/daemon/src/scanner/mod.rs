@@ -139,6 +139,14 @@ pub async fn scan_local(workspace_dir: &Path, labels: &[String]) -> Result<Vec<D
     Ok(results)
 }
 
+async fn directory_exists(path: &Path) -> Result<bool> {
+    match fs::metadata(path).await {
+        Ok(metadata) => Ok(metadata.is_dir()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("Cannot inspect {}", path.display())),
+    }
+}
+
 /// Recurse into `dir`. When we find a `.github/workflows` directory, check
 /// whether its parent is a git repo and inspect the workflow files.
 async fn collect_workflow_files(
@@ -170,10 +178,10 @@ async fn collect_workflow_files(
         if name_str == ".github" {
             // Look for workflows subdirectory
             let workflows_dir = path.join("workflows");
-            if workflows_dir.is_dir() {
+            if directory_exists(&workflows_dir).await? {
                 // The repo root is the parent of .github
                 if let Some(repo_root) = path.parent() {
-                    if repo_root.join(".git").exists() {
+                    if repo_root.join(".git").try_exists()? {
                         process_workflows_dir(repo_root, &workflows_dir, labels, found).await?;
                     }
                 }
@@ -267,9 +275,9 @@ async fn discover_repos_recursive(
 
         if name_str == ".github" {
             let workflows_dir = path.join("workflows");
-            if workflows_dir.is_dir() {
+            if directory_exists(&workflows_dir).await? {
                 if let Some(repo_root) = path.parent() {
-                    if !repo_root.join(".git").exists() {
+                    if !repo_root.join(".git").try_exists()? {
                         continue;
                     }
                     let full_name = git_remote_full_name(repo_root).await.unwrap_or_else(|| {

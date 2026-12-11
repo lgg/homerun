@@ -135,6 +135,9 @@ async fn persist_scan_outcome(
     scan_type: &str,
     outcome: &ScanOutcome,
 ) -> anyhow::Result<()> {
+    if outcome.cancelled || outcome.checked != outcome.total {
+        anyhow::bail!("Incomplete scan; previous results preserved");
+    }
     if !outcome.failed_repos.is_empty() {
         anyhow::bail!("Partial scan: {} repository checks failed; previous results preserved", outcome.failed_repos.len());
     }

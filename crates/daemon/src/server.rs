@@ -239,12 +239,7 @@ pub async fn serve(config: Config, daemon_logs: DaemonLogState) -> Result<()> {
         tracing::warn!("Failed to restore auth from the credential store: {}", e);
     }
 
-    // Sync auth token to runner manager so it can query GitHub API for job context
-    if let Some(token) = state.auth.token().await {
-        state.runner_manager.set_auth_token(Some(token)).await;
-    }
-
-    // Load persisted runner configs from disk.
+     // Load persisted runner configs from disk.
     // Returns IDs of runners that were previously running but whose process is dead.
     // Runners whose process is still alive are reattached automatically.
     let need_restart = state.runner_manager.load_from_disk().await?;
