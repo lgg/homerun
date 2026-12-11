@@ -3,21 +3,41 @@ use std::path::Path;
 
 const VERSION_CACHE_FILE: &str = "cached_runner_version.txt";
 
-/// Reads the locally cached runner version from `cache_dir/cached_runner_version.txt`.
-/// Returns `None` if the file does not exist or cannot be read.
-pub fn read_cached_version(cache_dir: &Path) -> Option<String> {
+/// Reads the version cache without treating damaged or inaccessible data as absence.
+pub fn try_read_cached_version(cache_dir: &Path) -> Result<Option<String>> {
     let path = cache_dir.join(VERSION_CACHE_FILE);
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let value = match std::fs::read_to_string(&path) {
+        Ok(value) => value,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let value = value.trim();
+    if parse_runner_version(value).is_none() {
+        anyhow::bail!("Invalid runner version in {}", path.display());
+    }
+    Ok(Some(value.to_owned()))
 }
 
-/// Writes `version` to `cache_dir/cached_runner_version.txt`.
+pub fn read_cached_version(cache_dir: &Path) -> Option<String> {
+    match try_read_cached_version(cache_dir) {
+        Ok(version) => version,
+        Err(error) => {
+            tracing::warn!(%error, "Cannot read cached runner version");
+            None
+        }
+    }
+}
+
+/// Atomically replace the version cache after validating the new version.
 pub fn write_cached_version(cache_dir: &Path, version: &str) -> Result<()> {
-    std::fs::create_dir_all(cache_dir)?;
-    std::fs::write(cache_dir.join(VERSION_CACHE_FILE), version)?;
-    Ok(())
+    if parse_runner_version(version).is_none() {
+        anyhow::bail!("Invalid runner version");
+    }
+    crate::persistence::atomic_write(
+        &cache_dir.join(VERSION_CACHE_FILE),
+        version.trim().as_bytes(),
+        Some(0o600),
+    )
 }
 
 /// Fetches the latest GitHub Actions runner version from the GitHub releases API.
@@ -26,13 +46,21 @@ pub async fn fetch_latest_version() -> Result<String> {
     crate::runner::binary::get_latest_runner_version().await
 }
 
-fn parse_runner_version(version: &str) -> Option<Vec<u64>> {
-    let trimmed = version.trim().trim_start_matches('v');
-    let parsed: Option<Vec<u64>> = trimmed
-        .split('.')
-        .map(|part| part.parse::<u64>().ok())
-        .collect();
-    parsed.filter(|parts| !parts.is_empty())
+fn parse_runner_version(version: &str) -> Option<[u64; 3]> {
+    let trimmed = version.trim();
+    let mut parts = trimmed.strip_prefix('v').unwrap_or(trimmed).split('.');
+    let mut version = [0; 3];
+    for component in &mut version {
+        let part = parts.next()?;
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        *component = part.parse().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(version)
 }
 
 pub fn is_newer_runner_version(current: &str, latest: &str) -> bool {
@@ -51,7 +79,13 @@ pub fn is_newer_runner_version(current: &str, latest: &str) -> bool {
 /// or `None` when already up-to-date or the cached version is unknown.
 pub async fn check_for_update(cache_dir: &Path) -> Option<String> {
     let current = read_cached_version(cache_dir)?;
-    let latest = fetch_latest_version().await.ok()?;
+    let latest = match fetch_latest_version().await {
+        Ok(version) => version,
+        Err(error) => {
+            tracing::warn!(%error, "Cannot check latest runner version");
+            return None;
+        }
+    };
     if is_newer_runner_version(&current, &latest) {
         Some(latest)
     } else {
@@ -102,6 +136,24 @@ mod tests {
         std::fs::write(dir.path().join(VERSION_CACHE_FILE), "").unwrap();
         let result = read_cached_version(dir.path());
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn invalid_cache_is_distinct_from_missing_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(try_read_cached_version(dir.path()).unwrap(), None);
+        for value in ["", "2.321", "2.321.0.1", "vv2.321.0", "2.+321.0"] {
+            std::fs::write(dir.path().join(VERSION_CACHE_FILE), value).unwrap();
+            assert!(try_read_cached_version(dir.path()).is_err());
+        }
+    }
+
+    #[test]
+    fn invalid_replacement_preserves_previous_version() {
+        let dir = tempfile::tempdir().unwrap();
+        write_cached_version(dir.path(), "2.321.0").unwrap();
+        assert!(write_cached_version(dir.path(), "invalid").is_err());
+        assert_eq!(try_read_cached_version(dir.path()).unwrap().as_deref(), Some("2.321.0"));
     }
 
     #[test]
