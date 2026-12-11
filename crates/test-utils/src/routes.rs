@@ -50,7 +50,6 @@ async fn start_device_flow(
 
 #[derive(Deserialize)]
 struct PollRequest {
-    #[allow(dead_code)]
     device_code: String,
     #[allow(dead_code)]
     interval: Option<u64>,
@@ -58,13 +57,20 @@ struct PollRequest {
 
 async fn poll_device_flow(
     State(state): State<SharedState>,
-    Json(_body): Json<PollRequest>,
-) -> Result<Json<AuthStatus>, StatusCode> {
+    Json(body): Json<PollRequest>,
+) -> Result<Json<AuthStatus>, (StatusCode, &'static str)> {
     let s = state.read().await;
+    if !s
+        .device_flow_response
+        .as_ref()
+        .is_some_and(|flow| flow.device_code == body.device_code)
+    {
+        return Err((StatusCode::UNAUTHORIZED, "Invalid device code"));
+    }
     if s.device_flow_authorized {
         Ok(Json(s.auth.clone()))
     } else {
-        Err(StatusCode::UNAUTHORIZED)
+        Err((StatusCode::UNAUTHORIZED, "Authorization denied by user."))
     }
 }
 

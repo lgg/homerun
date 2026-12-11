@@ -143,7 +143,7 @@ async fn test_login_flow_start_sets_polling() {
 }
 
 #[tokio::test]
-async fn test_login_poll_pending() {
+async fn test_login_poll_denial_is_terminal() {
     let flow = homerun::client::DeviceFlowResponse {
         device_code: "dc-test".to_string(),
         user_code: "TEST-1234".to_string(),
@@ -154,9 +154,43 @@ async fn test_login_poll_pending() {
     let mock = MockDaemon::builder().with_device_flow(flow).build().await;
     let client = DaemonClient::new(mock.socket_path().clone());
 
-    // Poll — not yet authorized
-    let result = client.poll_device_flow("dc-test", 5).await.unwrap();
-    assert!(result.is_none(), "should return None when not authorized");
+    let flow = client.start_device_flow().await.unwrap();
+    let error = client
+        .poll_device_flow(&flow.device_code, flow.interval)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Authorization denied by user."));
+    assert!(error.to_string().contains("401"));
+}
+
+#[tokio::test]
+async fn test_login_poll_returns_authorized_user_and_rejects_wrong_code() {
+    let flow = homerun::client::DeviceFlowResponse {
+        device_code: "dc-test".to_string(),
+        user_code: "TEST-1234".to_string(),
+        verification_uri: "https://github.com/login/device".to_string(),
+        expires_in: 900,
+        interval: 5,
+    };
+    let mock = MockDaemon::builder()
+        .with_device_flow(flow)
+        .with_authorized_device_flow("octocat")
+        .build()
+        .await;
+    let client = DaemonClient::new(mock.socket_path().clone());
+    let flow = client.start_device_flow().await.unwrap();
+    let wrong = client.poll_device_flow("wrong-code", flow.interval).await;
+    assert!(wrong
+        .unwrap_err()
+        .to_string()
+        .contains("Invalid device code"));
+    let auth = client
+        .poll_device_flow(&flow.device_code, flow.interval)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(auth.authenticated);
+    assert_eq!(auth.user.unwrap().login, "octocat");
 }
 
 #[tokio::test]

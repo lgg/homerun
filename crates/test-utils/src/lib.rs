@@ -118,6 +118,11 @@ impl MockDaemonBuilder {
         self
     }
 
+    pub fn with_authorized_device_flow(mut self, login: &str) -> Self {
+        self.state.device_flow_authorized = true;
+        self.authenticated_as(login)
+    }
+
     pub fn with_scan_local_results(mut self, repos: Vec<DiscoveredRepo>) -> Self {
         self.state.scan_local_results = repos;
         self
