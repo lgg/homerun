@@ -3,10 +3,8 @@ use crate::server::AppState;
 use axum::extract::{Query, State};
 use axum::response::sse::{Event, Sse};
 use axum::Json;
-use futures::stream::StreamExt;
 use serde::Deserialize;
-use std::convert::Infallible;
-use tokio_stream::wrappers::BroadcastStream;
+use std::io;
 
 #[derive(Deserialize)]
 pub struct StreamQuery {
@@ -16,26 +14,15 @@ pub struct StreamQuery {
 pub async fn stream_daemon_logs(
     State(state): State<AppState>,
     Query(query): Query<StreamQuery>,
-) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
-    let rx = state.daemon_logs.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(move |entry| {
-        let level_filter = query.level.clone();
-        async move {
-            match entry {
-                Ok(log) => {
-                    if let Some(ref min_level) = level_filter {
-                        if level_value(&log.level) < level_value(min_level) {
-                            return None;
-                        }
-                    }
-                    let json = serde_json::to_string(&log).unwrap_or_default();
-                    Some(Ok(Event::default().data(json)))
-                }
-                _ => None,
-            }
-        }
+) -> Sse<impl futures::Stream<Item = Result<Event, io::Error>>> {
+    let minimum = query.level.as_deref().map(level_value);
+    let stream = super::logs::log_event_stream(state.daemon_logs.subscribe(), move |log| {
+        minimum.is_none_or(|level| level_value(&log.level) >= level)
     });
-    Sse::new(futures::StreamExt::take_until(stream, state.shutdown.cancelled_owned()))
+    Sse::new(futures::StreamExt::take_until(
+        stream,
+        state.shutdown.cancelled_owned(),
+    ))
 }
 
 #[derive(Deserialize)]
