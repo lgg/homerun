@@ -47,14 +47,21 @@ impl StepLogCache {
         }
         let mut entries = self.entries.lock().await;
         if entries.len() >= MAX_CACHE_ENTRIES && !entries.contains_key(&key) {
-            if let Some(oldest) = entries.iter()
+            if let Some(oldest) = entries
+                .iter()
                 .min_by_key(|(_, entry)| entry.fetched_at)
                 .map(|(key, _)| key.clone())
             {
                 entries.remove(&oldest);
             }
         }
-        entries.insert(key, CacheEntry { raw_log: raw_log.to_owned(), fetched_at: Instant::now() });
+        entries.insert(
+            key,
+            CacheEntry {
+                raw_log: raw_log.to_owned(),
+                fetched_at: Instant::now(),
+            },
+        );
     }
 
     pub async fn get_or_fetch(
@@ -94,14 +101,22 @@ mod tests {
     use super::*;
 
     fn key(job_id: u64, credential: u8) -> CacheKey {
-        CacheKey { credential: [credential; 32], owner: "owner".into(), repo: "repo".into(), job_id }
+        CacheKey {
+            credential: [credential; 32],
+            owner: "owner".into(),
+            repo: "repo".into(),
+            job_id,
+        }
     }
 
     #[tokio::test]
     async fn cache_is_scoped_to_credential_and_repository() {
         let cache = StepLogCache::new();
         cache.insert(key(1, 1), "private log").await;
-        assert_eq!(cache.cached(&key(1, 1)).await.as_deref(), Some("private log"));
+        assert_eq!(
+            cache.cached(&key(1, 1)).await.as_deref(),
+            Some("private log")
+        );
         assert!(cache.cached(&key(1, 2)).await.is_none());
         let mut other = key(1, 1);
         other.repo = "other".into();
@@ -116,17 +131,22 @@ mod tests {
         }
         assert_eq!(cache.entries.lock().await.len(), MAX_CACHE_ENTRIES);
         let expired = key(100, 1);
-        cache.entries.lock().await.insert(expired.clone(), CacheEntry {
-            raw_log: "stale".into(),
-            fetched_at: Instant::now() - REFRESH_INTERVAL - Duration::from_secs(1),
-        });
+        cache.entries.lock().await.insert(
+            expired.clone(),
+            CacheEntry {
+                raw_log: "stale".into(),
+                fetched_at: Instant::now() - REFRESH_INTERVAL - Duration::from_secs(1),
+            },
+        );
         assert!(cache.cached(&expired).await.is_none());
     }
 
     #[tokio::test]
     async fn oversized_logs_are_not_retained() {
         let cache = StepLogCache::new();
-        cache.insert(key(1, 1), &"x".repeat(MAX_CACHED_LOG_BYTES + 1)).await;
+        cache
+            .insert(key(1, 1), &"x".repeat(MAX_CACHED_LOG_BYTES + 1))
+            .await;
         assert!(cache.entries.lock().await.is_empty());
     }
 }

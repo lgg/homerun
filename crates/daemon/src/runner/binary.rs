@@ -24,8 +24,8 @@ fn cache_is_ready(runner_dir: &Path, os: &str) -> bool {
     let mut marker = Vec::with_capacity(7);
     marker_path.is_file()
         && std::fs::File::open(marker_path)
-        .and_then(|file| file.take(7).read_to_end(&mut marker))
-        .is_ok()
+            .and_then(|file| file.take(7).read_to_end(&mut marker))
+            .is_ok()
         && marker == b"ready\n"
         && runner_dir.join(runner_script_name(os, "run")).is_file()
         && runner_dir.join(runner_script_name(os, "config")).is_file()
@@ -69,7 +69,11 @@ pub async fn get_latest_runner_version() -> Result<String> {
 
     let tag = release.tag_name;
     let version = tag.strip_prefix('v').unwrap_or(&tag).to_string();
-    if version.split('.').count() != 3 || !version.split('.').all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())) {
+    if version.split('.').count() != 3
+        || !version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    {
         anyhow::bail!("Unexpected runner version tag");
     }
     Ok(version)
@@ -199,7 +203,9 @@ async fn download_and_extract(
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(std::time::Duration::from_secs(300))
         .build()?;
-    let response = client.get(&url).send()
+    let response = client
+        .get(&url)
+        .send()
         .await
         .with_context(|| format!("Failed to download runner from {url}"))?;
 
@@ -212,7 +218,10 @@ async fn download_and_extract(
 
     use tokio::io::AsyncWriteExt;
     const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
-    if response.content_length().is_some_and(|size| size > MAX_ARCHIVE_BYTES) {
+    if response
+        .content_length()
+        .is_some_and(|size| size > MAX_ARCHIVE_BYTES)
+    {
         anyhow::bail!("Runner archive exceeds the download size limit");
     }
     let mut response = response;

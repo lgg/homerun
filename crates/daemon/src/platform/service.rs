@@ -222,9 +222,7 @@ mod windows {
 
     /// Returns true if the HomeRun daemon is registered in the Windows Registry Run key.
     pub fn try_is_daemon_installed() -> Result<bool> {
-        use windows_sys::Win32::System::Registry::{
-            RegGetValueW, HKEY_CURRENT_USER, RRF_RT_ANY,
-        };
+        use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_ANY};
 
         let key: Vec<u16> = REG_KEY.encode_utf16().chain([0]).collect();
         let value: Vec<u16> = REG_VALUE.encode_utf16().chain([0]).collect();

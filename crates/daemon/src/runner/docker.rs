@@ -120,11 +120,15 @@ pub async fn configure_and_start_container(
 async fn stop_named_container(docker: &Docker, name: &str, work_dir: &Path) -> Result<()> {
     let container = match docker.inspect_container(name, None).await {
         Ok(container) => container,
-        Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => return Ok(()),
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        }) => return Ok(()),
         Err(error) => return Err(error).context("Cannot inspect previous container"),
     };
     let expected = format!("{}:{}", work_dir.to_string_lossy(), WORKSPACE);
-    let belongs_to_runner = container.host_config.as_ref()
+    let belongs_to_runner = container
+        .host_config
+        .as_ref()
         .and_then(|config| config.binds.as_ref())
         .is_some_and(|binds| binds.iter().any(|bind| bind == &expected));
     if !belongs_to_runner {
@@ -308,19 +312,28 @@ pub async fn container_stats(docker: &Docker, container_id: &str) -> Result<Cont
         .and_then(|m| m.usage)
         .context("Container stats missing memory usage")?;
     let cpu = response.cpu_stats.as_ref().context("Missing CPU stats")?;
-    let precpu = response.precpu_stats.as_ref().context("Missing previous CPU stats")?;
+    let precpu = response
+        .precpu_stats
+        .as_ref()
+        .context("Missing previous CPU stats")?;
     let total = |s: &bollard::models::ContainerCpuStats| {
-        s.cpu_usage.as_ref().and_then(|u| u.total_usage)
+        s.cpu_usage
+            .as_ref()
+            .and_then(|u| u.total_usage)
             .context("Missing container CPU usage")
     };
     let cpu_percent = compute_cpu_percent(
         total(cpu)?,
         total(precpu)?,
         cpu.system_cpu_usage.context("Missing system CPU usage")?,
-        precpu.system_cpu_usage.context("Missing previous system CPU usage")?,
-        cpu.online_cpus.filter(|count| *count > 0)
+        precpu
+            .system_cpu_usage
+            .context("Missing previous system CPU usage")?,
+        cpu.online_cpus
+            .filter(|count| *count > 0)
             .or_else(|| {
-                cpu.cpu_usage.as_ref()
+                cpu.cpu_usage
+                    .as_ref()
                     .and_then(|usage| usage.percpu_usage.as_ref())
                     .and_then(|usage| u32::try_from(usage.len()).ok())
                     .filter(|count| *count > 0)

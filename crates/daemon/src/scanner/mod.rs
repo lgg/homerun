@@ -154,7 +154,8 @@ async fn collect_workflow_files(
     labels: &[String],
     found: &mut HashMap<PathBuf, (String, Vec<String>, Vec<String>)>,
 ) -> Result<()> {
-    let mut read_dir = fs::read_dir(dir).await
+    let mut read_dir = fs::read_dir(dir)
+        .await
         .with_context(|| format!("Cannot read directory {}", dir.display()))?;
 
     while let Some(entry) = read_dir.next_entry().await? {
@@ -254,7 +255,8 @@ async fn discover_repos_recursive(
     dir: &Path,
     repos: &mut Vec<(String, PathBuf, PathBuf)>,
 ) -> Result<()> {
-    let mut read_dir = fs::read_dir(dir).await
+    let mut read_dir = fs::read_dir(dir)
+        .await
         .with_context(|| format!("Cannot read directory {}", dir.display()))?;
 
     while let Some(entry) = read_dir.next_entry().await? {
@@ -373,7 +375,8 @@ where
         scan_id: scan_id.to_string(),
         scan_type: scan_type.clone(),
         total,
-    }).await?;
+    })
+    .await?;
 
     let mut results = Vec::new();
     let mut checked = 0;
@@ -396,7 +399,8 @@ where
             repo: full_name.clone(),
             index: index + 1,
             total,
-        }).await?;
+        })
+        .await?;
 
         let checked_result = tokio::select! {
             result = check_workflows_dir(&workflows_dir, &repo_root, labels) => result,
@@ -405,20 +409,20 @@ where
             }),
         };
         checked = index + 1;
-        let (workflow_files, matched_labels) =
-            match checked_result {
-                Ok(matches) => matches,
-                Err(error) => {
-                    failed_repos.push(full_name.clone());
-                    on_progress(ScanProgressEvent::Warning {
-                        scan_id: scan_id.to_string(),
-                        scan_type: scan_type.clone(),
-                        repo: Some(full_name),
-                        message: format!("{error:#}"),
-                    }).await?;
-                    continue;
-                }
-            };
+        let (workflow_files, matched_labels) = match checked_result {
+            Ok(matches) => matches,
+            Err(error) => {
+                failed_repos.push(full_name.clone());
+                on_progress(ScanProgressEvent::Warning {
+                    scan_id: scan_id.to_string(),
+                    scan_type: scan_type.clone(),
+                    repo: Some(full_name),
+                    message: format!("{error:#}"),
+                })
+                .await?;
+                continue;
+            }
+        };
 
         if !workflow_files.is_empty() {
             let repo = DiscoveredRepo {
@@ -432,7 +436,8 @@ where
                 scan_id: scan_id.to_string(),
                 scan_type: scan_type.clone(),
                 repo: repo.clone(),
-            }).await?;
+            })
+            .await?;
             results.push(repo);
         }
     }
@@ -465,7 +470,11 @@ async fn git_remote_full_name(repo_root: &Path) -> Result<Option<String>> {
         return Ok(None);
     }
     if !output.status.success() {
-        anyhow::bail!("git config failed in {}: {}", repo_root.display(), output.status);
+        anyhow::bail!(
+            "git config failed in {}: {}",
+            repo_root.display(),
+            output.status
+        );
     }
     let url = String::from_utf8(output.stdout)?;
     Ok(parse_github_full_name(url.trim()))
@@ -559,7 +568,8 @@ where
         scan_id: scan_id.to_string(),
         scan_type: scan_type.clone(),
         total,
-    }).await?;
+    })
+    .await?;
 
     let mut results = Vec::new();
     let mut checked = 0;
@@ -582,7 +592,8 @@ where
             repo: repo.full_name.clone(),
             index: index + 1,
             total,
-        }).await?;
+        })
+        .await?;
 
         let checked_result = tokio::select! {
             result = github_client.list_workflows_with_labels(&repo.owner, &repo.name, labels) => result,
@@ -604,7 +615,8 @@ where
                         scan_id: scan_id.to_string(),
                         scan_type: scan_type.clone(),
                         repo: discovered.clone(),
-                    }).await?;
+                    })
+                    .await?;
                     results.push(discovered);
                 }
             }
@@ -615,7 +627,8 @@ where
                     scan_type: scan_type.clone(),
                     repo: Some(repo.full_name.clone()),
                     message: error.to_string(),
-                }).await?;
+                })
+                .await?;
             }
         }
         checked = index + 1;
@@ -1041,7 +1054,9 @@ mod tests {
             "partial-test",
             CancellationToken::new(),
             |_| async { Ok(()) },
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome.failed_repos, vec!["test/project"]);
         assert!(outcome.results.is_empty());
     }
@@ -1102,7 +1117,10 @@ mod tests {
         cancel.cancel();
 
         let labels = vec!["self-hosted".to_string()];
-        let results = scan_local_with_progress(tmp.path(), &labels, "test-cancel", cancel, |_| async { Ok(()) })
+        let results =
+            scan_local_with_progress(tmp.path(), &labels, "test-cancel", cancel, |_| async {
+                Ok(())
+            })
             .await
             .unwrap();
         assert!(results.results.is_empty());

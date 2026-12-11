@@ -35,7 +35,9 @@ pub fn load_all(history_dir: &Path) -> Result<HashMap<String, Vec<JobHistoryEntr
         };
         let entries = serde_json::from_str::<Vec<JobHistoryEntry>>(&content);
         match entries {
-            Ok(entries) => { result.insert(runner_id, entries); }
+            Ok(entries) => {
+                result.insert(runner_id, entries);
+            }
             Err(error) => {
                 tracing::error!(path = %path.display(), %error, "Cannot load runner history");
                 let quarantine = path.with_extension(format!("corrupt-{}", uuid::Uuid::new_v4()));
@@ -56,7 +58,8 @@ pub fn save(history_dir: &Path, runner_id: &str, entries: &[JobHistoryEntry]) ->
     match std::fs::read_to_string(&path) {
         Ok(existing) if serde_json::from_str::<Vec<JobHistoryEntry>>(&existing).is_err() => {
             let quarantine = path.with_extension(format!("corrupt-{}", uuid::Uuid::new_v4()));
-            std::fs::rename(&path, &quarantine).context("Cannot preserve corrupt history before saving")?;
+            std::fs::rename(&path, &quarantine)
+                .context("Cannot preserve corrupt history before saving")?;
         }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -222,7 +225,11 @@ mod tests {
         assert!(loaded.contains_key("healthy"));
         assert!(!loaded.contains_key("broken"));
         assert!(std::fs::read_dir(path).unwrap().any(|entry| {
-            entry.unwrap().file_name().to_string_lossy().starts_with("broken.corrupt-")
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("broken.corrupt-")
         }));
     }
 

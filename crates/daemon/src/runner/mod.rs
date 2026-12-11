@@ -569,8 +569,11 @@ impl RunnerManager {
                     was_running: desired_running.contains(&runner.config.id),
                     may_have_process: Some(matches!(
                         runner.state,
-                        RunnerState::Registering | RunnerState::Online | RunnerState::Busy
-                            | RunnerState::Stopping | RunnerState::Error
+                        RunnerState::Registering
+                            | RunnerState::Online
+                            | RunnerState::Busy
+                            | RunnerState::Stopping
+                            | RunnerState::Error
                     )),
                 })
                 .collect::<Vec<_>>()
@@ -620,13 +623,19 @@ impl RunnerManager {
                         need_restart.push(id.clone());
                     }
                     let result = match docker::connect() {
-                        Ok(client) => docker::stop_existing_runner(
-                            &client, &entry.config.name, &entry.config.work_dir
-                        ).await,
+                        Ok(client) => {
+                            docker::stop_existing_runner(
+                                &client,
+                                &entry.config.name,
+                                &entry.config.work_dir,
+                            )
+                            .await
+                        }
                         Err(error) => Err(error),
                     };
                     if let Err(error) = result {
-                        restore_error = Some(format!("Previous container status unconfirmed: {error:#}"));
+                        restore_error =
+                            Some(format!("Previous container status unconfirmed: {error:#}"));
                         (RunnerState::Error, None)
                     } else {
                         (RunnerState::Offline, None)
@@ -784,7 +793,9 @@ impl RunnerManager {
 
             let mut stopping = false;
             let identity = loop {
-                let Some(directory) = work_dir.as_ref() else { break None };
+                let Some(directory) = work_dir.as_ref() else {
+                    break None;
+                };
                 match crate::platform::process::runner_process_identity(directory, pid).await {
                     Ok(identity) => break identity,
                     Err(error) => {
@@ -797,13 +808,17 @@ impl RunnerManager {
                 if stopping {
                     match crate::platform::process::stop_orphan(identity).await {
                         Ok(()) => break,
-                        Err(error) => tracing::warn!(runner_id = %rid, %error, "Orphan termination unconfirmed"),
+                        Err(error) => {
+                            tracing::warn!(runner_id = %rid, %error, "Orphan termination unconfirmed")
+                        }
                     }
                 } else {
                     match identity.is_current().await {
                         Ok(false) => break,
                         Ok(true) => {}
-                        Err(error) => tracing::warn!(runner_id = %rid, %error, "Orphan status unavailable"),
+                        Err(error) => {
+                            tracing::warn!(runner_id = %rid, %error, "Orphan status unavailable")
+                        }
                     }
                 }
                 tokio::select! {
@@ -1697,28 +1712,55 @@ impl RunnerManager {
         runner_id: &str,
         step_number: u16,
     ) -> Result<Option<crate::api::steps::StepLogsResponse>> {
-        let Some(steps_response) = self.get_steps(runner_id).await else { return Ok(None) };
-        let Some(step) = steps_response.steps.iter().find(|step| step.number == step_number) else {
+        let Some(steps_response) = self.get_steps(runner_id).await else {
+            return Ok(None);
+        };
+        let Some(step) = steps_response
+            .steps
+            .iter()
+            .find(|step| step.number == step_number)
+        else {
             return Ok(None);
         };
         let step_name = step.name.clone();
         let (job_id, owner, repo) = {
             let runners = self.runners.read().await;
-            let Some(runner) = runners.get(runner_id) else { return Ok(None) };
-            let Some(job_id) = runner.job_context.as_ref().and_then(|context| context.job_id) else {
+            let Some(runner) = runners.get(runner_id) else {
                 return Ok(None);
             };
-            (job_id, runner.config.repo_owner.clone(), runner.config.repo_name.clone())
+            let Some(job_id) = runner
+                .job_context
+                .as_ref()
+                .and_then(|context| context.job_id)
+            else {
+                return Ok(None);
+            };
+            (
+                job_id,
+                runner.config.repo_owner.clone(),
+                runner.config.repo_name.clone(),
+            )
         };
-        let token = self.current_auth_token().await.context("Authentication required for step logs")?;
+        let token = self
+            .current_auth_token()
+            .await
+            .context("Authentication required for step logs")?;
         let gh = GitHubClient::new(Some(token.clone()))?;
-        let raw_log = self.step_log_cache.get_or_fetch(job_id, &gh, &owner, &repo).await?;
+        let raw_log = self
+            .step_log_cache
+            .get_or_fetch(job_id, &gh, &owner, &repo)
+            .await?;
         if self.current_auth_token().await.as_deref() != Some(token.as_str()) {
             bail!("Authentication changed while fetching step logs");
         }
-        let still_current = self.runners.read().await.get(runner_id)
+        let still_current = self
+            .runners
+            .read()
+            .await
+            .get(runner_id)
             .and_then(|runner| runner.job_context.as_ref())
-            .and_then(|context| context.job_id) == Some(job_id);
+            .and_then(|context| context.job_id)
+            == Some(job_id);
         if !still_current {
             return Ok(None);
         }
@@ -1911,8 +1953,10 @@ impl RunnerManager {
             .get(id)
             .await
             .ok_or_else(|| anyhow::anyhow!("Runner not found"))?;
-        if matches!(runner.state, RunnerState::Online | RunnerState::Busy | RunnerState::Stopping | RunnerState::Error)
-            || self.has_active_process(id).await
+        if matches!(
+            runner.state,
+            RunnerState::Online | RunnerState::Busy | RunnerState::Stopping | RunnerState::Error
+        ) || self.has_active_process(id).await
         {
             self.stop_process_internal(id, true).await?;
         }
@@ -1955,7 +1999,11 @@ impl RunnerManager {
             .await
             .ok_or_else(|| anyhow::anyhow!("Runner not found"))?;
         if runner.config.work_dir.join(".runner").try_exists()?
-            || runner.config.work_dir.join(".runner_migrated").try_exists()?
+            || runner
+                .config
+                .work_dir
+                .join(".runner_migrated")
+                .try_exists()?
         {
             bail!("Authentication required to deregister configured runner before deletion");
         }
@@ -2488,7 +2536,8 @@ impl RunnerManager {
                                         })
                                     };
                                     if let Some((name, owner, repo, Some(job_name))) = info {
-                                        let token = auth_manager_for_logs.current_auth_token().await;
+                                        let token =
+                                            auth_manager_for_logs.current_auth_token().await;
                                         if let Some(token) = token {
                                             if let Ok(gh) = GitHubClient::new(Some(token)) {
                                                 if let Ok(Some(ctx)) = gh
@@ -2748,7 +2797,8 @@ impl RunnerManager {
         // Spawn background monitor task — owns `running` exclusively.
         let manager = self.clone();
         let runner_id = id.to_string();
-        let native_work_dir = (config.mode != RunnerMode::Container).then(|| config.work_dir.clone());
+        let native_work_dir =
+            (config.mode != RunnerMode::Container).then(|| config.work_dir.clone());
         tokio::spawn(async move {
             let exit_description = match running {
                 RunningProcess::Native(mut child) => {
@@ -2758,32 +2808,51 @@ impl RunnerManager {
                             if let Some(pid) = child.id() {
                                 #[cfg(unix)]
                                 {
-                                    if let Err(error) = crate::platform::process::signal_process_group(pid, libc::SIGTERM) {
+                                    if let Err(error) =
+                                        crate::platform::process::signal_process_group(
+                                            pid,
+                                            libc::SIGTERM,
+                                        )
+                                    {
                                         tracing::warn!(%runner_id, %error, "Graceful termination failed");
                                     }
                                     if let Ok(status) = tokio::time::timeout(
                                         std::time::Duration::from_secs(5),
                                         child.wait(),
-                                    ).await {
+                                    )
+                                    .await
+                                    {
                                         if let Ok(status) = status {
                                             break format!("{status}");
                                         }
                                     }
-                                    if let Err(error) = crate::platform::process::signal_process_group(pid, libc::SIGKILL) {
+                                    if let Err(error) =
+                                        crate::platform::process::signal_process_group(
+                                            pid,
+                                            libc::SIGKILL,
+                                        )
+                                    {
                                         tracing::warn!(%runner_id, %error, "Forced termination failed");
                                     }
                                 }
                                 #[cfg(windows)]
-                                if let Err(error) = crate::platform::process::terminate_process_tree(pid).await {
+                                if let Err(error) =
+                                    crate::platform::process::terminate_process_tree(pid).await
+                                {
                                     tracing::warn!(%runner_id, %error, "Process tree termination failed");
                                 }
                             }
                             match tokio::time::timeout(
                                 std::time::Duration::from_secs(5),
                                 child.wait(),
-                            ).await {
+                            )
+                            .await
+                            {
                                 Ok(status) => status,
-                                Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "Process exit unconfirmed")),
+                                Err(_) => Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "Process exit unconfirmed",
+                                )),
                             }
                         } else {
                             tokio::select! {
@@ -2796,7 +2865,9 @@ impl RunnerManager {
                         };
                         match status {
                             Ok(status) => break format!("{status}"),
-                            Err(error) => tracing::warn!(%runner_id, %error, "Native process exit unconfirmed"),
+                            Err(error) => {
+                                tracing::warn!(%runner_id, %error, "Native process exit unconfirmed")
+                            }
                         }
                         tokio::select! {
                             _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
@@ -2996,8 +3067,8 @@ impl RunnerManager {
                     }
                     manager.emit_state_event(&runner_id, "error");
                     if let Err(error) = manager.save_to_disk().await {
-                    tracing::error!(%error, "Runner state persistence failed");
-                }
+                        tracing::error!(%error, "Runner state persistence failed");
+                    }
                     attempt += 1;
                     continue;
                 };
@@ -3172,10 +3243,16 @@ impl RunnerManager {
                 } else {
                     kill_orphaned_processes(&config.work_dir).await
                 }
-            }.await;
+            }
+            .await;
             if let Err(error) = cleanup {
-                if let Err(state_error) = self.update_state_with_error(id, RunnerState::Error,
-                    Some(format!("Runner termination unconfirmed: {error:#}"))).await
+                if let Err(state_error) = self
+                    .update_state_with_error(
+                        id,
+                        RunnerState::Error,
+                        Some(format!("Runner termination unconfirmed: {error:#}")),
+                    )
+                    .await
                 {
                     tracing::error!(%state_error, runner_id = %id, "Cannot publish stop failure");
                 }
