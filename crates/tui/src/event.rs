@@ -80,3 +80,22 @@ pub fn start_ws_forwarding<S>(
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn repeated_refresh_signals_coalesce() {
+        let refresh = Notify::new();
+        for _ in 0..1000 {
+            refresh.notify_one();
+        }
+        tokio::time::timeout(Duration::from_millis(50), refresh.notified())
+            .await
+            .unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(10), refresh.notified())
+            .await
+            .is_err());
+    }
+}

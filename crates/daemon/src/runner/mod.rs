@@ -590,10 +590,11 @@ impl RunnerManager {
                 std::fs::rename(&backup_path, &path).context("restoring backed-up runner state")?;
             }
         }
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let json = tokio::fs::read_to_string(&path).await?;
+        let json = match tokio::fs::read_to_string(&path).await {
+            Ok(json) => json,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error).context("Cannot load saved runner state"),
+        };
         let persisted: Vec<PersistedRunner> = serde_json::from_str(&json)?;
         let mut need_restart = Vec::new();
         let mut desired_running = HashSet::new();

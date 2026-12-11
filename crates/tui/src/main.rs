@@ -263,7 +263,11 @@ async fn run_tui() -> Result<()> {
                         continue;
                     }
                     if let Some(action) = app.handle_key(key.code, key.modifiers) {
+                        if let Some(task) = poll_task.take() {
+                            task.abort();
+                        }
                         handle_action(&client, &mut app, action, event_tx.clone()).await;
+                        refresh.notify_one();
                     }
                 }
                 AppEvent::InputError(message) => return Err(anyhow::anyhow!(message)),
@@ -314,6 +318,7 @@ async fn run_tui() -> Result<()> {
     // Drop the event receiver so background tasks detect the closed channel and exit
     if let Some(task) = poll_task {
         task.abort();
+        let _ = task.await;
     }
     drop(events);
 

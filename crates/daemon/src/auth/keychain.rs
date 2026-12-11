@@ -215,6 +215,8 @@ async fn secret_tool(
     command.arg(operation);
     if token.is_some() {
         command.arg("--label=HomeRun GitHub token");
+    } else if operation == "search" {
+        command.args(["--all", "--unlock"]);
     }
     command
         .args(["service", service, "account", account])
@@ -255,13 +257,21 @@ async fn native_get(service: &str, account: &str) -> Result<Option<String>> {
         return Ok(Some(token));
     }
     if result.status.code() == Some(1) && result.stderr.is_empty() && result.stdout.is_empty() {
-        return Ok(None);
+        // A lookup can fail for a locked collection. Require a second search
+        // with unlocking enabled before accepting an empty result.
+        let search = secret_tool("search", service, account, None).await?;
+        if search.status.success() && search.stdout.is_empty() && search.stderr.is_empty() {
+            return Ok(None);
+        }
+        anyhow::bail!("Secret Service credential presence could not be verified");
     }
     anyhow::bail!("Secret Service lookup failed ({})", result.status)
 }
 
 #[cfg(all(not(test), not(any(windows, target_os = "macos"))))]
 async fn native_delete(service: &str, account: &str) -> Result<()> {
+    // Lookup requests an unlock before clear, which only removes unlocked items.
+    let _existing = native_get(service, account).await?;
     let result = secret_tool("clear", service, account, None).await?;
     if !result.status.success() && !(result.status.code() == Some(1) && result.stderr.is_empty()) {
         anyhow::bail!("Secret Service deletion failed ({})", result.status);

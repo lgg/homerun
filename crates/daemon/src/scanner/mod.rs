@@ -522,7 +522,16 @@ pub async fn scan_remote_with_progress<F>(
 where
     F: Fn(ScanProgressEvent) + Send,
 {
-    let repos = github_client.list_repos().await?;
+    let repos = tokio::select! {
+        result = github_client.list_repos() => result?,
+        _ = cancel.cancelled() => return Ok(ScanOutcome {
+            results: Vec::new(),
+            checked: 0,
+            total: 0,
+            cancelled: true,
+            failed_repos: Vec::new(),
+        }),
+    };
     let total = repos.len();
     let scan_type = "remote".to_string();
 

@@ -24,6 +24,26 @@ describe("useJobHistory", () => {
   beforeEach(() => vi.clearAllMocks());
   afterEach(() => vi.useRealTimers());
 
+  it("coalesces manual refreshes and fetches again after the active request", async () => {
+    let finish: ((entries: Awaited<ReturnType<typeof api.getRunnerHistory>>) => void) | undefined;
+    mockedApi.getRunnerHistory
+      .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValue([]);
+    const { result, unmount } = renderHook(() => useJobHistory("runner-1"));
+    let refresh: Promise<void> | undefined;
+    act(() => {
+      refresh = result.current.refresh();
+      void result.current.refresh();
+    });
+    expect(mockedApi.getRunnerHistory).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      finish?.([]);
+      await refresh;
+    });
+    expect(mockedApi.getRunnerHistory).toHaveBeenCalledTimes(2);
+    unmount();
+  });
+
   it("does not overlap a slow history request", async () => {
     vi.useFakeTimers();
     let resolveFirst:
