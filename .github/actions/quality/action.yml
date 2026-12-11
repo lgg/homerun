@@ -10,6 +10,9 @@ runs:
         python3 scripts/ci/check-release-version.py
         cargo metadata --locked --no-deps --format-version 1 > /dev/null
         cargo metadata --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --no-deps --format-version 1 > /dev/null
+    - name: Release orchestration regression tests
+      shell: bash
+      run: python3 -m unittest discover -s scripts/ci -p 'test_*.py'
     - name: Check formatting
       shell: bash
       run: |

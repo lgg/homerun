@@ -48,12 +48,10 @@ Each workflow has its own queue and concurrency group. A cancelled runner
 allocation on one platform does not prevent retrying that platform while
 another platform is building.
 
-| Platform    | Workflow                                                                                        |
-| ----------- | ----------------------------------------------------------------------------------------------- |
-| Windows x64 | [Release Windows x64](https://github.com/lgg/homerun/actions/workflows/release-windows.yml)     |
-| Ubuntu x64  | [Release Ubuntu x64](https://github.com/lgg/homerun/actions/workflows/release-linux.yml)        |
-| macOS ARM64 | [Release macOS ARM64](https://github.com/lgg/homerun/actions/workflows/release-macos-arm64.yml) |
-| macOS Intel | [Release macOS Intel](https://github.com/lgg/homerun/actions/workflows/release-macos-intel.yml) |
+- [Release Windows x64](https://github.com/lgg/homerun/actions/workflows/release-windows.yml)
+- [Release Ubuntu x64](https://github.com/lgg/homerun/actions/workflows/release-linux.yml)
+- [Release macOS ARM64](https://github.com/lgg/homerun/actions/workflows/release-macos-arm64.yml)
+- [Release macOS Intel](https://github.com/lgg/homerun/actions/workflows/release-macos-intel.yml)
 
 Open the affected run and choose **Re-run failed jobs**. Retry every cancelled
 allocation; leave queued and running jobs alone, and preserve successful runs.

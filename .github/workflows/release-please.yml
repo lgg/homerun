@@ -137,15 +137,17 @@ jobs:
           TAG_NAME="$EXPECTED_TAG"
           TARGET_SHA=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG_NAME" --jq '.sha')
 
+          all_platforms_ready=true
           recover_workflow() {
             local workflow="$1"
             local label="$2"
             local state id status conclusion
 
             state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$TARGET_SHA&per_page=100" \
-              --jq ".workflow_runs | map(select(.head_sha == \"$TARGET_SHA\")) | first | select(. != null) | [.id, .status, (.conclusion // \"\")] | @tsv")
+              --jq ".workflow_runs | map(select(.head_sha == \"$TARGET_SHA\" and (.head_branch == \"$TAG_NAME\" or .head_branch == null) and (.event == \"push\" or .event == \"workflow_dispatch\"))) | first | select(. != null) | [.id, .status, (.conclusion // \"\")] | @tsv")
 
             if [ -z "$state" ]; then
+              all_platforms_ready=false
               echo "$label has no run for $TAG_NAME; dispatching."
               gh workflow run "$workflow" --repo "$GITHUB_REPOSITORY" --ref "$TAG_NAME"
               return
@@ -154,12 +156,14 @@ jobs:
             IFS=$'\t' read -r id status conclusion <<< "$state"
             case "$status" in
               queued|in_progress|requested|waiting|pending)
+                all_platforms_ready=false
                 echo "$label is already $status for $TAG_NAME; leaving it alone."
                 ;;
               completed)
                 if [ "$conclusion" = "success" ]; then
                   echo "$label already succeeded for $TAG_NAME."
                 else
+                  all_platforms_ready=false
                   echo "$label ended with ${conclusion:-unknown}; retrying only failed or cancelled jobs."
                   gh run rerun "$id" --failed --repo "$GITHUB_REPOSITORY"
                 fi
@@ -175,6 +179,10 @@ jobs:
             for platform in windows linux macos-arm64 macos-intel; do
               recover_workflow "release-$platform.yml" "Release $platform"
             done
+            if [ "$all_platforms_ready" = true ]; then
+              echo "All platform runs passed; requesting publication recovery."
+              gh workflow run release-build.yml --repo "$GITHUB_REPOSITORY" --ref master -f "tag=$TAG_NAME"
+            fi
           else
             # Existing tags retain their original release workflow and artifacts.
             recover_workflow release-build.yml "Legacy Release Build"
