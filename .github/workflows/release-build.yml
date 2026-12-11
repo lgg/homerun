@@ -20,8 +20,6 @@ jobs:
   authorize:
     name: Verify trusted release tag
     runs-on: ubuntu-latest
-    outputs:
-      macos: ${{ steps.platforms.outputs.macos }}
     steps:
       - name: Require a release tag in the fork
         run: |
@@ -37,23 +35,15 @@ jobs:
         run: git merge-base --is-ancestor HEAD origin/master
       - name: Verify release versions
         run: python3 scripts/ci/check-release-version.py --tag "$GITHUB_REF_NAME"
-      - name: Select ready platforms
-        id: platforms
-        env:
-          MACOS_READY: ${{ vars.HOMERUN_MACOS_READY }}
-        run: |
-          if [ "$MACOS_READY" = true ]; then
-            echo "macos=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "macos=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::macOS is not enabled; this release will include Windows and Linux only."
-          fi
+
+  quality:
+    needs: authorize
+    uses: ./.github/workflows/ci.yml
 
   build-macos:
     needs: authorize
-    if: needs.authorize.outputs.macos == 'true'
     name: Build macOS (${{ matrix.arch }})
-    runs-on: [self-hosted, macOS, ARM64, homerun-macos]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -61,23 +51,15 @@ jobs:
         include:
           - target: aarch64-apple-darwin
             arch: aarch64
+            runner: macos-15
           - target: x86_64-apple-darwin
             arch: x86_64
-            # Cross-compile the Intel target on the same Apple Silicon runner.
+            runner: macos-15-intel
 
     steps:
-      - name: Mask native paths
-        shell: bash
-        run: |
-          for value in "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "$RUNNER_TOOL_CACHE" "$HOME" "$USER" "$(hostname)"; do
-            if [[ ${#value} -gt 3 ]]; then printf '::add-mask::%s\n' "$value"; fi
-          done
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Remap compiler paths
-        run: bash scripts/ci/mask-native.sh
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -126,7 +108,7 @@ jobs:
 
       - name: Build Tauri app
         working-directory: apps/desktop
-        run: npx tauri build --target ${{ matrix.target }}
+        run: npx --no-install tauri build --target ${{ matrix.target }} --bundles dmg
 
       - name: Upload DMG artifact
         uses: actions/upload-artifact@v4
@@ -139,28 +121,20 @@ jobs:
   build-windows:
     needs: authorize
     name: Build Windows (x64)
-    runs-on: [self-hosted, Windows, X64, homerun-runner-ci-win]
+    runs-on: windows-2022
     timeout-minutes: 120
     defaults:
       run:
         shell: pwsh
 
     steps:
-      - name: Mask native paths
-        shell: pwsh
-        run: |
-          @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:RUNNER_TOOL_CACHE, $env:USERPROFILE, $env:USERNAME, $env:COMPUTERNAME) |
-            Where-Object { $_ -and $_.Length -gt 3 } |
-            ForEach-Object { Write-Output "::add-mask::$_"; Write-Output "::add-mask::$($_.Replace('\', '/'))" }
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Remap compiler paths
-        shell: pwsh
-        run: ./scripts/ci/mask-native.ps1
-
-      - name: Check existing Windows build tools
-        run: ./scripts/ci/check-windows-tools.ps1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
 
       - name: Verify Tauri lockfile
         shell: pwsh
@@ -204,7 +178,26 @@ jobs:
 
       - name: Build Tauri app (MSI + NSIS)
         working-directory: apps/desktop
-        run: npx.cmd --no-install tauri build
+        run: npx.cmd --no-install tauri build --bundles msi,nsis
+
+      - name: Package portable desktop application
+        run: |
+          $desktop = "apps/desktop/src-tauri"
+          $portable = "portable-dist"
+          New-Item -ItemType Directory -Force -Path "$portable/resources" | Out-Null
+          Copy-Item "$desktop/target/release/homerun-app.exe" "$portable/HomeRun.exe"
+          Copy-Item "$desktop/binaries/homerund-x86_64-pc-windows-msvc.exe" "$portable/homerund.exe"
+          Copy-Item "$desktop/resources/notifications" "$portable/resources/" -Recurse
+          Copy-Item LICENSE "$portable/LICENSE.txt"
+          Set-Content "$portable/README.txt" "Extract the whole ZIP, then run HomeRun.exe. Microsoft Edge WebView2 Runtime is required. Application data uses the normal user profile."
+          Compress-Archive -Path "$portable/*" -DestinationPath "HomeRun_$($env:GITHUB_REF_NAME.TrimStart('v'))_x64-portable.zip" -Force
+      - name: Upload portable desktop artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HomeRun-windows-x64-portable
+          path: HomeRun_*_x64-portable.zip
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Upload MSI artifact
         uses: actions/upload-artifact@v4
@@ -224,28 +217,32 @@ jobs:
 
   build-linux:
     needs: authorize
-    name: Build Linux (x86_64 in Docker)
-    runs-on: [self-hosted, Windows, X64, homerun-runner-ci-win]
-    timeout-minutes: 120
+    name: Build Ubuntu (x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      APPIMAGE_EXTRACT_AND_RUN: "1"
     steps:
-      - name: Mask native paths
-        shell: pwsh
-        run: |
-          @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:RUNNER_TOOL_CACHE, $env:USERPROFILE, $env:USERNAME, $env:COMPUTERNAME) |
-            Where-Object { $_ -and $_.Length -gt 3 } |
-            ForEach-Object { Write-Output "::add-mask::$_"; Write-Output "::add-mask::$($_.Replace('\', '/'))" }
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Remap compiler paths
-        shell: pwsh
-        run: ./scripts/ci/mask-native.ps1
-      - name: Build Linux assets in isolated container
-        shell: pwsh
-        run: ./scripts/ci/linux-on-windows.ps1 -Mode release
-
-      - name: Upload Linux release assets
-        uses: actions/upload-artifact@v4
+      - uses: ./.github/actions/setup-build
+      - name: Build and package CLI and sidecar
+        shell: bash
+        run: |
+          cargo build --locked --release -p homerund -p homerun
+          mkdir -p apps/desktop/src-tauri/binaries cli-dist ci-output
+          cp target/release/homerund apps/desktop/src-tauri/binaries/homerund-x86_64-unknown-linux-gnu
+          cp target/release/homerun target/release/homerund cli-dist/
+          tar --owner=0 --group=0 --numeric-owner -czf "ci-output/homerun-$GITHUB_REF_NAME-x86_64-unknown-linux-gnu.tar.gz" -C cli-dist .
+      - name: Build Tauri app (AppImage + DEB)
+        working-directory: apps/desktop
+        run: npx --no-install tauri build --bundles appimage,deb
+      - name: Collect desktop packages
+        run: |
+          cp apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage ci-output/
+          cp apps/desktop/src-tauri/target/release/bundle/deb/*.deb ci-output/
+      - uses: actions/upload-artifact@v4
         with:
           name: HomeRun-linux-x64
           path: ci-output/*
@@ -256,13 +253,12 @@ jobs:
     name: Create GitHub Release
     permissions:
       contents: write
-    needs: [authorize, build-macos, build-windows, build-linux]
+    needs: [authorize, quality, build-macos, build-windows, build-linux]
     if: >-
       ${{ always() && !cancelled() && github.ref_type == 'tag' &&
       needs.authorize.result == 'success' &&
-      needs.build-windows.result == 'success' && needs.build-linux.result == 'success' &&
-      ((needs.authorize.outputs.macos == 'true' && needs.build-macos.result == 'success') ||
-      (needs.authorize.outputs.macos == 'false' && needs.build-macos.result == 'skipped')) }}
+      needs.quality.result == 'success' && needs.build-windows.result == 'success' &&
+      needs.build-linux.result == 'success' && needs.build-macos.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -275,11 +271,10 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Verify and publish selected platform assets
+      - name: Verify and publish all platform assets
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          BUILD_MACOS: ${{ needs.authorize.outputs.macos }}
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
@@ -288,17 +283,14 @@ jobs:
             "homerun-v${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
             "HomeRun_${VERSION}_x64-setup.exe"
             "HomeRun_${VERSION}_x64_en-US.msi"
+            "HomeRun_${VERSION}_x64-portable.zip"
             "HomeRun_${VERSION}_amd64.AppImage"
             "HomeRun_${VERSION}_amd64.deb"
+            "homerun-v${VERSION}-aarch64-apple-darwin.tar.gz"
+            "homerun-v${VERSION}-x86_64-apple-darwin.tar.gz"
+            "HomeRun_${VERSION}_aarch64.dmg"
+            "HomeRun_${VERSION}_x64.dmg"
           )
-          if [ "$BUILD_MACOS" = true ]; then
-            expected+=(
-              "homerun-v${VERSION}-aarch64-apple-darwin.tar.gz"
-              "homerun-v${VERSION}-x86_64-apple-darwin.tar.gz"
-              "HomeRun_${VERSION}_aarch64.dmg"
-              "HomeRun_${VERSION}_x64.dmg"
-            )
-          fi
           files=()
           for file in "${expected[@]}"; do
             if [ ! -s "artifacts/$file" ]; then
@@ -313,13 +305,15 @@ jobs:
               --verify-tag --draft --title "$GITHUB_REF_NAME" --generate-notes
           fi
 
+          (cd artifacts && sha256sum "${expected[@]}" > SHA256SUMS.txt)
+          files+=("artifacts/SHA256SUMS.txt")
           gh release upload "$GITHUB_REF_NAME" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
           gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest
 
   update-tap:
     name: Update Homebrew Tap
     needs: [authorize, release]
-    if: ${{ github.ref_type == 'tag' && needs.authorize.outputs.macos == 'true' && vars.HOMEBREW_TAP_REPOSITORY != '' }}
+    if: ${{ github.ref_type == 'tag' && vars.HOMEBREW_TAP_REPOSITORY != '' }}
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts

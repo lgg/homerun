@@ -9,6 +9,14 @@ This file is auto-generated from [Conventional Commits](https://www.conventional
 
 ---
 
+## [0.12.4](https://github.com/lgg/homerun/compare/v0.12.3...v0.12.4) (2026-12-11)
+
+### Build and distribution
+
+* Run CI and release builds on standard GitHub-hosted Windows, Ubuntu and native macOS Intel/Apple Silicon runners.
+* Publish Windows MSI, NSIS and portable desktop ZIP, Ubuntu DEB and AppImage, macOS DMGs and CLI archives for all platforms.
+* Require successful quality gates and all expected packages before publishing, with SHA-256 checksums and one-day artifact retention.
+
 ## [0.12.3](https://github.com/lgg/homerun/compare/v0.12.2...v0.12.3) (2026-12-03)
 
 ### Bug Fixes

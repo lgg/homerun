@@ -1,0 +1,21 @@
+name: Set up application build
+description: Install the native Rust, Node and Tauri build prerequisites on GitHub-hosted runners
+runs:
+  using: composite
+  steps:
+    - name: Install Linux system dependencies
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf file wget libfuse2t64 xz-utils dpkg-dev desktop-file-utils xdg-utils
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: rustfmt, clippy, llvm-tools-preview
+    - uses: actions/setup-node@v6
+      with:
+        node-version: 24
+    - name: Install locked frontend dependencies
+      shell: bash
+      working-directory: apps/desktop
+      run: npm ci

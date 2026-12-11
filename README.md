@@ -108,7 +108,7 @@ New to self-hosted runners? See [How Self-Hosted Runners Work](docs/SELF_HOSTED_
 
 4. Launch HomeRun — go to Settings > Startup > "Launch at login" to auto-start the daemon
 
-The `.dmg` bundles the `homerund` daemon inside the app. Releases use [release-please](https://github.com/googleapis/release-please) and the self-hosted build workflow. See [Maintainer build setup](docs/MAINTAINER_BUILDS.md) for runner requirements and manual release instructions.
+The `.dmg` bundles the `homerund` daemon inside the app. Releases use [release-please](https://github.com/googleapis/release-please) and the GitHub-hosted build workflow. See [Maintainer build setup](docs/MAINTAINER_BUILDS.md) for runner requirements and manual release instructions.
 
 ### Install (macOS — Homebrew)
 
@@ -117,11 +117,13 @@ Homebrew publication is optional and only runs when the repository variable
 Until a tap is listed in the release notes, install the release assets above
 instead of assuming an upstream or third-party tap.
 
-### Install (Windows — MSI)
+### Install (Windows — MSI / EXE / Portable)
 
-1. Download `HomeRun_<version>_x64_en-US.msi` from [Releases](https://github.com/lgg/homerun/releases)
+1. Download `HomeRun_<version>_x64_en-US.msi` or `HomeRun_<version>_x64-setup.exe` from [Releases](https://github.com/lgg/homerun/releases)
 2. Run the installer — it installs HomeRun and the `homerund` daemon
 3. Launch HomeRun from the Start Menu — go to Settings > Startup > "Launch at login" to auto-start the daemon through the current user Registry Run entry
+
+For installation-free use, extract `HomeRun_<version>_x64-portable.zip` and launch `HomeRun.exe` from the extracted folder. Keep the included daemon and resources alongside the application. Microsoft Edge WebView2 Runtime is required; application data uses the normal user profile.
 
 ### Install (Linux — AppImage / deb)
 
