@@ -255,6 +255,7 @@ pub async fn scan_local_stream(
     });
 
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(stream_event);
+    let stream = futures::StreamExt::take_until(stream, state.shutdown.cancelled_owned());
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
@@ -299,6 +300,7 @@ pub async fn scan_remote_stream(
     });
 
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(stream_event);
+    let stream = futures::StreamExt::take_until(stream, state.shutdown.cancelled_owned());
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 

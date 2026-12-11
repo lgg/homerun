@@ -84,7 +84,7 @@ fn is_shell(name: &str) -> bool {
 async fn discover_runner_processes(runner_dir: &Path) -> Result<Vec<ProcessIdentity>> {
     let runner_dir = runner_dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+        use sysinfo::{ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
         let script = runner_dir.join(run_script());
         let mut system = System::new();
         system.refresh_processes_specifics(
@@ -97,7 +97,7 @@ async fn discover_runner_processes(runner_dir: &Path) -> Result<Vec<ProcessIdent
         );
         let mut matches = Vec::new();
         for (pid, process) in system.processes() {
-            if pid.as_u32() == std::process::id() {
+            if pid.as_u32() == std::process::id() || process.status() == ProcessStatus::Zombie {
                 continue;
             }
             let is_script = process.exe().and_then(Path::file_name)
@@ -332,6 +332,21 @@ mod tests {
         assert!(!matches_runner_script(other.as_os_str(), &script));
         assert!(runner_binary_name("Runner.Listener.exe"));
         assert!(!runner_binary_name("not-Runner.Listener.exe"));
+    }
+
+    #[tokio::test]
+    async fn stale_identity_does_not_match_live_pid() {
+        let pid = std::process::id();
+        let started_at = tokio::task::spawn_blocking(move || {
+            use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+            let pid = Pid::from_u32(pid);
+            let mut system = System::new();
+            system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::nothing());
+            system.process(pid).unwrap().start_time()
+        }).await.unwrap();
+        let identity = ProcessIdentity { pid, started_at, root_script: false };
+        assert!(identity.is_current().await.unwrap());
+        assert!(!ProcessIdentity { started_at: started_at.saturating_add(1), ..identity }.is_current().await.unwrap());
     }
 
     #[tokio::test]

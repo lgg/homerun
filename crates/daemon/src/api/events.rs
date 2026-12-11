@@ -16,10 +16,35 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     let rx = state.runner_manager.subscribe_events();
     let mut stream = BroadcastStream::new(rx);
 
-    while let Some(Ok(event)) = stream.next().await {
-        let json = serde_json::to_string(&event).unwrap_or_default();
-        if socket.send(Message::Text(json.into())).await.is_err() {
-            break;
+    loop {
+        tokio::select! {
+            _ = state.shutdown.cancelled() => break,
+            incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(_)) => {}
+            },
+            next = stream.next() => match next {
+                Some(Ok(event)) => {
+                    let json = match serde_json::to_string(&event) {
+                        Ok(json) => json,
+                        Err(error) => {
+                            tracing::error!(%error, "Cannot serialize runner event");
+                            break;
+                        }
+                    };
+                    if !matches!(
+                        tokio::time::timeout(std::time::Duration::from_secs(10), socket.send(Message::Text(json.into()))).await,
+                        Ok(Ok(()))
+                    ) {
+                        break;
+                    }
+                }
+                Some(Err(error)) => {
+                    tracing::debug!(%error, "Runner event client lagged; closing stale stream");
+                    break;
+                }
+                None => break,
+            }
         }
     }
 }

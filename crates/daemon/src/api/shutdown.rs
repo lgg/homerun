@@ -112,18 +112,9 @@ pub async fn shutdown_daemon(
             return;
         }
 
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        // On Unix, clean up the socket file. On Windows, named pipes are
-        // kernel objects and require no file cleanup.
-        #[cfg(unix)]
-        {
-            let socket_path = state.config.read().await.socket_path();
-            if socket_path.exists() {
-                let _ = std::fs::remove_file(&socket_path);
-            }
-        }
+        state.scan_state.cancel_all().await;
         tracing::info!("Daemon shutting down");
-        std::process::exit(0);
+        state.shutdown.cancel();
     });
 
     Ok((
@@ -140,6 +131,21 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::server::{create_router, AppState};
+
+    #[tokio::test]
+    async fn shutdown_signals_server_without_terminating_test_process() {
+        let state = AppState::new_test();
+        let shutdown = state.shutdown.clone();
+        let response = create_router(state)
+            .oneshot(Request::builder().method("POST").uri("/daemon/shutdown")
+                .body(Body::empty()).unwrap()).await.unwrap();
+        if response.status() == StatusCode::CONFLICT {
+            assert!(!shutdown.is_cancelled());
+            return;
+        }
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        tokio::time::timeout(std::time::Duration::from_secs(2), shutdown.cancelled()).await.unwrap();
+    }
 
     #[tokio::test]
     async fn test_shutdown_returns_accepted_or_conflict() {

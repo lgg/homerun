@@ -35,7 +35,7 @@ pub async fn stream_daemon_logs(
             }
         }
     });
-    Sse::new(stream)
+    Sse::new(futures::StreamExt::take_until(stream, state.shutdown.cancelled_owned()))
 }
 
 #[derive(Deserialize)]

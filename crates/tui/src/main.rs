@@ -242,7 +242,7 @@ async fn run_tui() -> Result<()> {
 
         let event = tokio::select! {
             event = events.recv() => event,
-            _ = refresh.notified(), if poll_task.is_none() && action_task.is_none() => Some(AppEvent::Tick),
+            _ = refresh.notified(), if poll_task.is_none() => Some(AppEvent::Tick),
             result = async {
                 match action_task.as_mut() {
                     Some(task) => task.await,
@@ -250,6 +250,9 @@ async fn run_tui() -> Result<()> {
                 }
             } => {
                 action_task = None;
+                if let Some(task) = poll_task.take() {
+                    task.abort();
+                }
                 match result {
                     Ok((action, result)) => apply_action_result(&mut app, &action, result, event_tx.clone()),
                     Err(error) => app.status_message = Some(format!("Operation task failed: {error}")),
@@ -559,7 +562,7 @@ async fn execute_action(client: &DaemonClient, action: &Action, context: ActionC
         Action::StartGroup(id) => check_group_response(client.start_group(id).await?),
         Action::StopGroup(id) => check_group_response(client.stop_group(id).await?),
         Action::RestartGroup(id) => check_group_response(client.restart_group(id).await?),
-        Action::DeleteGroup(id) => client.delete_group(id).await.map(|_| ActionEffect::None),
+        Action::DeleteGroup(id) => check_group_response(client.delete_group(id).await?),
         Action::ScaleUp(id) => check_scale_response(client.scale_group(id, (context.group_size + 1).min(10) as u8).await?),
         Action::ScaleDown(id) => check_scale_response(client.scale_group(id, context.group_size.saturating_sub(1).max(1) as u8).await?),
         Action::RefreshRunners => bounded_poll(client.list_runners()).await.map(ActionEffect::Runners),
@@ -629,5 +632,23 @@ fn apply_action_result(
             start_login_polling(event_tx, device_code, interval);
         }
     }
-    app.status_message = Some(format!("{action:?} completed"));
+    app.status_message = Some(format!("{action:?} request succeeded"));
+}
+
+#[cfg(test)]
+mod action_tests {
+    use super::*;
+    use homerun::client::{GroupActionResponse, GroupActionResult};
+
+    #[test]
+    fn partially_failed_group_operation_is_not_success() {
+        let response = GroupActionResponse {
+            group_id: "group".into(),
+            results: vec![
+                GroupActionResult { runner_id: "one".into(), success: true, error: None },
+                GroupActionResult { runner_id: "two".into(), success: false, error: Some("offline".into()) },
+            ],
+        };
+        assert!(check_group_response(response).is_err());
+    }
 }

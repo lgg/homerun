@@ -48,3 +48,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and the pull request checklist.
 - Ensure streaming producers have bounded queues, backpressure and disconnect cancellation. Reject duplicate operations that would race to overwrite the same snapshot.
 - Treat authentication failures and unsupported credentials explicitly; do not retry permanent authorization failures as if they were pending.
 - Verify permissions at the resource actually being accessed, not only its parent object's metadata.
+
+- Check process ownership and identity before termination; never kill a process or container based solely on a name or an unverified PID.
+- Acquire exclusive daemon ownership before restoring or modifying runner state. Do not equate desired-running intent with confirmed process absence.
+- Keep TUI input responsive during explicit operations as well as periodic refreshes. Validate individual group results and distinguish accepted requests from completed operations.

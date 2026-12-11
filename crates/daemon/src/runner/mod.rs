@@ -47,6 +47,8 @@ struct PersistedRunner {
     config: RunnerConfig,
     #[serde(default)]
     was_running: bool,
+    #[serde(default)]
+    may_have_process: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -561,6 +563,11 @@ impl RunnerManager {
                 .map(|runner| PersistedRunner {
                     config: runner.config.clone(),
                     was_running: desired_running.contains(&runner.config.id),
+                    may_have_process: Some(matches!(
+                        runner.state,
+                        RunnerState::Registering | RunnerState::Online | RunnerState::Busy
+                            | RunnerState::Stopping | RunnerState::Error
+                    )),
                 })
                 .collect::<Vec<_>>()
         };
@@ -604,8 +611,10 @@ impl RunnerManager {
             let is_service = entry.config.mode == RunnerMode::Service;
             let mut restore_error = None;
             let (state, pid) = if entry.config.mode == RunnerMode::Container {
-                if entry.was_running {
-                    need_restart.push(id.clone());
+                if entry.was_running || entry.may_have_process.unwrap_or(true) {
+                    if entry.was_running {
+                        need_restart.push(id.clone());
+                    }
                     let result = match docker::connect() {
                         Ok(client) => docker::stop_existing_runner(
                             &client, &entry.config.name, &entry.config.work_dir
@@ -624,7 +633,11 @@ impl RunnerManager {
             } else if is_service {
                 // Service runners survive daemon restart — always check if process is alive
                 match find_runner_pid(&entry.config.work_dir).await? {
-                    Some(pid) => (RunnerState::Online, Some(pid)),
+                    Some(pid) if entry.was_running => (RunnerState::Online, Some(pid)),
+                    Some(_) => {
+                        kill_orphaned_processes(&entry.config.work_dir).await?;
+                        (RunnerState::Offline, None)
+                    }
                     None => {
                         // Service runner's process died — should be restarted
                         if entry.was_running {
@@ -633,10 +646,12 @@ impl RunnerManager {
                         (RunnerState::Offline, None)
                     }
                 }
-            } else if entry.was_running {
-                // App runners stop with daemon — kill any orphaned process
+            } else if entry.was_running || entry.may_have_process.unwrap_or(true) {
+                // Reconcile native processes even after an interrupted explicit stop.
                 kill_orphaned_processes(&entry.config.work_dir).await?;
-                need_restart.push(id.clone());
+                if entry.was_running {
+                    need_restart.push(id.clone());
+                }
                 (RunnerState::Offline, None)
             } else {
                 (RunnerState::Offline, None)
@@ -1920,8 +1935,7 @@ impl RunnerManager {
             .get(id)
             .await
             .ok_or_else(|| anyhow::anyhow!("Runner not found"))?;
-        if runner.state == RunnerState::Online
-            || runner.state == RunnerState::Busy
+        if matches!(runner.state, RunnerState::Online | RunnerState::Busy | RunnerState::Stopping | RunnerState::Error)
             || self.has_active_process(id).await
         {
             self.stop_process_internal(id, true).await?;
@@ -2266,7 +2280,8 @@ impl RunnerManager {
                     .await
                     .context("Failed to deregister existing runner")?;
             }
-            clean_runner_config(&config.work_dir);
+            let work_dir = config.work_dir.clone();
+            tokio::task::spawn_blocking(move || clean_runner_config(&work_dir)).await??;
         }
 
         let repo_url = format!(
@@ -5723,7 +5738,7 @@ name"
         std::fs::write(dir.path().join(".credentials"), "cred").unwrap();
         std::fs::write(dir.path().join(".credentials_rsaparams"), "rsa").unwrap();
 
-        clean_runner_config(dir.path());
+        clean_runner_config(dir.path()).unwrap();
 
         assert!(!dir.path().join(".runner_migrated").exists());
         assert!(!dir.path().join(".credentials").exists());

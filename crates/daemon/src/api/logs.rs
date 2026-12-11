@@ -22,7 +22,7 @@ pub async fn stream_logs(
         }
         _ => None,
     });
-    Sse::new(stream)
+    Sse::new(futures::StreamExt::take_until(stream, state.shutdown.cancelled_owned()))
 }
 
 pub async fn recent_logs(

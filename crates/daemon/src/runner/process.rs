@@ -19,7 +19,7 @@ pub async fn configure_runner(
     // instead of `.runner`. Keep all stale-config cleanup in one helper so
     // every configure path handles the same complete set of files.
     let work_dir = runner_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || clean_runner_config(&work_dir)).await?;
+    tokio::task::spawn_blocking(move || clean_runner_config(&work_dir)).await??;
 
     let labels_str = labels.join(",");
     let dir_str = runner_dir.to_string_lossy().to_string();
@@ -94,7 +94,7 @@ pub async fn start_runner(runner_dir: &Path) -> Result<Child> {
 /// The GitHub Actions runner checks `.runner` (or `.runner_migrated` in newer
 /// versions) and refuses to configure if either exists.  This helper removes
 /// all four known config files so that a subsequent config script succeeds.
-pub fn clean_runner_config(runner_dir: &Path) {
+pub fn clean_runner_config(runner_dir: &Path) -> Result<()> {
     for file_name in [
         ".runner",
         ".runner_migrated",
@@ -102,12 +102,13 @@ pub fn clean_runner_config(runner_dir: &Path) {
         ".credentials_rsaparams",
     ] {
         let path = runner_dir.join(file_name);
-        if path.exists() {
-            if let Err(e) = std::fs::remove_file(&path) {
-                tracing::warn!("Failed to remove {file_name}: {e}");
-            }
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(anyhow::anyhow!("Cannot remove {}: {error}", path.display())),
         }
     }
+    Ok(())
 }
 
 pub async fn remove_runner(runner_dir: &Path, token: &str) -> Result<()> {
@@ -219,7 +220,7 @@ mod tests {
         ] {
             std::fs::write(dir.path().join(name), "test").unwrap();
         }
-        clean_runner_config(dir.path());
+        clean_runner_config(dir.path()).unwrap();
         for name in [
             ".runner",
             ".runner_migrated",
@@ -236,7 +237,7 @@ mod tests {
         // Only .runner_migrated exists (newer runner version)
         std::fs::write(dir.path().join(".runner_migrated"), "{}").unwrap();
         std::fs::write(dir.path().join(".credentials"), "cred").unwrap();
-        clean_runner_config(dir.path());
+        clean_runner_config(dir.path()).unwrap();
         assert!(!dir.path().join(".runner_migrated").exists());
         assert!(!dir.path().join(".credentials").exists());
     }
@@ -245,7 +246,7 @@ mod tests {
     fn test_clean_runner_config_noop_when_no_config_files() {
         let dir = tempfile::tempdir().unwrap();
         // No config files — should not panic or error
-        clean_runner_config(dir.path());
+        clean_runner_config(dir.path()).unwrap();
     }
 
     #[test]
@@ -256,7 +257,7 @@ mod tests {
         std::fs::write(dir.path().join(".runner"), "test").unwrap();
         std::fs::write(dir.path().join(&config), "#!/bin/bash").unwrap();
         std::fs::write(dir.path().join(&run), "#!/bin/bash").unwrap();
-        clean_runner_config(dir.path());
+        clean_runner_config(dir.path()).unwrap();
         assert!(!dir.path().join(".runner").exists());
         assert!(
             dir.path().join(&config).exists(),

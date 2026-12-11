@@ -32,6 +32,7 @@ pub struct AppState {
     pub scan_state: crate::api::scanner::ScanState,
     pub daemon_start_time: std::time::Instant,
     pub daemon_pid: u32,
+    pub shutdown: tokio_util::sync::CancellationToken,
 }
 
 impl AppState {
@@ -54,6 +55,7 @@ impl AppState {
             scan_state: crate::api::scanner::ScanState::new(),
             daemon_start_time: std::time::Instant::now(),
             daemon_pid: std::process::id(),
+            shutdown: tokio_util::sync::CancellationToken::new(),
         }
     }
 
@@ -326,9 +328,11 @@ pub async fn serve(config: Config, daemon_logs: DaemonLogState) -> Result<()> {
     // Start background poller for job context (branch/PR info)
     state.runner_manager.start_job_context_poller();
 
+    let shutdown = state.shutdown.clone();
+    let scans = state.scan_state.clone();
     let app = create_router(state);
 
-    // --- Platform-specific: bind listener, serve, shutdown ---
+    // --- Serve and drain connections ---
 
     #[cfg(unix)]
     {
@@ -341,6 +345,7 @@ pub async fn serve(config: Config, daemon_logs: DaemonLogState) -> Result<()> {
         let shutdown_signal = async move {
             let sigint = tokio::signal::ctrl_c();
             tokio::select! {
+                _ = shutdown.cancelled() => {}
                 signal = sigterm.recv() => {
                     if signal.is_some() {
                         tracing::info!("Received SIGTERM");
@@ -353,13 +358,16 @@ pub async fn serve(config: Config, daemon_logs: DaemonLogState) -> Result<()> {
                     Err(error) => tracing::error!(%error, "Ctrl-C handler failed; shutting down"),
                 },
             }
+            scans.cancel_all().await;
+            shutdown.cancel();
         };
 
         server.with_graceful_shutdown(shutdown_signal).await?;
 
-        // Clean up socket after graceful shutdown
-        if socket_path.exists() {
-            let _ = std::fs::remove_file(&socket_path);
+        match tokio::fs::remove_file(&socket_path).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(%error, "Cannot remove daemon socket"),
         }
     }
 
@@ -369,11 +377,16 @@ pub async fn serve(config: Config, daemon_logs: DaemonLogState) -> Result<()> {
 
         let server = axum::serve(listener, app);
 
-        let shutdown_signal = async {
-            match tokio::signal::ctrl_c().await {
-                Ok(()) => tracing::info!("Received Ctrl-C"),
-                Err(error) => tracing::error!(%error, "Ctrl-C handler failed; shutting down"),
+        let shutdown_signal = async move {
+            tokio::select! {
+                _ = shutdown.cancelled() => {}
+                signal = tokio::signal::ctrl_c() => match signal {
+                    Ok(()) => tracing::info!("Received Ctrl-C"),
+                    Err(error) => tracing::error!(%error, "Ctrl-C handler failed; shutting down"),
+                },
             }
+            scans.cancel_all().await;
+            shutdown.cancel();
         };
 
         server.with_graceful_shutdown(shutdown_signal).await?;
