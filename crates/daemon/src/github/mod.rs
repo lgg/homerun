@@ -596,6 +596,7 @@ pub fn parse_job_log_sections(raw_log: &str) -> Vec<(String, String)> {
     let mut sections: Vec<(String, String)> = Vec::new();
     let mut current_name: Option<String> = None;
     let mut current_lines: Vec<String> = Vec::new();
+    let mut depth = 0usize;
 
     for line in raw_log.lines() {
         let content = line
@@ -604,16 +605,23 @@ pub fn parse_job_log_sections(raw_log: &str) -> Vec<(String, String)> {
             .map_or(line, |(_, content)| content);
 
         if let Some(name) = content.strip_prefix("##[group]") {
-            // Close any open section before starting a new one
-            if let Some(name) = current_name.take() {
-                sections.push((name, current_lines.join("\n")));
-                current_lines.clear();
+            if depth == 0 {
+                current_name = Some(name.to_string());
+            } else {
+                current_lines.push(content.to_string());
             }
-            current_name = Some(name.to_string());
+            depth += 1;
         } else if content == "##[endgroup]" {
-            if let Some(name) = current_name.take() {
-                sections.push((name, current_lines.join("\n")));
-                current_lines.clear();
+            if depth > 0 {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(name) = current_name.take() {
+                        sections.push((name, current_lines.join("\n")));
+                        current_lines.clear();
+                    }
+                } else {
+                    current_lines.push(content.to_string());
+                }
             }
         } else if current_name.is_some() {
             current_lines.push(content.to_string());
@@ -846,6 +854,23 @@ mod tests {
                 "Build".into(),
                 "абвгдежзийклмнопрстуфхцчшщ\n  indented".into()
             )]
+        );
+    }
+
+    #[test]
+    fn nested_log_groups_preserve_outer_output_and_repeated_sections() {
+        let sections = parse_job_log_sections(
+            "##[endgroup]\n##[group]Build\nbefore\n##[group]Nested\ninside\n##[endgroup]\nafter\n##[endgroup]\n##[group]Build\nsecond",
+        );
+        assert_eq!(
+            sections,
+            vec![
+                (
+                    "Build".into(),
+                    "before\n##[group]Nested\ninside\n##[endgroup]\nafter".into()
+                ),
+                ("Build".into(), "second".into())
+            ]
         );
     }
 

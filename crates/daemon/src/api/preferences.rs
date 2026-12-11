@@ -68,7 +68,7 @@ mod tests {
     #[tokio::test]
     async fn test_update_preferences_persists() {
         let state = AppState::new_test();
-        let app = create_router(state);
+        let app = create_router(state.clone());
         let response = app
             .oneshot(
                 Request::builder()
@@ -91,5 +91,29 @@ mod tests {
         assert_eq!(json["notify_status_changes"], false);
         assert_eq!(json["hide_offline_runners_in_mini_view"], true);
         assert_eq!(json["sort_runners_by_activity"], true);
+        let config = state.config.read().await;
+        let saved = crate::config::Config::load(&config.config_path()).unwrap();
+        assert_eq!(saved.preferences, config.preferences);
+        assert_eq!(serde_json::to_value(&saved.preferences).unwrap(), json);
+    }
+
+    #[tokio::test]
+    async fn failed_preferences_write_preserves_live_state() {
+        let state = AppState::new_test();
+        let (path, previous) = {
+            let config = state.config.read().await;
+            (config.config_path(), config.preferences.clone())
+        };
+        std::fs::create_dir(&path).unwrap();
+        let mut changed = previous.clone();
+        changed.notify_status_changes = !previous.notify_status_changes;
+        let result = super::update_preferences(
+            axum::extract::State(state.clone()),
+            axum::Json(changed),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(state.config.read().await.preferences, previous);
+        assert!(path.is_dir());
     }
 }

@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -116,7 +116,7 @@ impl DaemonLogState {
 
 fn open_log(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = OpenOptions::new();
-    options.create(true).append(true);
+    options.create(true).read(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -132,9 +132,66 @@ fn append_to_file(path: &Path, entry: &DaemonLogEntry) -> anyhow::Result<()> {
         fs::rename(path, path.with_extension("log.1"))?;
         file = open_log(path)?;
     }
-    serde_json::to_writer(&mut file, entry)?;
-    writeln!(file)?;
+    let mut record = serde_json::to_vec(entry)?;
+    record.push(b'\n');
+    let start = repair_log_tail(&mut file)?;
+    if let Err(error) = file.write_all(&record) {
+        file.set_len(start).map_err(|rollback| {
+            anyhow::anyhow!("Log write failed: {error}; rollback failed: {rollback}")
+        })?;
+        return Err(error.into());
+    }
     Ok(())
+}
+
+/// Recover the final incomplete record, including after an interrupted write.
+/// The caller serializes access and rotates oversized files before this read.
+fn repair_log_tail(file: &mut std::fs::File) -> std::io::Result<u64> {
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(0);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    file.read_exact(&mut last)?;
+    if last[0] == b'\n' {
+        return Ok(len);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    (&mut *file).take(DAEMON_LOG_FILE_MAX_BYTES).read_to_end(&mut bytes)?;
+    let end = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |index| index as u64 + 1);
+    file.set_len(end)?;
+    Ok(end)
+}
+
+#[cfg(test)]
+#[test]
+fn append_recovers_incomplete_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("daemon.log");
+    let entry = DaemonLogEntry {
+        timestamp: Utc::now(),
+        level: "INFO".into(),
+        target: "test".into(),
+        message: "intact".into(),
+    };
+    append_to_file(&path, &entry).unwrap();
+    {
+        let mut file = open_log(&path).unwrap();
+        file.write_all(b"{\"broken\":").unwrap();
+    }
+    append_to_file(&path, &entry).unwrap();
+    let content = fs::read_to_string(path).unwrap();
+    let records: Vec<DaemonLogEntry> = content
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2);
+    assert!(records.iter().all(|record| record.message == "intact"));
 }
 
 pub fn level_value(level: &str) -> u8 {

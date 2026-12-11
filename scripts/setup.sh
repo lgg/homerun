@@ -37,26 +37,15 @@ echo ""
 
 # Build
 echo "=== Building daemon + TUI ==="
-cargo build --release -p homerund -p homerun
+cargo build --locked --release -p homerund -p homerun
 
 # Install frontend deps
 echo ""
 echo "=== Installing frontend dependencies ==="
-(cd apps/desktop && npm install)
+(cd apps/desktop && npm ci)
 
-# Default config
-CONFIG_DIR="$HOME/.homerun"
-CONFIG_FILE="$CONFIG_DIR/config.toml"
-if [ ! -f "$CONFIG_FILE" ]; then
-  echo ""
-  echo "=== Creating default config ==="
-  mkdir -p "$CONFIG_DIR"
-  cat > "$CONFIG_FILE" << 'TOML'
-# HomeRun configuration
-# See https://github.com/lgg/homerun for documentation
-TOML
-  echo "Created $CONFIG_FILE"
-fi
+# The daemon initializes its own configuration using its Rust defaults.
+echo "Configuration will be initialized by the daemon."
 
 echo ""
 echo "=== Setup complete! ==="

@@ -13,6 +13,18 @@ const DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
 const ACCESS_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
 const DEVICE_FLOW_TIMEOUT_SECS: u64 = 300;
 
+fn effective_device_flow_expiry(expires_in: u64) -> u64 {
+    expires_in.min(DEVICE_FLOW_TIMEOUT_SECS)
+}
+
+#[cfg(test)]
+#[test]
+fn device_flow_expiry_respects_server_limit() {
+    assert_eq!(effective_device_flow_expiry(900), 300);
+    assert_eq!(effective_device_flow_expiry(120), 120);
+    assert_eq!(effective_device_flow_expiry(0), 0);
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitHubUser {
     pub login: String,
@@ -236,7 +248,8 @@ impl AuthManager {
             ));
         }
 
-        let flow: DeviceFlowResponse = response.json().await?;
+        let mut flow: DeviceFlowResponse = response.json().await?;
+        flow.expires_in = effective_device_flow_expiry(flow.expires_in);
         let _commit = self.commit_lock.lock().await;
         if !self.is_current_attempt(generation) {
             return Err(anyhow!("Device flow was superseded"));
@@ -248,7 +261,7 @@ impl AuthManager {
             code: flow.device_code.clone(),
             generation,
             deadline: std::time::Instant::now()
-                + std::time::Duration::from_secs(flow.expires_in.min(DEVICE_FLOW_TIMEOUT_SECS)),
+                + std::time::Duration::from_secs(flow.expires_in),
             interval: flow.interval,
         });
         Ok(flow)
@@ -317,8 +330,16 @@ impl AuthManager {
             }
 
             if let Some(token) = poll.access_token {
-                let user = self.validate_token(&token).await?;
+                let user = tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(deadline),
+                    self.validate_token(&token),
+                )
+                .await
+                .map_err(|_| anyhow!("Device flow authorization timed out"))??;
                 let _commit = self.commit_lock.lock().await;
+                if std::time::Instant::now() >= deadline {
+                    return Err(anyhow!("Device flow authorization timed out"));
+                }
                 if !self.is_current_attempt(generation) {
                     return Err(anyhow!("Device flow was cancelled or superseded"));
                 }
