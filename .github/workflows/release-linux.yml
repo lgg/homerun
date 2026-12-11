@@ -1,0 +1,70 @@
+name: Release Ubuntu x64
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-linux-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  platform:
+    name: Quality and build (Ubuntu x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      APPIMAGE_EXTRACT_AND_RUN: "1"
+    steps:
+      - name: Require a release tag in the fork
+        shell: bash
+        run: |
+          if [ "$GITHUB_REPOSITORY" != lgg/homerun ] || [ "$GITHUB_REF_TYPE" != tag ]; then
+            echo "::error::Release builds require a fork release tag."
+            exit 1
+          fi
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require release tag on master history
+        shell: bash
+        run: git merge-base --is-ancestor HEAD origin/master
+      - name: Verify release versions
+        shell: bash
+        run: python3 scripts/ci/check-release-version.py --tag "$GITHUB_REF_NAME"
+      - name: Quality gates
+        uses: ./.github/actions/quality
+      - name: Build and package CLI and sidecar
+        shell: bash
+        run: |
+          cargo build --locked --release -p homerund -p homerun
+          mkdir -p apps/desktop/src-tauri/binaries cli-dist ci-output
+          cp target/release/homerund apps/desktop/src-tauri/binaries/homerund-x86_64-unknown-linux-gnu
+          cp target/release/homerun target/release/homerund cli-dist/
+          tar --owner=0 --group=0 --numeric-owner -czf "ci-output/homerun-$GITHUB_REF_NAME-x86_64-unknown-linux-gnu.tar.gz" -C cli-dist .
+      - name: Build Tauri app (AppImage + DEB)
+        working-directory: apps/desktop
+        run: npx --no-install tauri build --bundles appimage,deb
+      - name: Collect desktop packages
+        run: |
+          cp apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage ci-output/
+          cp apps/desktop/src-tauri/target/release/bundle/deb/*.deb ci-output/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HomeRun-linux-x64
+          path: ci-output/*
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true

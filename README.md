@@ -108,7 +108,7 @@ New to self-hosted runners? See [How Self-Hosted Runners Work](docs/SELF_HOSTED_
 
 4. Launch HomeRun — go to Settings > Startup > "Launch at login" to auto-start the daemon
 
-The `.dmg` bundles the `homerund` daemon inside the app. Releases use [release-please](https://github.com/googleapis/release-please) and the GitHub-hosted build workflow. See [Maintainer build setup](docs/MAINTAINER_BUILDS.md) for runner requirements and manual release instructions.
+The `.dmg` bundles the `homerund` daemon inside the app. Releases use [release-please](https://github.com/googleapis/release-please) and independent GitHub-hosted platform build workflows. See [Maintainer build setup](docs/MAINTAINER_BUILDS.md) for runner requirements and manual release instructions.
 
 ### Install (macOS — Homebrew)
 

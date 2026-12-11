@@ -68,3 +68,5 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and the pull request checklist.
 - Close mutation admission before shutdown, allow already admitted work to finish, and reopen only when a failed shutdown leaves the daemon running. Never leave an unmonitored failed stop represented as an endlessly pending operation.
 - Acquire daemon instance ownership before rotating logs; use a bounded, ordered logging pipeline, preserve diagnostic fields, and report dropped events or failed writes without recursive logging.
 - After an external credential write has committed, distinguish successful authentication from legacy-file cleanup failures instead of reporting a false rollback.
+
+- Release runner allocation is platform-scoped. Retry every cancelled platform run without restarting successful platforms; never duplicate queued or running work. Preserve immutable release tags and reuse verified artifacts from the same commit.

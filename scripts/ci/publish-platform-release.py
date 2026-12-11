@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Publish a trusted tag only after independent native platform runs pass."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+REPO = "lgg/homerun"
+TAG_PATTERN = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
+PLATFORMS = {
+    "release-windows.yml": {
+        "cli-windows-x64": ["homerun-{tag}-x86_64-pc-windows-msvc.zip"],
+        "HomeRun-windows-x64-portable": ["HomeRun_{version}_x64-portable.zip"],
+        "HomeRun-windows-x64-msi": ["HomeRun_{version}_x64_en-US.msi"],
+        "HomeRun-windows-x64-nsis": ["HomeRun_{version}_x64-setup.exe"],
+    },
+    "release-linux.yml": {
+        "HomeRun-linux-x64": [
+            "homerun-{tag}-x86_64-unknown-linux-gnu.tar.gz",
+            "HomeRun_{version}_amd64.AppImage",
+            "HomeRun_{version}_amd64.deb",
+        ],
+    },
+    "release-macos-arm64.yml": {
+        "cli-aarch64": ["homerun-{tag}-aarch64-apple-darwin.tar.gz"],
+        "HomeRun-aarch64": ["HomeRun_{version}_aarch64.dmg"],
+    },
+    "release-macos-intel.yml": {
+        "cli-x86_64": ["homerun-{tag}-x86_64-apple-darwin.tar.gz"],
+        "HomeRun-x86_64": ["HomeRun_{version}_x64.dmg"],
+    },
+}
+
+
+def run(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def pages(endpoint, key=None):
+    data = json.loads(run("gh", "api", "--paginate", "--slurp", endpoint))
+    return [item for page in data for item in (page[key] if key else page)]
+
+
+def trusted_success(candidate, tag, sha):
+    return (
+        candidate.get("head_sha") == sha
+        and candidate.get("head_branch") in (tag, None)
+        and (candidate.get("head_repository") or {}).get("full_name") == REPO
+        and candidate.get("event") in ("push", "workflow_dispatch")
+        and candidate.get("status") == "completed"
+        and candidate.get("conclusion") == "success"
+    )
+
+
+def select_run(runs, tag, sha, required, artifacts_for):
+    for candidate in runs:
+        if not trusted_success(candidate, tag, sha):
+            continue
+        artifacts = artifacts_for(candidate["id"])
+        names = {
+            item["name"]
+            for item in artifacts
+            if not item["expired"] and item["size_in_bytes"] > 0
+        }
+        if set(required) <= names:
+            return candidate["id"]
+    return None
+
+
+def collect_files(directory, expected):
+    actual = {file.name: file for file in directory.iterdir()}
+    if set(actual) != set(expected):
+        raise RuntimeError(f"Unexpected artifact contents in {directory.name}: {sorted(actual)}")
+    for file in actual.values():
+        if file.is_symlink() or not file.is_file() or file.stat().st_size == 0:
+            raise RuntimeError(f"Invalid release asset: {file}")
+    return actual
+
+
+def version_tuple(tag):
+    return tuple(map(int, tag[1:].split(".")))
+
+
+def main():
+    if os.environ["GITHUB_REPOSITORY"] != REPO:
+        raise RuntimeError("Release publication is restricted to the maintained fork.")
+    tag = os.environ.get("RELEASE_TAG", "")
+    event_sha = os.environ.get("RELEASE_SHA", "")
+    automatic = os.environ["GITHUB_EVENT_NAME"] == "workflow_run"
+    if not tag and automatic and re.fullmatch(r"[0-9a-f]{40}", event_sha):
+        tags = run("git", "tag", "--points-at", event_sha).splitlines()
+        matching = [candidate for candidate in tags if TAG_PATTERN.fullmatch(candidate)]
+        if len(matching) == 1:
+            tag = matching[0]
+    if not TAG_PATTERN.fullmatch(tag):
+        raise RuntimeError("Expected a concrete vX.Y.Z release tag.")
+    sha = run("git", "rev-parse", f"refs/tags/{tag}^{{commit}}")
+    if automatic and sha != event_sha:
+        raise RuntimeError("Completed run does not match the immutable release tag.")
+    subprocess.run(["git", "merge-base", "--is-ancestor", sha, "HEAD"], check=True)
+
+    releases = pages(f"repos/{REPO}/releases?per_page=100")
+    existing = next((release for release in releases if release["tag_name"] == tag), None)
+    if existing is not None and not existing["draft"]:
+        print(f"{tag} is already published; no assets will be overwritten.")
+        return
+
+    selected = {}
+    for workflow, required in PLATFORMS.items():
+        candidates = pages(
+            f"repos/{REPO}/actions/workflows/{workflow}/runs?head_sha={sha}&per_page=100",
+            "workflow_runs",
+        )
+        selected[workflow] = select_run(
+            candidates,
+            tag,
+            sha,
+            required,
+            lambda run_id: pages(
+                f"repos/{REPO}/actions/runs/{run_id}/artifacts?per_page=100", "artifacts"
+            ),
+        )
+    missing = [workflow for workflow, run_id in selected.items() if run_id is None]
+    if missing:
+        message = f"{tag} is not ready; missing successful runs with retained artifacts: {', '.join(missing)}"
+        if not automatic:
+            raise RuntimeError(message)
+        print(f"::notice::{message}")
+        return
+
+    with tempfile.TemporaryDirectory(prefix="homerun-release-") as temp:
+        root = Path(temp)
+        output = root / "release"
+        output.mkdir()
+        for workflow, required in PLATFORMS.items():
+            run_id = selected[workflow]
+            for artifact, templates in required.items():
+                target = root / artifact
+                target.mkdir()
+                subprocess.run(
+                    ["gh", "run", "download", str(run_id), "--repo", REPO,
+                     "--name", artifact, "--dir", str(target)],
+                    check=True,
+                )
+                expected = [name.format(tag=tag, version=tag[1:]) for name in templates]
+                for name, file in collect_files(target, expected).items():
+                    destination = output / name
+                    if destination.exists():
+                        raise RuntimeError(f"Duplicate release asset: {name}")
+                    shutil.move(file, destination)
+
+        assets = sorted(output.iterdir())
+        if len(assets) != 11:
+            raise RuntimeError(f"Expected 11 platform assets, found {len(assets)}.")
+        checksum = output / "SHA256SUMS.txt"
+        with checksum.open("w", encoding="utf-8", newline="\n") as manifest:
+            for file in assets:
+                with file.open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                manifest.write(f"{digest}  {file.name}\n")
+
+        if existing is None:
+            subprocess.run(
+                ["gh", "release", "create", tag, "--repo", REPO, "--verify-tag",
+                 "--draft", "--title", tag, "--generate-notes"],
+                check=True,
+            )
+        subprocess.run(
+            ["gh", "release", "upload", tag, *map(str, assets), str(checksum),
+             "--repo", REPO, "--clobber"],
+            check=True,
+        )
+        # An older unfinished release must not replace a newer published latest release.
+        newer = any(
+            not release["draft"]
+            and not release["prerelease"]
+            and TAG_PATTERN.fullmatch(release["tag_name"])
+            and version_tuple(release["tag_name"]) > version_tuple(tag)
+            for release in releases
+        )
+        subprocess.run(
+            ["gh", "release", "edit", tag, "--repo", REPO, "--draft=false",
+             "--latest=false" if newer else "--latest"],
+            check=True,
+        )
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+        output.write(f"published=true\ntag={tag}\n")
+
+
+if __name__ == "__main__":
+    main()

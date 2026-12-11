@@ -53,7 +53,9 @@ jobs:
           TAG_NAME: ${{ steps.release.outputs.tag_name }}
         run: |
           set -euo pipefail
-          gh workflow run release-build.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG_NAME"
+          for platform in windows linux macos-arm64 macos-intel; do
+            gh workflow run "release-$platform.yml" --repo "$GITHUB_REPOSITORY" --ref "$TAG_NAME"
+          done
           gh workflow run docker-runner-image.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG_NAME"
 
       # Tag the explicitly selected master revision, including any release fixes
@@ -138,11 +140,10 @@ jobs:
           recover_workflow() {
             local workflow="$1"
             local label="$2"
-            local state status conclusion
+            local state id status conclusion
 
-            state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?per_page=50" \
-              --jq ".workflow_runs[] | select(.head_sha == \"$TARGET_SHA\") | [.status, (.conclusion // \"\")] | @tsv" \
-              | head -n 1 || true)
+            state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$TARGET_SHA&per_page=100" \
+              --jq ".workflow_runs | map(select(.head_sha == \"$TARGET_SHA\")) | first | select(. != null) | [.id, .status, (.conclusion // \"\")] | @tsv")
 
             if [ -z "$state" ]; then
               echo "$label has no run for $TAG_NAME; dispatching."
@@ -150,29 +151,34 @@ jobs:
               return
             fi
 
-            status=$(printf '%s\n' "$state" | cut -f1)
-            conclusion=$(printf '%s\n' "$state" | cut -f2)
-
+            IFS=$'\t' read -r id status conclusion <<< "$state"
             case "$status" in
               queued|in_progress|requested|waiting|pending)
-                echo "$label is already $status for $TAG_NAME; recovery not needed."
+                echo "$label is already $status for $TAG_NAME; leaving it alone."
                 ;;
               completed)
                 if [ "$conclusion" = "success" ]; then
                   echo "$label already succeeded for $TAG_NAME."
                 else
-                  echo "$label completed with ${conclusion:-unknown}; dispatching one recovery run."
-                  gh workflow run "$workflow" --repo "$GITHUB_REPOSITORY" --ref "$TAG_NAME"
+                  echo "$label ended with ${conclusion:-unknown}; retrying only failed or cancelled jobs."
+                  gh run rerun "$id" --failed --repo "$GITHUB_REPOSITORY"
                 fi
                 ;;
               *)
-                echo "$label has unexpected status '$status'; dispatching recovery run."
-                gh workflow run "$workflow" --repo "$GITHUB_REPOSITORY" --ref "$TAG_NAME"
+                echo "::error::$label has unexpected status '$status'."
+                exit 1
                 ;;
             esac
           }
 
-          recover_workflow release-build.yml "Release Build"
+          if git cat-file -e "$TARGET_SHA:.github/workflows/release-windows.yml"; then
+            for platform in windows linux macos-arm64 macos-intel; do
+              recover_workflow "release-$platform.yml" "Release $platform"
+            done
+          else
+            # Existing tags retain their original release workflow and artifacts.
+            recover_workflow release-build.yml "Legacy Release Build"
+          fi
           recover_workflow docker-runner-image.yml "Docker Runner Image"
 
       # When release-please creates or updates a PR, check out that branch so
