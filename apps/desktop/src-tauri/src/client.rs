@@ -1,3 +1,6 @@
+#[cfg(windows)]
+#[path = "../../../../crates/ipc_identity.rs"]
+mod ipc_identity;
 use futures::{stream::SplitStream, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -444,7 +447,7 @@ impl DaemonClient {
         }
         #[cfg(windows)]
         {
-            Ok(Self::new_pipe(r"\\.\pipe\homerun-daemon".to_string()))
+            Ok(Self::new_pipe(ipc_identity::pipe_name().map_err(|error| error.to_string())?))
         }
     }
 

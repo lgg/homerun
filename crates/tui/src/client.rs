@@ -1,3 +1,6 @@
+#[cfg(windows)]
+#[path = "../../ipc_identity.rs"]
+mod ipc_identity;
 use anyhow::{bail, Context, Result};
 use futures::stream::SplitStream;
 use futures::StreamExt;
@@ -371,7 +374,7 @@ impl DaemonClient {
             .ok()
             .and_then(|s| s.trim().parse().ok());
         Self {
-            pipe_name: r"\\.\pipe\homerun-daemon".to_string(),
+            pipe_name: String::new(),
             tcp_addr,
         }
     }
@@ -397,7 +400,7 @@ impl DaemonClient {
         }
         #[cfg(windows)]
         {
-            Ok(Self::new_pipe(r"\\.\pipe\homerun-daemon".to_string()))
+            Ok(Self::new_pipe(ipc_identity::pipe_name()?))
         }
     }
 
@@ -419,13 +422,14 @@ impl DaemonClient {
     pub fn socket_exists(&self) -> bool {
         #[cfg(unix)]
         {
-            self.socket_path.exists()
+            self.socket_path.try_exists().unwrap_or(true)
         }
         #[cfg(windows)]
         {
-            tokio::net::windows::named_pipe::ClientOptions::new()
-                .open(&self.pipe_name)
-                .is_ok()
+            match tokio::net::windows::named_pipe::ClientOptions::new().open(&self.pipe_name) {
+                Ok(_) => true,
+                Err(error) => !matches!(error.raw_os_error(), Some(2 | 3)),
+            }
         }
     }
 

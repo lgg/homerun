@@ -307,7 +307,7 @@ pub async fn serve(
     }
 
     #[cfg(windows)]
-    let pipe_name = config.pipe_name();
+    let pipe_name = config.pipe_name()?;
 
     #[cfg(windows)]
     {

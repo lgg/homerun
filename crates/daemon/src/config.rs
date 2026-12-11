@@ -76,8 +76,8 @@ impl Config {
 
     /// Return the Windows named pipe name for this daemon instance.
     #[cfg(windows)]
-    pub fn pipe_name(&self) -> String {
-        crate::platform::ipc::PIPE_NAME.to_string()
+    pub fn pipe_name(&self) -> std::io::Result<String> {
+        crate::platform::ipc::pipe_name()
     }
 
     pub fn runners_dir(&self) -> PathBuf {
@@ -215,7 +215,7 @@ mod tests {
     #[test]
     fn test_pipe_name() {
         let config = Config::try_default().unwrap();
-        let name = config.pipe_name();
+        let name = config.pipe_name().unwrap();
         assert!(
             name.starts_with(r"\\.\pipe\"),
             "pipe name should start with \\\\.\\pipe\\"

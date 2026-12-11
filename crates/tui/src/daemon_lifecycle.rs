@@ -109,11 +109,6 @@ fn default_socket_path() -> Result<PathBuf> {
     socket_path_from_home(dirs::home_dir())
 }
 
-#[cfg(windows)]
-fn default_pipe_name() -> String {
-    r"\\.\pipe\homerun-daemon".to_string()
-}
-
 #[cfg(unix)]
 async fn is_daemon_running(socket: &Path) -> bool {
     if !socket.exists() {
@@ -125,8 +120,10 @@ async fn is_daemon_running(socket: &Path) -> bool {
 
 #[cfg(windows)]
 async fn is_daemon_running() -> bool {
-    let client = DaemonClient::new_pipe(default_pipe_name());
-    client.health().await.is_ok()
+    match DaemonClient::default_socket() {
+        Ok(client) => client.health().await.is_ok(),
+        Err(_) => false,
+    }
 }
 
 pub async fn start_daemon() -> Result<()> {
@@ -137,9 +134,6 @@ pub async fn start_daemon() -> Result<()> {
     {
         if is_daemon_running(&socket).await {
             bail!("Daemon is already running");
-        }
-        if socket.exists() {
-            std::fs::remove_file(&socket)?;
         }
     }
     #[cfg(windows)]
@@ -163,11 +157,11 @@ pub async fn start_daemon() -> Result<()> {
     #[cfg(unix)]
     let client = DaemonClient::new(socket);
     #[cfg(windows)]
-    let client = DaemonClient::new_pipe(default_pipe_name());
+    let client = DaemonClient::default_socket()?;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        if client.health().await.is_ok() {
+        if matches!(tokio::time::timeout_at(deadline, client.health()).await, Ok(Ok(_))) {
             // The daemon now owns its own lifetime. Dropping the Child handle is
             // intentional here; only failed starts are cleaned up by this CLI.
             return Ok(());
@@ -211,14 +205,13 @@ pub async fn stop_daemon() -> Result<()> {
     #[cfg(unix)]
     let client = DaemonClient::new(socket.clone());
     #[cfg(windows)]
-    let client = DaemonClient::new_pipe(default_pipe_name());
+    let client = DaemonClient::default_socket()?;
 
     let active_runners = match client.shutdown().await {
         Ok(count) => count,
         Err(error) => {
             let message = error.to_string();
-            let healthy = client.health().await.is_ok();
-            match classify_shutdown_error(&message, healthy) {
+            match classify_shutdown_error(&message, client.socket_exists()) {
                 ShutdownErrorDisposition::ServiceManaged => {
                     #[cfg(target_os = "macos")]
                     bail!(
@@ -236,10 +229,6 @@ pub async fn stop_daemon() -> Result<()> {
                     );
                 }
                 ShutdownErrorDisposition::AlreadyStopped => {
-                    #[cfg(unix)]
-                    if socket.exists() {
-                        std::fs::remove_file(&socket)?;
-                    }
                     return Ok(());
                 }
                 ShutdownErrorDisposition::Fatal => {
@@ -253,25 +242,12 @@ pub async fn stop_daemon() -> Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
 
     loop {
-        #[cfg(unix)]
-        if !socket.exists() {
-            return Ok(());
-        }
-        #[cfg(windows)]
-        if !is_daemon_running().await {
+        if !client.socket_exists() {
             return Ok(());
         }
 
         if tokio::time::Instant::now() >= deadline {
-            let healthy = client.health().await.is_ok();
-            if healthy {
-                bail!("Daemon did not shut down in time and is still responding");
-            }
-            #[cfg(unix)]
-            if socket.exists() {
-                std::fs::remove_file(&socket)?;
-            }
-            return Ok(());
+            bail!("Daemon shutdown could not be confirmed before the deadline");
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }

@@ -1,9 +1,14 @@
 /// Platform-aware IPC primitives for the daemon server.
 ///
 /// On Unix, the daemon listens on a Unix domain socket (`daemon.sock`).
-/// On Windows, it listens on a Windows named pipe (`\\.\pipe\homerun-daemon`).
+/// On Windows, each account has its own SID-scoped named pipe.
 #[cfg(windows)]
-pub const PIPE_NAME: &str = r"\\.\pipe\homerun-daemon";
+#[path = "../../../ipc_identity.rs"]
+mod ipc_identity;
+#[cfg(windows)]
+pub fn pipe_name() -> std::io::Result<String> {
+    ipc_identity::pipe_name()
+}
 
 /// Check whether a daemon is already reachable on the platform IPC endpoint.
 #[cfg(windows)]
@@ -26,6 +31,33 @@ pub async fn is_daemon_reachable(socket_path: &std::path::Path) -> bool {
 pub mod named_pipe {
     use std::io;
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+    use windows_sys::Win32::Security::{SECURITY_ATTRIBUTES, PSECURITY_DESCRIPTOR};
+    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+    use windows_sys::Win32::Foundation::LocalFree;
+
+    fn create_pipe(name: &str, first: bool) -> io::Result<NamedPipeServer> {
+        // The ACL grants access only to the current account SID. Every new
+        // instance uses the same explicit protected DACL, not the token default.
+        let sid = super::ipc_identity::current_user_sid()?;
+        let sddl: Vec<u16> = format!("D:P(A;;GA;;;{sid})").encode_utf16().chain([0]).collect();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut descriptor, std::ptr::null_mut()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        let result = unsafe {
+            ServerOptions::new()
+                .first_pipe_instance(first)
+                .reject_remote_clients(true)
+                .create_with_security_attributes_raw(name, (&mut attributes as *mut SECURITY_ATTRIBUTES).cast())
+        };
+        unsafe { LocalFree(descriptor); }
+        result
+    }
 
     /// A listener that accepts connections on a Windows named pipe.
     ///
@@ -42,10 +74,7 @@ pub mod named_pipe {
         /// `first_pipe_instance(true)` ensures we fail fast if another daemon
         /// already owns this pipe.
         pub fn bind(pipe_name: &str) -> io::Result<Self> {
-            let server = ServerOptions::new()
-                .first_pipe_instance(true)
-                .reject_remote_clients(true)
-                .create(pipe_name)?;
+            let server = create_pipe(pipe_name, true)?;
             Ok(Self {
                 pipe_name: pipe_name.to_string(),
                 current: server,
@@ -56,10 +85,7 @@ pub mod named_pipe {
         async fn accept_client(&mut self) -> io::Result<NamedPipeServer> {
             // Wait for a client on the current instance.
             if let Err(error) = self.current.connect().await {
-                if let Ok(replacement) = ServerOptions::new()
-                    .reject_remote_clients(true)
-                    .create(&self.pipe_name)
-                {
+                if let Ok(replacement) = create_pipe(&self.pipe_name, false) {
                     self.current = replacement;
                 } else if let Err(reset_error) = self.current.disconnect() {
                     tracing::warn!(%reset_error, "Cannot reset named pipe");
@@ -67,10 +93,7 @@ pub mod named_pipe {
                 return Err(error);
             }
             // Reserve the next listener before handing off the connected pipe.
-            let new_server = match ServerOptions::new()
-                .reject_remote_clients(true)
-                .create(&self.pipe_name)
-            {
+            let new_server = match create_pipe(&self.pipe_name, false) {
                 Ok(server) => server,
                 Err(error) => {
                     if let Err(disconnect_error) = self.current.disconnect() {
@@ -120,8 +143,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn test_pipe_name_format() {
-        assert!(super::PIPE_NAME.starts_with(r"\\.\pipe\"));
-        assert!(super::PIPE_NAME.len() > r"\\.\pipe\".len());
+        let name = super::pipe_name().unwrap();
+        assert!(name.starts_with(r"\\.\pipe\homerun-daemon-S-"));
+        assert_eq!(name, super::pipe_name().unwrap());
     }
 
     #[cfg(windows)]
