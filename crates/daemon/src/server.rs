@@ -31,6 +31,7 @@ pub struct AppState {
     pub notifications: Arc<NotificationManager>,
     pub daemon_logs: DaemonLogState,
     pub scan_state: crate::api::scanner::ScanState,
+    pub(crate) service: api_service::ServiceController,
     pub daemon_start_time: std::time::Instant,
     pub daemon_pid: u32,
     pub shutdown: tokio_util::sync::CancellationToken,
@@ -56,6 +57,7 @@ impl AppState {
             notifications,
             daemon_logs,
             scan_state: crate::api::scanner::ScanState::new(),
+            service: api_service::ServiceController::default(),
             daemon_start_time: std::time::Instant::now(),
             daemon_pid: std::process::id(),
             shutdown: tokio_util::sync::CancellationToken::new(),
@@ -84,6 +86,7 @@ impl AppState {
         let daemon_logs = DaemonLogState::new(&config.log_dir());
         let mut state = Self::new(config, daemon_logs);
         state.runner_manager.retain_test_directory(directory);
+        state.service = api_service::ServiceController::test_default();
         state
     }
 
