@@ -40,3 +40,8 @@ Closes #
 - [ ] Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/)
 - [ ] New code has tests (or explain why not needed)
 - [ ] Documentation updated if behavior changed
+- [ ] Comments accurately explain the implementation; no comment is used to justify a removable workaround or a false guarantee
+- [ ] Expected errors are handled narrowly; unexpected errors remain observable
+- [ ] Failure, cancellation, timeout, persistence and recovery paths are tested where relevant
+- [ ] No unnecessary polling, blocking UI/async calls, unchecked success or weakened tests/checks
+- [ ] Any remaining debt has an issue and explicit exit condition, following [AGENTS.md](../AGENTS.md)

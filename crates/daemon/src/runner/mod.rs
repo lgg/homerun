@@ -592,7 +592,7 @@ impl RunnerManager {
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let json = std::fs::read_to_string(&path)?;
+        let json = tokio::fs::read_to_string(&path).await?;
         let persisted: Vec<PersistedRunner> = serde_json::from_str(&json)?;
         let mut need_restart = Vec::new();
         let mut desired_running = HashSet::new();
@@ -647,7 +647,7 @@ impl RunnerManager {
         *self.desired_running.write().await = desired_running;
 
         // Load job history from disk
-        match history::load_all(&self.config.history_dir()) {
+        match history::load_all_async(&self.config.history_dir()).await {
             Ok(mut hist) => {
                 // Backfill job_number for entries created before the field existed
                 for (runner_id, entries) in hist.iter_mut() {

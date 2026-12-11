@@ -9,6 +9,19 @@ This file is auto-generated from [Conventional Commits](https://www.conventional
 
 ---
 
+## [0.12.6](https://github.com/lgg/homerun/compare/v0.12.5...v0.12.6) (2026-12-11)
+
+### Reliability and code quality
+
+* Keep supervising containers when stopping, waiting or removing them fails; distinguish missing containers from confirmed successful deregistration.
+* Use a shared same-filesystem replacement for persisted state, preferences, credentials and history; move runtime state/history writes and service commands off async worker threads.
+* Shut down the TUI cooperatively instead of forcing process exit; report input failures and back off Windows IPC retries.
+* Propagate GitHub API and workflow parsing errors, use a real YAML parser, and report partial discovery failures.
+* Preserve job completion information across consecutive jobs, summarize missed polling snapshots and remove the ignored notification icon argument.
+* Retry unavailable step logs and event subscriptions, display history/log/status errors, and avoid treating failed status requests as completed jobs.
+* Validate scan stream identity and completion, preserve UTF-8 across chunks, and surface interrupted streams.
+* Enforce TypeScript checks and document root-cause repair, failure-path testing and comment review rules for all contributors and coding agents.
+
 ## [0.12.5](https://github.com/lgg/homerun/compare/v0.12.4...v0.12.5) (2026-12-11)
 
 ### Build and distribution

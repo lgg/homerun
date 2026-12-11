@@ -55,6 +55,13 @@ pub async fn save_async(
         .context("history persistence task failed")?
 }
 
+pub async fn load_all_async(history_dir: &Path) -> Result<HashMap<String, Vec<JobHistoryEntry>>> {
+    let history_dir = history_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || load_all(&history_dir))
+        .await
+        .context("history loading task failed")?
+}
+
 /// Delete a runner's history file.
 pub fn delete(history_dir: &Path, runner_id: &str) -> Result<()> {
     let path = history_dir.join(format!("{}.json", runner_id));

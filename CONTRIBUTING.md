@@ -8,6 +8,7 @@ Thank you for your interest in contributing! This document explains how to get t
 - [Running the Components](#running-the-components)
 - [Running Tests](#running-tests)
 - [Code Style](#code-style)
+- [Reliability and Comment Review](#reliability-and-comment-review)
 - [PR Process](#pr-process)
 
 ---
@@ -19,13 +20,13 @@ Thank you for your interest in contributing! This document explains how to get t
 | Tool                     | Version        | Install                                                 |
 | ------------------------ | -------------- | ------------------------------------------------------- |
 | Rust                     | stable (1.75+) | `curl https://sh.rustup.rs -sSf \| sh`                  |
-| Node.js                  | 20+            | [nodejs.org](https://nodejs.org) or `brew install node` |
+| Node.js                  | 24             | [nodejs.org](https://nodejs.org) or `brew install node` |
 | Xcode Command Line Tools | latest         | `xcode-select --install`                                |
 
 ### Clone and install
 
 ```sh
-git clone https://github.com/aGallea/homerun.git
+git clone https://github.com/lgg/homerun.git
 cd homerun
 
 # Install Rust toolchain (reads rust-toolchain.toml if present)
@@ -168,6 +169,16 @@ An `.editorconfig` is provided at the repo root. Most editors pick this up autom
 
 ---
 
+## Reliability and Comment Review
+
+Follow [AGENTS.md](AGENTS.md) for all contributions, whether written by people or coding agents.
+
+A useful comment explains an invariant or an external constraint. It must not be used to rationalize silent errors, false success, stale state, blocking operations, or a workaround that could be removed. Review the code and the tests around any such comment. Use structured errors, explicit cancellation, bounded retries and regression tests that exercise the failure path.
+
+If a limitation genuinely cannot be resolved within the change, document its scope and track it as technical debt with an explicit exit condition. Do not weaken the quality gates or change tests to accept defective behavior.
+
+---
+
 ## PR Process
 
 ### Conventional Commits
@@ -215,13 +226,13 @@ Conventional commits power the auto-generated CHANGELOG and semantic versioning.
    cd apps/desktop && npx tsc --noEmit && npm run build
    ```
 
-5. Push and open a PR against `main`. Fill in the PR template.
+5. Push and open a PR against `master`. Fill in the PR template.
 
 6. A maintainer will review. Address feedback and the PR will be merged once approved.
 
 ### Good First Issues
 
-Issues labeled [`good first issue`](https://github.com/aGallea/homerun/issues?q=label%3A%22good+first+issue%22) are a great place to start.
+Issues labeled [`good first issue`](https://github.com/lgg/homerun/issues?q=label%3A%22good+first+issue%22) are a great place to start.
 
 ---
 

@@ -1,6 +1,6 @@
 {
   "productName": "HomeRun",
-  "version": "0.12.5",
+  "version": "0.12.6",
   "identifier": "com.homerun.app",
   "build": {
     "frontendDist": "../dist",

@@ -1,0 +1,38 @@
+# HomeRun engineering rules
+
+These rules apply to every change, including AI-generated code, tests, scripts, CI and documentation.
+
+## Fix causes, not symptoms
+
+- Prefer a simple, maintainable implementation using established platform and library APIs.
+- Verify platform/API claims against primary documentation and the pinned dependency version before adding a workaround.
+- Never use a comment to justify a defect, incorrect state, missing error handling, unnecessary complexity, or an unverified assumption.
+- Comments explain non-obvious invariants, trade-offs, safety requirements and why a decision is necessary. Remove redundant narration after simplifying the code, not useful explanations.
+- Compatibility exceptions must specify the supported version or real constraint, be narrowly scoped, and have a regression test. Record unresolved debt in an issue with an exit condition; do not pretend it is fixed.
+
+## Errors and state
+
+- An operation reports success only after its required effect is confirmed. Unknown, unavailable, partial and failed are distinct from empty, offline, stopped and successful.
+- Handle expected idempotent errors by type or status. Do not blanket-ignore failures with empty catches, `Err(_)`, `let _ =`, `unwrap_or_default()`, or `|| true`.
+- Cleanup after an already committed operation may be best-effort only if failures are observable and cannot hide failure of the required operation.
+- Retain the last valid data with a visible stale/error state rather than silently presenting fabricated or empty results.
+- Use typed errors and explicit state transitions instead of parsing arbitrary error strings where a structured contract is available.
+
+## Concurrency, persistence and resource use
+
+- Do not hold shared locks across network calls, waits, or unrelated work. Keep necessary transaction ordering explicit.
+- Move blocking filesystem, process and platform operations off async/UI workers. Bound retries, use backoff and cancellation, and avoid overlapping polling or unbounded background tasks.
+- Stop and join owned work cooperatively. Never use a forced process exit merely to hide a stuck task.
+- Persist changes with a shared safe replacement mechanism, preserve the previous valid state on pre-commit failure, and test interrupted/failing operations.
+- Do not report a stopped runner until its exit or absence is confirmed. Keep supervision when termination is uncertain.
+
+## Tests and releases
+
+- Reproduce a defect with a regression test, including negative paths, before calling it fixed. Test behavior, not comments.
+- Never edit a test to accept incorrect behavior just to obtain a green CI result. Never suppress checks, warnings, or failures to ship.
+- Review all changed comments together with the surrounding implementation, and check nearby call sites and tests.
+- Complete the code and tests before running the final CI; use standard GitHub-hosted runners for this public repository.
+- Keep all version manifests and lockfiles synchronized. Publish only after required quality gates and every release artifact pass.
+- Report actual validation results and unresolved blockers; never claim an unverified release or exhaustive audit.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and the pull request checklist.
