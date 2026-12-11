@@ -26,9 +26,6 @@ fn temporary_path(path: &Path) -> Result<PathBuf> {
 /// Write and sync a unique sibling file before replacing the destination with
 /// the platform's same-filesystem rename operation.
 pub fn atomic_write(path: &Path, contents: &[u8], unix_mode: Option<u32>) -> Result<()> {
-    #[cfg(windows)]
-    let _ = unix_mode;
-
     let parent = path
         .parent()
         .context("Persistence path has no parent directory")?;
@@ -36,6 +33,20 @@ pub fn atomic_write(path: &Path, contents: &[u8], unix_mode: Option<u32>) -> Res
         .with_context(|| format!("Failed to create {}", parent.display()))?;
 
     let temp = temporary_path(path)?;
+    write_via_temporary(path, contents, unix_mode, &temp)
+}
+
+fn write_via_temporary(
+    path: &Path,
+    contents: &[u8],
+    unix_mode: Option<u32>,
+    temp: &Path,
+) -> Result<()> {
+    #[cfg(windows)]
+    let _ = unix_mode;
+    #[cfg(unix)]
+    let parent = path.parent().context("Persistence path has no parent directory")?;
+    let mut created = false;
     let result = (|| -> Result<()> {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -46,15 +57,16 @@ pub fn atomic_write(path: &Path, contents: &[u8], unix_mode: Option<u32>) -> Res
         }
 
         let mut file = options
-            .open(&temp)
+            .open(temp)
             .with_context(|| format!("Failed to create {}", temp.display()))?;
+        created = true;
         file.write_all(contents)
             .with_context(|| format!("Failed to write {}", temp.display()))?;
         file.sync_all()
             .with_context(|| format!("Failed to sync {}", temp.display()))?;
         drop(file);
 
-        std::fs::rename(&temp, path)
+        std::fs::rename(temp, path)
             .with_context(|| format!("Failed to replace {}", path.display()))?;
 
         // The replacement is already committed. A directory sync failure
@@ -66,8 +78,12 @@ pub fn atomic_write(path: &Path, contents: &[u8], unix_mode: Option<u32>) -> Res
         Ok(())
     })();
 
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
+    if result.is_err() && created {
+        if let Err(error) = std::fs::remove_file(temp) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(path = %temp.display(), %error, "Cannot remove failed state-write temporary file");
+            }
+        }
     }
     result
 }
@@ -75,6 +91,19 @@ pub fn atomic_write(path: &Path, contents: &[u8], unix_mode: Option<u32>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_exclusive_create_does_not_remove_unowned_temp_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state");
+        let temp = directory.path().join("occupied.tmp");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::write(&temp, b"other writer").unwrap();
+
+        assert!(write_via_temporary(&path, b"new", Some(0o600), &temp).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert_eq!(std::fs::read(&temp).unwrap(), b"other writer");
+    }
 
     #[test]
     fn atomic_write_creates_new_file() {
