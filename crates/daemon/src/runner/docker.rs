@@ -35,12 +35,12 @@ const WORKSPACE: &str = "/workspace";
 /// Bootstrap script run inside the container. Values are threaded in via
 /// environment variables (not interpolated into this string) so untrusted
 /// runner names/labels can never affect what the shell executes.
-const BOOTSTRAP_SCRIPT: &str = r#"set -e
+const CONFIGURE_SCRIPT: &str = r#"set -e
 cd /workspace
 rm -f .runner .runner_migrated .credentials .credentials_rsaparams
 ./config.sh --url "$HOMERUN_RUNNER_URL" --token "$HOMERUN_RUNNER_TOKEN" --name "$HOMERUN_RUNNER_NAME" --labels "$HOMERUN_RUNNER_LABELS" --unattended --replace
-exec ./run.sh
 "#;
+const RUN_SCRIPT: &str = "cd /workspace && exec ./run.sh";
 
 /// A running (or exited) container-backed runner process.
 pub struct ContainerProcess {
@@ -81,32 +81,33 @@ pub async fn configure_and_start_container(
     labels: &[String],
     extra_env: &[(String, String)],
 ) -> Result<ContainerProcess> {
+    validate_extra_env(extra_env)?;
     let labels_str = labels.join(",");
-    let mut env = vec![
-        // The GitHub runner's config.sh/run.sh refuse to run as root unless
-        // this is set. Container images very commonly run as root (the
-        // first-party base image does), and root inside a container is the
-        // norm — the runner's guard is meant for host installs. Set it first
-        // so a user can still override via `extra_env` if their image runs as
-        // a non-root user and they'd rather keep the guard active.
+    let helper_env = vec![
         "RUNNER_ALLOW_RUNASROOT=1".to_string(),
         format!("HOMERUN_RUNNER_URL={url}"),
         format!("HOMERUN_RUNNER_TOKEN={token}"),
         format!("HOMERUN_RUNNER_NAME={name}"),
         format!("HOMERUN_RUNNER_LABELS={labels_str}"),
     ];
-    env.extend(extra_env.iter().map(|(k, v)| format!("{k}={v}")));
-
+    let helper_id = create_and_start(
+        docker, work_dir, image, &format!("homerun-configure-{name}"),
+        helper_env, vec![CONFIGURE_SCRIPT.to_string()],
+    ).await.context("Failed to start runner registration helper")?;
+    let result = finish_helper(docker, &helper_id, "registration").await;
+    result?;
+    // The registration credential is not passed to the long-lived container.
+    let env = runtime_env(extra_env);
     let container_id = create_and_start(
-        docker,
-        work_dir,
-        image,
-        &format!("homerun-runner-{name}"),
-        env,
-        vec![BOOTSTRAP_SCRIPT.to_string()],
-    )
-    .await
-    .with_context(|| format!("Failed to create/start container for runner '{name}'"))?;
+        docker, work_dir, image, &format!("homerun-runner-{name}"),
+        env, vec![RUN_SCRIPT.to_string()],
+    ).await.with_context(|| format!("Failed to create/start container for runner '{name}'"))?;
+    if let Err(error) = wait_until_listening(docker, &container_id).await {
+        if let Err(cleanup) = remove_container(docker, &container_id).await {
+            anyhow::bail!("Runner did not become ready: {error:#}; container cleanup failed: {cleanup:#}");
+        }
+        return Err(error);
+    }
 
     let (stdout, stderr) = spawn_log_demux(docker.clone(), container_id.clone());
 
@@ -115,6 +116,72 @@ pub async fn configure_and_start_container(
         stdout: Box::pin(stdout),
         stderr: Box::pin(stderr),
     })
+}
+
+pub(super) fn validate_extra_env(extra_env: &[(String, String)]) -> Result<()> {
+    let mut keys = std::collections::HashSet::new();
+    for (key, value) in extra_env {
+        if key.is_empty() || !key.bytes().enumerate().all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())) || value.contains('\0') {
+            anyhow::bail!("Invalid runner environment variable");
+        }
+        let normalized = key.to_ascii_uppercase();
+        if normalized.starts_with("HOMERUN_") || normalized == "RUNNER_ALLOW_RUNASROOT" || !keys.insert(normalized) {
+            anyhow::bail!("Reserved or duplicate runner environment variable: {key}");
+        }
+    }
+    Ok(())
+}
+
+fn runtime_env(extra_env: &[(String, String)]) -> Vec<String> {
+    let mut env = vec!["RUNNER_ALLOW_RUNASROOT=1".to_string()];
+    env.extend(extra_env.iter().map(|(key, value)| format!("{key}={value}")));
+    env
+}
+
+async fn finish_helper(docker: &Docker, id: &str, operation: &str) -> Result<()> {
+    let waited = tokio::time::timeout(Duration::from_secs(120), wait_container(docker, id)).await;
+    let cleanup = remove_container(docker, id).await;
+    if let Err(error) = cleanup {
+        anyhow::bail!("Cannot remove {operation} helper container: {error:#}");
+    }
+    let code = waited.context("Runner configuration helper timed out")??
+        .context("Helper disappeared without a confirmed exit code")?;
+    if code != 0 {
+        anyhow::bail!("Runner {operation} helper exited with code {code}");
+    }
+    Ok(())
+}
+
+fn listening_line(line: &str) -> bool {
+    let line = line.trim();
+    line == "Listening for Jobs" || line.ends_with("Z: Listening for Jobs")
+}
+
+async fn wait_until_listening(docker: &Docker, id: &str) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let options = LogsOptionsBuilder::new().follow(true).stdout(true).stderr(true).build();
+        let mut stream = docker.logs(id, Some(options));
+        let mut pending = Vec::new();
+        let mut overflow = false;
+        while let Some(frame) = stream.next().await {
+            if let LogOutput::StdOut { message } = frame? {
+                for byte in message {
+                    if byte == b'\n' {
+                        if !overflow && std::str::from_utf8(&pending).is_ok_and(listening_line) {
+                            return Ok(());
+                        }
+                        pending.clear();
+                        overflow = false;
+                    } else if pending.len() < 4096 {
+                        pending.push(byte);
+                    } else {
+                        overflow = true;
+                    }
+                }
+            }
+        }
+        anyhow::bail!("Container log stream ended before runner readiness was confirmed")
+    }).await.context("Timed out waiting for runner to listen for jobs")?
 }
 
 async fn stop_named_container(docker: &Docker, name: &str, work_dir: &Path) -> Result<()> {
@@ -139,6 +206,7 @@ async fn stop_named_container(docker: &Docker, name: &str, work_dir: &Path) -> R
 }
 
 pub async fn stop_existing_runner(docker: &Docker, name: &str, work_dir: &Path) -> Result<()> {
+    stop_named_container(docker, &format!("homerun-configure-{name}"), work_dir).await?;
     stop_named_container(docker, &format!("homerun-runner-{name}"), work_dir).await
 }
 
@@ -190,16 +258,7 @@ pub async fn deregister(docker: &Docker, work_dir: &Path, image: &str, token: &s
     let container_id = create_and_start(docker, work_dir, image, &name, env, cmd)
         .await
         .context("Failed to start runner deregistration container")?;
-    let wait_result = wait_container(docker, &container_id).await;
-    let cleanup_result = remove_container(docker, &container_id).await;
-    let exit_code = wait_result
-        .context("Failed while waiting for runner deregistration")?
-        .context("Deregistration container disappeared before confirming its exit code")?;
-    cleanup_result?;
-    if exit_code != 0 {
-        anyhow::bail!("Runner deregistration container exited with code {exit_code}");
-    }
-    Ok(())
+    finish_helper(docker, &container_id, "deregistration").await
 }
 
 /// Pulls `image` if needed, creates a container bind-mounting `work_dir` at
@@ -497,6 +556,24 @@ mod tests {
         let docker = broken_docker_client();
         let result = stop_container(&docker, "nonexistent-container", Duration::from_secs(1)).await;
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn registration_credential_is_never_in_runtime_environment() {
+        let env = runtime_env(&[("EXAMPLE".into(), "value".into())]);
+        assert_eq!(env, vec!["RUNNER_ALLOW_RUNASROOT=1", "EXAMPLE=value"]);
+        for key in ["HOMERUN_RUNNER_TOKEN", "homerun_runner_url", "RUNNER_ALLOW_RUNASROOT", "bad=key"] {
+            assert!(validate_extra_env(&[(key.into(), "synthetic".into())]).is_err());
+        }
+        assert!(validate_extra_env(&[("EXAMPLE".into(), "1".into()), ("example".into(), "2".into())]).is_err());
+    }
+
+    #[test]
+    fn listening_readiness_requires_a_complete_runner_message() {
+        assert!(listening_line("2026-03-23 07:54:51Z: Listening for Jobs"));
+        assert!(listening_line("Listening for Jobs"));
+        assert!(!listening_line("Not Listening for Jobs"));
+        assert!(!listening_line("Listening for Jobs failed"));
     }
 
     #[test]

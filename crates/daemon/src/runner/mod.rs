@@ -1237,7 +1237,7 @@ impl RunnerManager {
                 Some(config) if config.image.trim().is_empty() => {
                     bail!("Container mode requires a non-empty container image")
                 }
-                _ => {}
+                Some(config) => docker::validate_extra_env(&config.extra_env)?,
             }
 
             if let Some(name) = name {

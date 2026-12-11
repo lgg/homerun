@@ -69,7 +69,7 @@ Not yet configurable (planned, see [roadmap](../README.md#roadmap)): per-runner 
 
 ## How it works
 
-A container runner uses the same registration/lifecycle flow as a native runner — the daemon still gets a registration token from GitHub, still runs `config.sh` then `run.sh`, and still streams logs and job events the same way. The only thing that changes is _where_ those scripts execute.
+A container runner obtains a registration token and runs `config.sh` in a bounded, short-lived helper container. After successful configuration and helper removal, HomeRun starts the long-lived container without the registration token and waits for the runner's listening message. Docker engine administrators can inspect the helper while it exists. `extra_env` is currently ordinary configuration, not a secret store: do not place secrets there. `HOMERUN_*` and `RUNNER_ALLOW_RUNASROOT` names are reserved.
 
 The runner binary itself is **never baked into the image**. HomeRun downloads the Linux build of the [official runner](https://github.com/actions/runner) once (cached alongside the native runner cache), copies it into the runner's own work directory, and bind-mounts that directory into the container at `/workspace`. This means:
 
