@@ -2816,15 +2816,13 @@ impl RunnerManager {
                                     {
                                         tracing::warn!(%runner_id, %error, "Graceful termination failed");
                                     }
-                                    if let Ok(status) = tokio::time::timeout(
+                                    if let Ok(Ok(status)) = tokio::time::timeout(
                                         std::time::Duration::from_secs(5),
                                         child.wait(),
                                     )
                                     .await
                                     {
-                                        if let Ok(status) = status {
-                                            break format!("{status}");
-                                        }
+                                        break format!("{status}");
                                     }
                                     if let Err(error) =
                                         crate::platform::process::signal_process_group(
