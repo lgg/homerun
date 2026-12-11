@@ -4,6 +4,14 @@ use crate::metrics::RunnerMetrics;
 use crate::runner::docker;
 use crate::server::AppState;
 
+fn metrics_unavailable(error: impl std::fmt::Display) -> (StatusCode, String) {
+    tracing::warn!(%error, "Cannot collect complete container metrics");
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        format!("Container metrics unavailable: {error}"),
+    )
+}
+
 pub async fn get_metrics(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
@@ -41,36 +49,34 @@ pub async fn get_metrics(
         ));
     };
 
-    // Container-backed runners aren't in the sysinfo process tree — fetch
-    // their usage from the Docker stats API instead.
     if !container_runners.is_empty() {
-        if let Ok(dc) = docker::connect() {
-            // Each container_stats is an await round-trip to the Docker daemon;
-            // fetch them concurrently so the endpoint's latency doesn't grow
-            // linearly with the number of container runners. (The Docker handle
-            // is cheap to clone — it's an Arc internally.)
-            let stats_futures = container_runners
-                .into_iter()
-                .map(|(runner_id, container_id)| {
-                    let dc = dc.clone();
-                    async move {
-                        tokio::time::timeout(
-                            std::time::Duration::from_secs(3),
-                            docker::container_stats(&dc, &container_id),
-                        )
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .map(|stats| RunnerMetrics {
-                            runner_id,
-                            cpu_percent: stats.cpu_percent,
-                            memory_bytes: stats.memory_bytes,
-                        })
-                    }
-                });
-            let results = futures::future::join_all(stats_futures).await;
-            runner_metrics.extend(results.into_iter().flatten());
-        }
+        let dc = docker::connect().map_err(metrics_unavailable)?;
+        let stats_futures = container_runners
+            .into_iter()
+            .map(|(runner_id, container_id)| {
+                let dc = dc.clone();
+                async move {
+                    let stats = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        docker::container_stats(&dc, &container_id),
+                    )
+                    .await
+                    .map_err(metrics_unavailable)?
+                    .map_err(metrics_unavailable)?;
+                    Ok::<_, (StatusCode, String)>(RunnerMetrics {
+                        runner_id,
+                        cpu_percent: stats.cpu_percent,
+                        memory_bytes: stats.memory_bytes,
+                    })
+                }
+            });
+        // A partial collection must not replace the last complete snapshot.
+        use futures::{StreamExt, TryStreamExt};
+        let stats: Vec<RunnerMetrics> = futures::stream::iter(stats_futures)
+            .buffer_unordered(8)
+            .try_collect()
+            .await?;
+        runner_metrics.extend(stats);
     }
 
     let snapshot =
@@ -85,6 +91,13 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
+
+    #[test]
+    fn collection_failure_is_not_reported_as_empty_success() {
+        let (status, message) = super::metrics_unavailable("Docker stats timed out");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(message.contains("Docker stats timed out"));
+    }
 
     #[tokio::test]
     async fn test_get_metrics_returns_ok() {
