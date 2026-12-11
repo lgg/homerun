@@ -1,7 +1,5 @@
 use futures::{stream::SplitStream, StreamExt};
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
-use std::path::Path;
 use std::path::PathBuf;
 use tokio_tungstenite::WebSocketStream;
 
@@ -454,20 +452,15 @@ impl DaemonClient {
     pub fn socket_exists(&self) -> bool {
         #[cfg(unix)]
         {
-            self.socket_path.exists()
+            self.socket_path.try_exists().unwrap_or(true)
         }
         #[cfg(windows)]
         {
-            tokio::net::windows::named_pipe::ClientOptions::new()
-                .open(&self.pipe_name)
-                .is_ok()
+            match tokio::net::windows::named_pipe::ClientOptions::new().open(&self.pipe_name) {
+                Ok(_) => true,
+                Err(error) => !matches!(error.raw_os_error(), Some(2 | 3)),
+            }
         }
-    }
-
-    /// Return the socket path.
-    #[cfg(unix)]
-    pub fn socket_path(&self) -> &Path {
-        &self.socket_path
     }
 
     /// Create a new client with the same connection parameters.
@@ -531,8 +524,8 @@ impl DaemonClient {
         path: &str,
         body: Option<String>,
     ) -> Result<String, String> {
-        // Bound read-only requests without cancelling lifecycle mutations
-        // whose outcome might otherwise become ambiguous to the user.
+        // A timed-out mutation may have been accepted by the daemon.
+        // Never retry it automatically: reconcile state with a subsequent read.
         let read = async {
             let response = self.send_request(method, path, body).await?;
             let status = response.status();
@@ -543,13 +536,18 @@ impl DaemonClient {
                 .map_err(|e| format!("Failed to read response body: {e}"))?;
             Ok::<_, String>((status, collected))
         };
-        let (status, collected) = if method == "GET" {
-            tokio::time::timeout(std::time::Duration::from_secs(15), read)
+        let read_only = method == "GET" || path.ends_with("/run-status");
+        let seconds = if read_only { 15 } else { 360 };
+        let (status, collected) =
+            tokio::time::timeout(std::time::Duration::from_secs(seconds), read)
                 .await
-                .map_err(|_| format!("Daemon request timed out: {path}"))??
-        } else {
-            read.await?
-        };
+                .map_err(|_| {
+                    if read_only {
+                        format!("Daemon request timed out: {path}")
+                    } else {
+                        format!("Daemon request timed out: {path}; outcome unknown, refresh state before retrying")
+                    }
+                })??;
         let text = String::from_utf8_lossy(&collected.to_bytes()).to_string();
 
         if !status.is_success() && status.as_u16() != 204 {
@@ -569,7 +567,12 @@ impl DaemonClient {
     where
         F: FnMut(String) + Send,
     {
-        let response = self.send_request("POST", path, Some(body)).await?;
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            self.send_request("POST", path, Some(body)),
+        )
+        .await
+        .map_err(|_| "Timed out waiting for scan response headers".to_string())??;
         let status = response.status();
         if !status.is_success() {
             let collected = tokio::time::timeout(
@@ -934,8 +937,7 @@ impl DaemonClient {
     /// Returns the number of active runners being stopped during shutdown.
     pub async fn shutdown(&self) -> Result<usize, String> {
         let body = self.request("POST", "/daemon/shutdown", None).await?;
-        let json: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
-        Ok(json["active_runners"].as_u64().unwrap_or(0) as usize)
+        parse_shutdown_response(&body)
     }
 
     pub async fn get_scan_results(&self) -> Result<Option<ScanResults>, String> {
@@ -1023,5 +1025,27 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.contains("Cannot determine home directory"));
+    }
+}
+
+fn parse_shutdown_response(body: &str) -> Result<usize, String> {
+    let json: serde_json::Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
+    let count = json["active_runners"]
+        .as_u64()
+        .ok_or_else(|| "Invalid shutdown response: missing active_runners".to_string())?;
+    usize::try_from(count).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn shutdown_requires_confirmed_active_runner_count() {
+    assert_eq!(parse_shutdown_response(r#"{"active_runners":0}"#).unwrap(), 0);
+    for invalid in [
+        "{}",
+        "not json",
+        r#"{"active_runners":-1}"#,
+        r#"{"active_runners":"0"}"#,
+    ] {
+        assert!(parse_shutdown_response(invalid).is_err());
     }
 }

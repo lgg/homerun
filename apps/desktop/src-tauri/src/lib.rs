@@ -139,21 +139,9 @@ pub fn run() {
             let handle = app.handle().clone();
             let client = sidecar_client.clone_connection();
             tauri::async_runtime::spawn(async move {
-                if client.health().await.is_ok() {
-                    return;
-                }
-
-                use tauri_plugin_shell::ShellExt;
-                let sidecar = match handle.shell().sidecar("homerund") {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("Failed to find homerund sidecar: {e}");
-                        return;
-                    }
-                };
-                match sidecar.spawn() {
-                    Ok(_) => eprintln!("Daemon sidecar spawned"),
-                    Err(e) => eprintln!("Failed to spawn daemon: {e}"),
+                let _lifecycle = commands::DAEMON_LIFECYCLE.lock().await;
+                if let Err(error) = commands::do_start_daemon(handle, client).await {
+                    eprintln!("Daemon startup: {error}");
                 }
             });
 

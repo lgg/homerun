@@ -15,39 +15,24 @@ enum ShutdownErrorDisposition {
     Fatal,
 }
 
-fn classify_shutdown_error(message: &str, daemon_healthy: bool) -> ShutdownErrorDisposition {
+fn classify_shutdown_error(message: &str, endpoint_present: bool) -> ShutdownErrorDisposition {
     if message.contains("launchd")
         || message.contains("Uninstall the service")
         || message.contains("auto-start service")
         || message.contains("system service")
     {
         ShutdownErrorDisposition::ServiceManaged
-    } else if daemon_healthy {
+    } else if endpoint_present {
         ShutdownErrorDisposition::Fatal
     } else {
         ShutdownErrorDisposition::AlreadyStopped
     }
 }
 
-async fn daemon_is_healthy(client: &crate::client::DaemonClient) -> bool {
-    matches!(
-        tokio::time::timeout(std::time::Duration::from_secs(2), client.health()).await,
-        Ok(Ok(_))
-    )
-}
+// Serialize lifecycle commands from all desktop windows, including startup.
+pub(crate) static DAEMON_LIFECYCLE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn remove_stale_socket(client: &crate::client::DaemonClient) {
-    #[cfg(unix)]
-    {
-        let _ = std::fs::remove_file(client.socket_path());
-    }
-    #[cfg(windows)]
-    {
-        let _ = client;
-    }
-}
-
-async fn do_start_daemon(
+pub(crate) async fn do_start_daemon(
     app_handle: tauri::AppHandle,
     client: crate::client::DaemonClient,
 ) -> Result<bool, String> {
@@ -59,7 +44,7 @@ async fn do_start_daemon(
         if matches!(check, Ok(Ok(_))) {
             return Err("Daemon is already running".to_string());
         }
-        remove_stale_socket(&client);
+        // Only the daemon holding the instance lock may remove stale IPC.
     }
 
     let sidecar = app_handle
@@ -73,7 +58,10 @@ async fn do_start_daemon(
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        if client.health().await.is_ok() {
+        if matches!(
+            tokio::time::timeout_at(deadline, client.health()).await,
+            Ok(Ok(_))
+        ) {
             return Ok(true);
         }
         if tokio::time::Instant::now() >= deadline {
@@ -82,7 +70,10 @@ async fn do_start_daemon(
                     .to_string(),
             );
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep_until(
+            deadline.min(tokio::time::Instant::now() + Duration::from_millis(200)),
+        )
+        .await;
     }
 }
 
@@ -91,6 +82,7 @@ pub async fn start_daemon(
     app_handle: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<bool, String> {
+    let _lifecycle = DAEMON_LIFECYCLE.lock().await;
     let client = state.client.lock().await.clone_connection();
     do_start_daemon(app_handle, client).await
 }
@@ -101,8 +93,7 @@ async fn do_stop_daemon(client: crate::client::DaemonClient) -> Result<bool, Str
         Ok(count) => count,
         Err(error) => {
             let message = error.to_string();
-            let healthy = daemon_is_healthy(&client).await;
-            match classify_shutdown_error(&message, healthy) {
+            match classify_shutdown_error(&message, client.socket_exists()) {
                 ShutdownErrorDisposition::ServiceManaged => {
                     let retry_client = client.clone_connection();
                     retry_client.uninstall_service().await.map_err(|error| {
@@ -112,11 +103,9 @@ async fn do_stop_daemon(client: crate::client::DaemonClient) -> Result<bool, Str
                         Ok(count) => count,
                         Err(retry_error) => {
                             let retry_message = retry_error.to_string();
-                            let retry_healthy = daemon_is_healthy(&retry_client).await;
-                            if classify_shutdown_error(&retry_message, retry_healthy)
+                            if classify_shutdown_error(&retry_message, retry_client.socket_exists())
                                 == ShutdownErrorDisposition::AlreadyStopped
                             {
-                                remove_stale_socket(&retry_client);
                                 return Ok(true);
                             }
                             return Err(format!(
@@ -125,10 +114,7 @@ async fn do_stop_daemon(client: crate::client::DaemonClient) -> Result<bool, Str
                         }
                     }
                 }
-                ShutdownErrorDisposition::AlreadyStopped => {
-                    remove_stale_socket(&client);
-                    return Ok(true);
-                }
+                ShutdownErrorDisposition::AlreadyStopped => return Ok(true),
                 ShutdownErrorDisposition::Fatal => {
                     return Err(format!("Failed to stop daemon: {message}"));
                 }
@@ -143,11 +129,7 @@ async fn do_stop_daemon(client: crate::client::DaemonClient) -> Result<bool, Str
             return Ok(true);
         }
         if tokio::time::Instant::now() >= deadline {
-            if daemon_is_healthy(&client).await {
-                return Err("Daemon did not shut down in time and is still responding".to_string());
-            }
-            remove_stale_socket(&client);
-            return Ok(true);
+            return Err("Daemon shutdown could not be confirmed before the deadline".to_string());
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
@@ -155,6 +137,7 @@ async fn do_stop_daemon(client: crate::client::DaemonClient) -> Result<bool, Str
 
 #[tauri::command]
 pub async fn stop_daemon(state: State<'_, AppState>) -> Result<bool, String> {
+    let _lifecycle = DAEMON_LIFECYCLE.lock().await;
     let client = state.client.lock().await.clone_connection();
     do_stop_daemon(client).await
 }
@@ -164,6 +147,7 @@ pub async fn restart_daemon(
     app_handle: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<bool, String> {
+    let _lifecycle = DAEMON_LIFECYCLE.lock().await;
     let client = state.client.lock().await.clone_connection();
     do_stop_daemon(client.clone_connection()).await?;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
