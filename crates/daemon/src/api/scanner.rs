@@ -320,6 +320,7 @@ pub async fn get_scan_results(
 
 #[cfg(test)]
 mod tests {
+    use super::{persist_scan_outcome, persistence, ScanOutcome, ScanResults, ScanState};
     use crate::server::{create_router, AppState};
     use axum::body::Body;
     use axum::http::{Request, StatusCode};

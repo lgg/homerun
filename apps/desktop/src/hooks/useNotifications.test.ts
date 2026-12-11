@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { renderHook } from "@testing-library/react";
+import { act, renderHook } from "@testing-library/react";
 import { useNotifications } from "./useNotifications";
 import { makeRunner } from "../test/factories";
 import type { Preferences, RunnerInfo } from "../api/types";
@@ -322,6 +322,25 @@ describe("useNotifications", () => {
 
     await new Promise((r) => setTimeout(r, 50));
     expect(mockInvoke).not.toHaveBeenCalled();
+  });
+
+  it("retries a transient notification failure and stops after success", async () => {
+    vi.useFakeTimers();
+    const consoleSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mockInvoke.mockRejectedValueOnce(new Error("unavailable")).mockResolvedValue(undefined);
+    const prefs = makePrefs();
+    const { rerender, unmount } = renderHook(({ runners, prefs }) => useNotifications(runners, prefs), {
+      initialProps: { runners: [makeRunner({ name: "r1", state: "offline" })], prefs },
+    });
+    try {
+      rerender({ runners: [makeRunner({ name: "r1", state: "online" })], prefs });
+      await act(async () => vi.advanceTimersByTimeAsync(3000));
+      expect(mockInvoke).toHaveBeenCalledTimes(2);
+    } finally {
+      unmount();
+      vi.useRealTimers();
+      consoleSpy.mockRestore();
+    }
   });
 
   it("handles notification send failure gracefully", async () => {

@@ -118,7 +118,7 @@ mod macos {
                 .status()
                 .context("Failed to run launchctl unload")?;
 
-            if !status.success() {
+            {
                 let loaded = std::process::Command::new("launchctl")
                     .arg("list")
                     .output()

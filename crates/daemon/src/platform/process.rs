@@ -23,109 +23,99 @@ pub fn config_script() -> String {
 
 // ── Process discovery ────────────────────────────────────────────────
 
-#[cfg(unix)]
-pub async fn find_runner_pids(dir_str: &str) -> Result<Vec<u32>> {
-    use std::process::Stdio;
-    use tokio::process::Command;
-
-    let output = Command::new("pgrep")
-        .args(["-f", dir_str])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await;
-
-    match output {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(|line| line.trim().parse::<u32>().map_err(Into::into))
-            .collect(),
-        Ok(out) if out.status.code() == Some(1) => Ok(Vec::new()),
-        Ok(out) => anyhow::bail!("Process discovery failed: {}", out.status),
-        Err(error) => Err(error.into()),
+fn same_path(left: &Path, right: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        left.to_string_lossy().eq_ignore_ascii_case(&right.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
     }
 }
 
-#[cfg(windows)]
-pub async fn find_runner_pids(dir_str: &str) -> Result<Vec<u32>> {
-    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+fn runner_binary_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "runner.listener" | "runner.listener.exe" | "runner.worker" | "runner.worker.exe"
+    )
+}
 
-    let dir_lower = dir_str.to_lowercase();
+fn matches_runner_script(arg: &std::ffi::OsStr, script: &Path) -> bool {
+    let arg = arg.to_string_lossy();
+    let candidate = Path::new(arg.trim_matches('"'));
+    if same_path(candidate, script) {
+        return true;
+    }
+    // cmd.exe may expose an entire /C command as one argument. Only accept
+    // a quoted or whitespace-delimited exact script path, not a path substring.
+    #[cfg(windows)]
+    {
+        let expected = script.to_string_lossy();
+        let lower = arg.to_ascii_lowercase();
+        let expected = expected.to_ascii_lowercase();
+        lower.match_indices(&expected).any(|(index, matched)| {
+            let before = lower[..index].chars().next_back();
+            let after = lower[index + matched.len()..].chars().next();
+            before.is_none_or(|c| c.is_whitespace() || c == '"')
+                && after.is_none_or(|c| c.is_whitespace() || c == '"')
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+async fn discover_runner_processes(runner_dir: &Path) -> Result<Vec<(u32, bool)>> {
+    let runner_dir = runner_dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let mut sys = System::new();
-        sys.refresh_processes_specifics(
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+        let script = runner_dir.join(run_script());
+        let mut system = System::new();
+        system.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
-            ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always),
+            ProcessRefreshKind::nothing()
+                .with_cmd(UpdateKind::Always)
+                .with_exe(UpdateKind::Always),
         );
-        sys.processes()
-            .iter()
-            .filter(|(_pid, proc)| {
-                proc.cmd()
-                    .iter()
-                    .any(|arg| arg.to_string_lossy().to_lowercase().contains(&dir_lower))
-            })
-            .map(|(pid, _)| pid.as_u32())
-            .collect()
+        let mut matches = Vec::new();
+        for (pid, process) in system.processes() {
+            if pid.as_u32() == std::process::id() {
+                continue;
+            }
+            let is_script = process.cmd().iter().any(|arg| matches_runner_script(arg, &script));
+            let is_runner = process.exe().is_some_and(|exe| {
+                exe.parent().is_some_and(|parent| {
+                    same_path(parent, &runner_dir) || same_path(parent, &runner_dir.join("bin"))
+                }) && exe.file_name().and_then(|name| name.to_str()).is_some_and(runner_binary_name)
+            });
+            if is_script || is_runner {
+                matches.push((pid.as_u32(), is_script));
+            }
+        }
+        // Prefer the root script to a worker when reattaching.
+        matches.sort_unstable_by_key(|(pid, script)| (!script, *pid));
+        matches
     })
     .await
     .context("Process discovery task failed")
 }
 
-#[cfg(unix)]
-pub async fn find_runner_pid(runner_dir: &Path) -> Result<Option<u32>> {
-    use std::process::Stdio;
-    use tokio::process::Command;
-
-    let dir_str = runner_dir.to_string_lossy();
-    let pattern = format!("{}/{}", dir_str, run_script());
-
-    let output = Command::new("pgrep")
-        .args(["-f", &pattern])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await?;
-
-    if output.status.code() == Some(1) {
-        return Ok(None);
-    }
-    if !output.status.success() {
-        anyhow::bail!("Process discovery failed: {}", output.status);
-    }
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .next()
-        .map(|line| line.trim().parse::<u32>().map_err(Into::into))
-        .transpose()
+pub async fn find_runner_pids(dir_str: &str) -> Result<Vec<u32>> {
+    Ok(discover_runner_processes(Path::new(dir_str))
+        .await?
+        .into_iter()
+        .map(|(pid, _)| pid)
+        .collect())
 }
 
-#[cfg(windows)]
 pub async fn find_runner_pid(runner_dir: &Path) -> Result<Option<u32>> {
-    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
-
-    let run = run_script();
-    let dir_str = runner_dir.to_string_lossy().to_lowercase();
-
-    tokio::task::spawn_blocking(move || {
-        let mut sys = System::new();
-        sys.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always),
-        );
-        sys.processes()
-            .iter()
-            .find(|(_pid, proc)| {
-                proc.cmd().iter().any(|arg| {
-                    let arg_lower = arg.to_string_lossy().to_lowercase();
-                    arg_lower.contains(&dir_str) && arg_lower.contains(&run)
-                })
-            })
-            .map(|(pid, _)| pid.as_u32())
-    })
-    .await
-    .context("Process discovery task failed")
+    Ok(discover_runner_processes(runner_dir)
+        .await?
+        .first()
+        .map(|(pid, _)| *pid))
 }
 
 // ── Confirmed process termination ──────────────────────────────────
@@ -149,18 +139,33 @@ pub async fn process_is_alive(pid: u32) -> Result<bool> {
 
 #[cfg(windows)]
 pub async fn process_is_alive(pid: u32) -> Result<bool> {
-    tokio::task::spawn_blocking(move || {
-        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-        let mut sys = System::new();
-        sys.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
-            true,
-            ProcessRefreshKind::nothing(),
-        );
-        sys.process(Pid::from_u32(pid)).is_some()
-    })
-    .await
-    .context("Process inspection task failed")
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+
+    if pid == 0 {
+        anyhow::bail!("Invalid process ID");
+    }
+    // A zero-time wait checks the process object without blocking.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            return Ok(false);
+        }
+        return Err(error.into());
+    }
+    let status = unsafe { WaitForSingleObject(handle, 0) };
+    let error = std::io::Error::last_os_error();
+    unsafe { CloseHandle(handle) };
+    match status {
+        WAIT_OBJECT_0 => Ok(false),
+        WAIT_TIMEOUT => Ok(true),
+        _ => Err(error.into()),
+    }
 }
 
 #[cfg(unix)]
@@ -233,7 +238,11 @@ pub async fn stop_orphan(pid: u32) -> Result<()> {
 pub async fn kill_orphaned_processes(runner_dir: &Path) -> Result<()> {
     let dir = runner_dir.to_string_lossy();
     for pid in find_runner_pids(&dir).await? {
-        stop_orphan(pid).await?;
+        // The root may already have stopped its workers. Rediscover before
+        // signalling a PID so stale candidates are not targeted.
+        if find_runner_pids(&dir).await?.contains(&pid) {
+            stop_orphan(pid).await?;
+        }
     }
     if !find_runner_pids(&dir).await?.is_empty() {
         anyhow::bail!("Runner processes remain in {}", runner_dir.display());
@@ -266,6 +275,22 @@ pub fn configure_process_group(cmd: &mut tokio::process::Command) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runner_discovery_matches_exact_script_not_path_substrings() {
+        let script = Path::new("runner").join(run_script());
+        assert!(matches_runner_script(script.as_os_str(), &script));
+        let other = Path::new("other-runner").join(run_script());
+        assert!(!matches_runner_script(other.as_os_str(), &script));
+        assert!(runner_binary_name("Runner.Listener.exe"));
+        assert!(!runner_binary_name("not-Runner.Listener.exe"));
+    }
+
+    #[tokio::test]
+    async fn current_process_has_confirmed_liveness() {
+        assert!(process_is_alive(std::process::id()).await.unwrap());
+        assert!(process_is_alive(0).await.is_err());
+    }
 
     #[test]
     fn test_runner_script_returns_platform_extension() {

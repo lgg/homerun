@@ -178,7 +178,7 @@ async fn run_tui() -> Result<()> {
     let mut app = App::new();
 
     // Check daemon connectivity
-    match client.health().await {
+    match bounded_poll(client.health()).await {
         Ok(_) => app.daemon_connected = true,
         Err(_) => {
             app.daemon_connected = false;
@@ -187,14 +187,14 @@ async fn run_tui() -> Result<()> {
     }
 
     // Initial data load
-    if let Ok(runners) = client.list_runners().await {
+    if let Ok(runners) = bounded_poll(client.list_runners()).await {
         app.runners = runners;
         app.rebuild_display_items();
     }
-    if let Ok(auth) = client.auth_status().await {
+    if let Ok(auth) = bounded_poll(client.auth_status()).await {
         app.auth_status = Some(auth);
     }
-    if let Ok(metrics) = client.get_metrics().await {
+    if let Ok(metrics) = bounded_poll(client.get_metrics()).await {
         app.metrics = Some(metrics);
     }
 
@@ -215,12 +215,12 @@ async fn run_tui() -> Result<()> {
     let (event_tx, mut events, refresh) = start_event_loop(tick_rate)?;
 
     // Try to connect WebSocket for real-time updates
-    if let Ok(ws_read) = client.connect_events().await {
+    if let Ok(ws_read) = bounded_poll(client.connect_events()).await {
         start_ws_forwarding(event_tx.clone(), refresh.clone(), ws_read);
     }
 
     if auto_login {
-        if let Ok(flow) = client.start_device_flow().await {
+        if let Ok(flow) = bounded_poll(client.start_device_flow()).await {
             let device_code = flow.device_code.clone();
             let interval = flow.interval;
             app.login_state = Some(homerun::app::LoginState::Polling {
@@ -241,7 +241,7 @@ async fn run_tui() -> Result<()> {
 
         let event = tokio::select! {
             event = events.recv() => event,
-            _ = refresh.notified() => Some(AppEvent::Tick),
+            _ = refresh.notified(), if poll_task.is_none() => Some(AppEvent::Tick),
             result = async {
                 match poll_task.as_mut() {
                     Some(task) => task.await,

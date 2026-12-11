@@ -7,27 +7,32 @@ export function useJobHistory(runnerId: string | undefined) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const refreshGeneration = useRef(0);
-  const activeRequest = useRef<{ id: string; promise: Promise<void> } | null>(null);
+  const activeRequest = useRef<{ id: string; promise: Promise<void>; queued: boolean } | null>(null);
 
   const fetchHistory = useCallback((): Promise<void> => {
     if (!runnerId) return Promise.resolve();
-    if (activeRequest.current?.id === runnerId) return activeRequest.current.promise;
+    if (activeRequest.current?.id === runnerId) {
+      activeRequest.current.queued = true;
+      return activeRequest.current.promise;
+    }
     const generation = ++refreshGeneration.current;
     setLoading(true);
     const promise = (async () => {
-      try {
-        const entries = await api.getRunnerHistory(runnerId);
-        if (generation === refreshGeneration.current) {
-          setHistory(entries);
-          setError(null);
+      do {
+        if (activeRequest.current?.id === runnerId) activeRequest.current.queued = false;
+        try {
+          const entries = await api.getRunnerHistory(runnerId);
+          if (generation === refreshGeneration.current) {
+            setHistory(entries);
+            setError(null);
+          }
+        } catch (cause) {
+          if (generation === refreshGeneration.current) setError(String(cause));
         }
-      } catch (cause) {
-        if (generation === refreshGeneration.current) setError(String(cause));
-      } finally {
-        if (generation === refreshGeneration.current) setLoading(false);
-      }
+      } while (generation === refreshGeneration.current && activeRequest.current?.queued);
+      if (generation === refreshGeneration.current) setLoading(false);
     })();
-    activeRequest.current = { id: runnerId, promise };
+    activeRequest.current = { id: runnerId, promise, queued: false };
     void promise.finally(() => {
       if (activeRequest.current?.promise === promise) activeRequest.current = null;
     });

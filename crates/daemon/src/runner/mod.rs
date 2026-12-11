@@ -763,6 +763,18 @@ impl RunnerManager {
                 }
             }
 
+            if let Some(ref directory) = work_dir {
+                loop {
+                    match kill_orphaned_processes(directory).await {
+                        Ok(()) => break,
+                        Err(error) => {
+                            tracing::warn!(runner_id = %rid, %error, "Runner descendants still unconfirmed");
+                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        }
+                    }
+                }
+            }
+
             let (exists, unexpected) = {
                 let mut runners = manager.runners.write().await;
                 if let Some(runner) = runners.get_mut(&rid) {
@@ -2697,6 +2709,7 @@ impl RunnerManager {
         // Spawn background monitor task — owns `running` exclusively.
         let manager = self.clone();
         let runner_id = id.to_string();
+        let native_work_dir = (config.mode != RunnerMode::Container).then(|| config.work_dir.clone());
         tokio::spawn(async move {
             let exit_description = match running {
                 RunningProcess::Native(mut child) => {
@@ -2757,6 +2770,7 @@ impl RunnerManager {
                     container_id,
                 } => {
                     let mut stopping = false;
+                    let mut retry_delay = std::time::Duration::from_secs(2);
                     loop {
                         if stopping {
                             match docker::stop_container(
@@ -2796,12 +2810,24 @@ impl RunnerManager {
                             }
                         }
                         tokio::select! {
-                            _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                            _ = tokio::time::sleep(retry_delay) => {}
                             _ = kill_signal.notified() => { stopping = true; }
                         }
+                        retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(30));
                     }
                 }
             };
+            if let Some(directory) = native_work_dir {
+                loop {
+                    match kill_orphaned_processes(&directory).await {
+                        Ok(()) => break,
+                        Err(error) => {
+                            tracing::warn!(%runner_id, %error, "Runner descendants still unconfirmed");
+                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        }
+                    }
+                }
+            }
             tracing::info!("Runner {} exited: {}", runner_id, exit_description);
 
             // Update state before notifying stop callers. This guarantees that a

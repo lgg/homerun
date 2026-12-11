@@ -20,7 +20,7 @@ async fn main() -> Result<()> {
 
     let mut config = homerund::config::Config::try_default()?;
     let config_path = config.config_path();
-    if config_path.exists() {
+    if config_path.try_exists()? {
         match homerund::config::Config::load(&config_path) {
             Ok(saved) => config = saved,
             Err(error) => return Err(error.context("Cannot load existing configuration")),

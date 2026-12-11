@@ -17,14 +17,24 @@ function formatDuration(secs: number): string {
   return s === 0 ? `${m}m` : `${m}m ${s}s`;
 }
 
-async function notify(title: string, body: string) {
-  for (let attempt = 0; attempt < 3; attempt++) {
+async function deliverNotification(title: string, body: string, signal: AbortSignal) {
+  for (let attempt = 0; attempt < 3 && !signal.aborted; attempt++) {
     try {
       await invoke("send_notification", { title, body });
       return;
     } catch (error) {
       console.warn("Notification delivery failed:", error);
-      if (attempt < 2) await new Promise<void>((resolve) => window.setTimeout(resolve, 1000 * 2 ** attempt));
+      if (attempt < 2 && !signal.aborted) {
+        await new Promise<void>((resolve) => {
+          const finish = () => {
+            window.clearTimeout(timer);
+            signal.removeEventListener("abort", finish);
+            resolve();
+          };
+          const timer = window.setTimeout(finish, 1000 * 2 ** attempt);
+          signal.addEventListener("abort", finish, { once: true });
+        });
+      }
     }
   }
 }
@@ -32,8 +42,20 @@ async function notify(title: string, body: string) {
 export function useNotifications(runners: RunnerInfo[], preferences: Preferences | null) {
   const prevRef = useRef<Map<string, TrackedRunner>>(new Map());
   const initialized = useRef(false);
+  const delivery = useRef<AbortController | null>(null);
 
   useEffect(() => {
+    const controller = new AbortController();
+    delivery.current = controller;
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
+    const controller = delivery.current;
+    if (!controller) return;
+    const notify = (title: string, body: string) => {
+      void deliverNotification(title, body, controller.signal);
+    };
     if (!preferences) return;
 
     const prev = prevRef.current;

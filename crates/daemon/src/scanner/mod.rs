@@ -347,7 +347,16 @@ pub async fn scan_local_with_progress<F>(
 where
     F: Fn(ScanProgressEvent) + Send,
 {
-    let repos = discover_local_repos(workspace_dir).await?;
+    let repos = tokio::select! {
+        result = discover_local_repos(workspace_dir) => result?,
+        _ = cancel.cancelled() => return Ok(ScanOutcome {
+            results: Vec::new(),
+            checked: 0,
+            total: 0,
+            cancelled: true,
+            failed_repos: Vec::new(),
+        }),
+    };
     let total = repos.len();
     let scan_type = "local".to_string();
 

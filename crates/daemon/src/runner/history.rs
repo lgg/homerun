@@ -39,7 +39,9 @@ pub fn load_all(history_dir: &Path) -> Result<HashMap<String, Vec<JobHistoryEntr
             Err(error) => {
                 tracing::error!(path = %path.display(), %error, "Cannot load runner history");
                 let quarantine = path.with_extension(format!("corrupt-{}", uuid::Uuid::new_v4()));
-                std::fs::rename(&path, &quarantine).with_context(|| format!("Cannot preserve unreadable history {}", path.display()))?;
+                if let Err(error) = std::fs::rename(&path, &quarantine) {
+                    tracing::error!(path = %path.display(), %error, "Cannot quarantine corrupt history");
+                }
             }
         }
     }
@@ -51,6 +53,15 @@ pub fn load_all(history_dir: &Path) -> Result<HashMap<String, Vec<JobHistoryEntr
 pub fn save(history_dir: &Path, runner_id: &str, entries: &[JobHistoryEntry]) -> Result<()> {
     std::fs::create_dir_all(history_dir)?;
     let path = history_dir.join(format!("{}.json", runner_id));
+    match std::fs::read_to_string(&path) {
+        Ok(existing) if serde_json::from_str::<Vec<JobHistoryEntry>>(&existing).is_err() => {
+            let quarantine = path.with_extension(format!("corrupt-{}", uuid::Uuid::new_v4()));
+            std::fs::rename(&path, &quarantine).context("Cannot preserve corrupt history before saving")?;
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("Cannot inspect previous history before saving"),
+    }
     let content = serde_json::to_string_pretty(entries)?;
     crate::persistence::atomic_write(&path, content.as_bytes(), Some(0o600))
 }
