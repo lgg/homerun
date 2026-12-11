@@ -730,7 +730,13 @@ mod tests {
     async fn test_stop_runner_conflict_when_not_online() {
         // A newly created runner is in "creating" state → stop should return 409 CONFLICT
         let state = AppState::new_test_authenticated();
-        let id = create_runner_and_get_id(&state).await;
+        let runner = state
+            .runner_manager
+            .create("owner/repo", None, None, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(runner.state, crate::runner::state::RunnerState::Creating);
+        let id = runner.config.id;
 
         let app = create_router(state);
         let response = app
@@ -751,7 +757,13 @@ mod tests {
         // A newly created runner is in "creating" state → start should return 409 CONFLICT
         // because start only accepts Offline or Error states.
         let state = AppState::new_test_authenticated();
-        let id = create_runner_and_get_id(&state).await;
+        let runner = state
+            .runner_manager
+            .create("owner/repo", None, None, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(runner.state, crate::runner::state::RunnerState::Creating);
+        let id = runner.config.id;
 
         let app = create_router(state);
         let response = app
