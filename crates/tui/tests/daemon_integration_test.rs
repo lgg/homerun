@@ -310,7 +310,11 @@ async fn test_device_flow() {
         expires_in: 900,
         interval: 5,
     };
-    let mock = MockDaemon::builder().with_device_flow(flow).build().await;
+    let mock = MockDaemon::builder()
+        .with_device_flow(flow)
+        .with_authorized_device_flow("octocat")
+        .build()
+        .await;
     let client = homerun::client::DaemonClient::new(mock.socket_path().clone());
 
     let resp = client
@@ -320,13 +324,11 @@ async fn test_device_flow() {
     assert_eq!(resp.user_code, "ABCD-1234");
     assert_eq!(resp.device_code, "abc123");
 
-    // Poll should return None (not yet authorized)
-    let poll = client
+    let auth = client
         .poll_device_flow(&resp.device_code, resp.interval)
         .await
-        .expect("poll should not error");
-    assert!(
-        poll.is_none(),
-        "poll should return None when not yet authorized"
-    );
+        .expect("poll should succeed")
+        .expect("poll should return authorization");
+    assert!(auth.authenticated);
+    assert_eq!(auth.user.unwrap().login, "octocat");
 }
