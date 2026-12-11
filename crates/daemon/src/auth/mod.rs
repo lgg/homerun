@@ -68,8 +68,38 @@ struct PendingDeviceFlow {
     interval: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthFailure {
+    InvalidCredential,
+    Denied,
+    Expired,
+    Superseded,
+    Upstream,
+    Storage,
+    Timeout,
+}
+
+impl std::fmt::Display for AuthFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidCredential => "Invalid GitHub credential",
+            Self::Denied => "Authorization denied by user.",
+            Self::Expired => "Device flow code expired. Please start again.",
+            Self::Superseded => "Authentication attempt was cancelled or superseded",
+            Self::Upstream => "GitHub authorization service failed",
+            Self::Storage => "Credential store operation failed",
+            Self::Timeout => "GitHub authorization request timed out",
+        })
+    }
+}
+
+impl std::error::Error for AuthFailure {}
+
 #[derive(Clone)]
 pub struct AuthManager {
+    credentials: keychain::CredentialStore,
+    #[cfg(test)]
+    validation: Arc<Mutex<std::result::Result<GitHubUser, AuthFailure>>>,
     state: Arc<RwLock<Option<AuthState>>>,
     generation: Arc<AtomicU64>,
     commit_lock: Arc<Mutex<()>>,
@@ -89,6 +119,9 @@ impl AuthManager {
             generation: Arc::new(AtomicU64::new(0)),
             commit_lock: Arc::new(Mutex::new(())),
             pending_device_flow: Arc::new(Mutex::new(None)),
+            credentials: keychain::CredentialStore::default(),
+            #[cfg(test)]
+            validation: Arc::new(Mutex::new(Err(AuthFailure::InvalidCredential))),
         }
     }
 
@@ -106,6 +139,9 @@ impl AuthManager {
             generation: Arc::new(AtomicU64::new(0)),
             commit_lock: Arc::new(Mutex::new(())),
             pending_device_flow: Arc::new(Mutex::new(None)),
+            credentials: keychain::CredentialStore::default(),
+            #[cfg(test)]
+            validation: Arc::new(Mutex::new(Err(AuthFailure::InvalidCredential))),
         }
     }
 
@@ -137,7 +173,7 @@ impl AuthManager {
             if !self.is_current_attempt(generation) {
                 return Ok(());
             }
-            keychain::get_token(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).await?
+            self.credentials.get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).await.map_err(|_| AuthFailure::Storage)?
         };
         let Some(token) = token else {
             return Ok(());
@@ -172,9 +208,9 @@ impl AuthManager {
         let user = self.validate_token(token).await?;
         let _commit = self.commit_lock.lock().await;
         if !self.is_current_attempt(generation) {
-            return Err(anyhow!("Authentication attempt was superseded"));
+            return Err(AuthFailure::Superseded.into());
         }
-        keychain::store_token(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, token).await?;
+        self.credentials.store(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, token).await.map_err(|_| AuthFailure::Storage)?;
         *self.state.write().await = Some(AuthState {
             token: token.to_string(),
             user: user.clone(),
@@ -187,7 +223,7 @@ impl AuthManager {
         let _commit = self.commit_lock.lock().await;
         self.begin_auth_attempt();
         *self.pending_device_flow.lock().await = None;
-        keychain::delete_token(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).await?;
+        self.credentials.delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).await.map_err(|_| AuthFailure::Storage)?;
         *self.state.write().await = None;
         Ok(())
     }
@@ -200,7 +236,7 @@ impl AuthManager {
         }
         // Do not supersede a newer login that is still being validated.
         *self.state.write().await = None;
-        keychain::delete_token(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).await?;
+        self.credentials.delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).await.map_err(|_| AuthFailure::Storage)?;
         Ok(true)
     }
 
@@ -252,10 +288,10 @@ impl AuthManager {
         flow.expires_in = effective_device_flow_expiry(flow.expires_in);
         let _commit = self.commit_lock.lock().await;
         if !self.is_current_attempt(generation) {
-            return Err(anyhow!("Device flow was superseded"));
+            return Err(AuthFailure::Superseded.into());
         }
         if flow.device_code.is_empty() || flow.expires_in == 0 || flow.interval == 0 {
-            return Err(anyhow!("Invalid device flow response from GitHub"));
+            return Err(AuthFailure::Upstream.into());
         }
         *self.pending_device_flow.lock().await = Some(PendingDeviceFlow {
             code: flow.device_code.clone(),
@@ -274,17 +310,17 @@ impl AuthManager {
         let mut pending = self.pending_device_flow.lock().await;
         let flow = pending
             .as_ref()
-            .ok_or_else(|| anyhow!("No pending device flow; start again"))?;
+            .ok_or(AuthFailure::Superseded)?;
         if flow.code != device_code || !self.is_current_attempt(flow.generation) {
-            return Err(anyhow!("Device flow was cancelled or superseded"));
+            return Err(AuthFailure::Superseded.into());
         }
         if std::time::Instant::now() >= flow.deadline {
             *pending = None;
-            return Err(anyhow!("Device flow code expired"));
+            return Err(AuthFailure::Expired.into());
         }
         pending
             .take()
-            .ok_or_else(|| anyhow!("Device flow already claimed"))
+            .ok_or_else(|| AuthFailure::Superseded.into())
     }
 
     pub async fn poll_device_flow(&self, device_code: &str, _interval: u64) -> Result<GitHubUser> {
@@ -298,19 +334,19 @@ impl AuthManager {
 
         loop {
             if !self.is_current_attempt(generation) {
-                return Err(anyhow!("Device flow was cancelled or superseded"));
+                return Err(AuthFailure::Superseded.into());
             }
             if std::time::Instant::now() > deadline {
-                return Err(anyhow!("Device flow authorization timed out"));
+                return Err(AuthFailure::Expired.into());
             }
 
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             tokio::time::sleep(std::time::Duration::from_secs(poll_interval).min(remaining)).await;
             if std::time::Instant::now() >= deadline {
-                return Err(anyhow!("Device flow authorization timed out"));
+                return Err(AuthFailure::Expired.into());
             }
             if !self.is_current_attempt(generation) {
-                return Err(anyhow!("Device flow was cancelled or superseded"));
+                return Err(AuthFailure::Superseded.into());
             }
 
             let response = client
@@ -326,7 +362,7 @@ impl AuthManager {
 
             let poll: PollResponse = response.error_for_status()?.json().await?;
             if std::time::Instant::now() >= deadline {
-                return Err(anyhow!("Device flow authorization timed out"));
+                return Err(AuthFailure::Expired.into());
             }
 
             if let Some(token) = poll.access_token {
@@ -335,15 +371,15 @@ impl AuthManager {
                     self.validate_token(&token),
                 )
                 .await
-                .map_err(|_| anyhow!("Device flow authorization timed out"))??;
+                .map_err(|_| AuthFailure::Expired)??;
                 let _commit = self.commit_lock.lock().await;
                 if std::time::Instant::now() >= deadline {
-                    return Err(anyhow!("Device flow authorization timed out"));
+                    return Err(AuthFailure::Expired.into());
                 }
                 if !self.is_current_attempt(generation) {
-                    return Err(anyhow!("Device flow was cancelled or superseded"));
+                    return Err(AuthFailure::Superseded.into());
                 }
-                keychain::store_token(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, &token).await?;
+                self.credentials.store(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, &token).await.map_err(|_| AuthFailure::Storage)?;
                 tracing::info!("Token stored in the HomeRun credential store");
                 *self.state.write().await = Some(AuthState {
                     token,
@@ -361,26 +397,41 @@ impl AuthManager {
                         .max(poll_interval.saturating_add(5));
                 }
                 Some("expired_token") => {
-                    return Err(anyhow!("Device flow code expired. Please start again."));
+                    return Err(AuthFailure::Expired.into());
                 }
                 Some("access_denied") => {
-                    return Err(anyhow!("Authorization denied by user."));
+                    return Err(AuthFailure::Denied.into());
                 }
-                Some(other) => return Err(anyhow!("Device flow error: {other}")),
-                None => return Err(anyhow!("Unexpected empty response from GitHub")),
+                Some(_) => return Err(AuthFailure::Upstream.into()),
+                None => return Err(AuthFailure::Upstream.into()),
             }
         }
     }
 
+    #[cfg(test)]
+    async fn validate_token(&self, _token: &str) -> Result<GitHubUser> {
+        self.validation.lock().await.clone().map_err(Into::into)
+    }
+
+    #[cfg(not(test))]
     async fn validate_token(&self, token: &str) -> Result<GitHubUser> {
+        if token.trim().is_empty() {
+            return Err(AuthFailure::InvalidCredential.into());
+        }
         let octocrab = octocrab::Octocrab::builder()
             .personal_token(token.to_string())
-            .build()?;
+            .build().map_err(|_| AuthFailure::InvalidCredential)?;
         let user = tokio::time::timeout(
             std::time::Duration::from_secs(20),
             octocrab.current().user(),
         )
-        .await??;
+        .await.map_err(|_| AuthFailure::Timeout)?
+        .map_err(|error| {
+            match &error {
+                octocrab::Error::GitHub { source, .. } if source.status_code.as_u16() == 401 => AuthFailure::InvalidCredential,
+                _ => AuthFailure::Upstream,
+            }
+        })?;
         Ok(GitHubUser {
             login: user.login,
             avatar_url: user.avatar_url.to_string(),
@@ -409,6 +460,9 @@ mod tests {
             generation: Arc::new(AtomicU64::new(0)),
             commit_lock: Arc::new(Mutex::new(())),
             pending_device_flow: Arc::new(Mutex::new(None)),
+            credentials: keychain::CredentialStore::default(),
+            #[cfg(test)]
+            validation: Arc::new(Mutex::new(Err(AuthFailure::InvalidCredential))),
         }
     }
 
@@ -512,20 +566,27 @@ mod tests {
     #[tokio::test]
     async fn test_login_with_invalid_pat_leaves_state_unauthenticated() {
         let manager = AuthManager::new();
-        let _ = manager
-            .login_with_pat("definitely_invalid_token_abc123")
-            .await;
-        // Whether it errors or not, the state should not be authenticated
-        // (we can't guarantee the keychain state, but internal state is clear)
-        // The important check: the result is an error
-        let result = manager
-            .login_with_pat("definitely_invalid_token_abc123")
-            .await;
-        assert!(result.is_err());
+        let error = manager.login_with_pat("invalid").await.unwrap_err();
+        assert_eq!(error.downcast_ref::<AuthFailure>(), Some(&AuthFailure::InvalidCredential));
+        assert!(!manager.status().await.authenticated);
+        assert_eq!(manager.credentials.get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).await.unwrap(), None);
     }
 
     /// Validate that `validate_token` (indirectly via login_with_pat) returns
     /// a meaningful error message for an invalid token.
+    #[tokio::test]
+    async fn failed_secure_store_mutations_preserve_confirmed_auth() {
+        let manager = AuthManager::new();
+        *manager.validation.lock().await = Ok(GitHubUser { login: "test".into(), avatar_url: String::new() });
+        manager.login_with_pat("first").await.unwrap();
+        manager.credentials.fail_writes.store(true, Ordering::SeqCst);
+        let error = manager.login_with_pat("replacement").await.unwrap_err();
+        assert_eq!(error.downcast_ref::<AuthFailure>(), Some(&AuthFailure::Storage));
+        assert!(manager.logout().await.is_err());
+        assert_eq!(manager.token().await.as_deref(), Some("first"));
+        assert_eq!(manager.credentials.get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).await.unwrap().as_deref(), Some("first"));
+    }
+
     #[tokio::test]
     async fn test_login_with_pat_error_is_descriptive() {
         let manager = AuthManager::new();

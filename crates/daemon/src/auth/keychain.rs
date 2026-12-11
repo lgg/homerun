@@ -1,6 +1,5 @@
 use anyhow::Result;
 
-#[cfg(not(test))]
 use anyhow::Context;
 
 #[cfg(not(test))]
@@ -31,11 +30,6 @@ pub async fn store_token(service: &str, account: &str, token: &str) -> Result<()
     Ok(())
 }
 
-#[cfg(test)]
-pub async fn store_token(_service: &str, _account: &str, _token: &str) -> Result<()> {
-    Ok(())
-}
-
 #[cfg(not(test))]
 pub async fn get_token(service: &str, account: &str) -> Result<Option<String>> {
     if let Some(token) = native_get(service, account).await? {
@@ -58,23 +52,13 @@ pub async fn get_token(service: &str, account: &str) -> Result<Option<String>> {
     Ok(Some(token))
 }
 
-#[cfg(test)]
-pub async fn get_token(_service: &str, _account: &str) -> Result<Option<String>> {
-    Ok(None)
-}
-
 #[cfg(not(test))]
 pub async fn delete_token(service: &str, account: &str) -> Result<()> {
     remove_legacy().await?;
     native_delete(service, account).await
 }
 
-#[cfg(test)]
-pub async fn delete_token(_service: &str, _account: &str) -> Result<()> {
-    Ok(())
-}
-
-#[cfg(all(not(test), target_os = "macos"))]
+#[cfg(target_os = "macos")]
 mod native {
     use anyhow::Result;
     use security_framework::passwords::{
@@ -106,7 +90,7 @@ mod native {
     }
 }
 
-#[cfg(all(not(test), windows))]
+#[cfg(windows)]
 mod native {
     use anyhow::{Context, Result};
     use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
@@ -191,7 +175,7 @@ mod native {
     }
 }
 
-#[cfg(all(not(test), any(windows, target_os = "macos")))]
+#[cfg(any(windows, target_os = "macos"))]
 async fn native_store(service: &str, account: &str, token: &str) -> Result<()> {
     let (service, account, token) = (service.to_owned(), account.to_owned(), token.to_owned());
     tokio::task::spawn_blocking(move || native::store(&service, &account, &token))
@@ -199,7 +183,7 @@ async fn native_store(service: &str, account: &str, token: &str) -> Result<()> {
         .context("Credential write task failed")?
 }
 
-#[cfg(all(not(test), any(windows, target_os = "macos")))]
+#[cfg(any(windows, target_os = "macos"))]
 async fn native_get(service: &str, account: &str) -> Result<Option<String>> {
     let (service, account) = (service.to_owned(), account.to_owned());
     tokio::task::spawn_blocking(move || native::get(&service, &account))
@@ -207,7 +191,7 @@ async fn native_get(service: &str, account: &str) -> Result<Option<String>> {
         .context("Credential read task failed")?
 }
 
-#[cfg(all(not(test), any(windows, target_os = "macos")))]
+#[cfg(any(windows, target_os = "macos"))]
 async fn native_delete(service: &str, account: &str) -> Result<()> {
     let (service, account) = (service.to_owned(), account.to_owned());
     tokio::task::spawn_blocking(move || native::delete(&service, &account))
@@ -215,7 +199,7 @@ async fn native_delete(service: &str, account: &str) -> Result<()> {
         .context("Credential deletion task failed")?
 }
 
-#[cfg(all(not(test), not(any(windows, target_os = "macos"))))]
+#[cfg(not(any(windows, target_os = "macos")))]
 async fn secret_tool(
     operation: &str,
     service: &str,
@@ -258,7 +242,7 @@ async fn secret_tool(
     .context("Secret Service request timed out")?
 }
 
-#[cfg(all(not(test), not(any(windows, target_os = "macos"))))]
+#[cfg(not(any(windows, target_os = "macos")))]
 async fn native_store(service: &str, account: &str, token: &str) -> Result<()> {
     let result = secret_tool("store", service, account, Some(token)).await?;
     if !result.status.success() {
@@ -270,7 +254,7 @@ async fn native_store(service: &str, account: &str, token: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(not(test), not(any(windows, target_os = "macos"))))]
+#[cfg(not(any(windows, target_os = "macos")))]
 async fn native_get(service: &str, account: &str) -> Result<Option<String>> {
     let result = secret_tool("lookup", service, account, None).await?;
     if result.status.success() {
@@ -305,7 +289,7 @@ async fn native_get(service: &str, account: &str) -> Result<Option<String>> {
     anyhow::bail!("Secret Service lookup failed ({})", result.status)
 }
 
-#[cfg(all(not(test), not(any(windows, target_os = "macos"))))]
+#[cfg(not(any(windows, target_os = "macos")))]
 async fn native_delete(service: &str, account: &str) -> Result<()> {
     // Lookup requests an unlock before clear, which only removes unlocked items.
     if native_get(service, account).await?.is_none() {
@@ -321,14 +305,90 @@ async fn native_delete(service: &str, account: &str) -> Result<()> {
     Ok(())
 }
 
+/// A credential store belongs to one AuthManager and all its clones.
+/// Test instances use an isolated transactional memory store, never a global
+/// no-op backend or the host's real credential.
+#[derive(Clone, Default)]
+pub(super) struct CredentialStore {
+    #[cfg(test)]
+    values: std::sync::Arc<tokio::sync::Mutex<std::collections::HashMap<(String, String), String>>>,
+    #[cfg(test)]
+    pub(super) fail_writes: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl CredentialStore {
+    pub(super) async fn store(&self, service: &str, account: &str, value: &str) -> Result<()> {
+        #[cfg(not(test))]
+        { store_token(service, account, value).await }
+        #[cfg(test)]
+        {
+            if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("Injected credential write failure");
+            }
+            self.values.lock().await.insert((service.into(), account.into()), value.into());
+            Ok(())
+        }
+    }
+
+    pub(super) async fn get(&self, service: &str, account: &str) -> Result<Option<String>> {
+        #[cfg(not(test))]
+        { get_token(service, account).await }
+        #[cfg(test)]
+        { Ok(self.values.lock().await.get(&(service.into(), account.into())).cloned()) }
+    }
+
+    pub(super) async fn delete(&self, service: &str, account: &str) -> Result<()> {
+        #[cfg(not(test))]
+        { delete_token(service, account).await }
+        #[cfg(test)]
+        {
+            if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("Injected credential deletion failure");
+            }
+            self.values.lock().await.remove(&(service.into(), account.into()));
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_isolated_test_backend_does_not_touch_real_credentials() {
-        store_token("test", "account", "token").await.unwrap();
-        assert_eq!(get_token("test", "account").await.unwrap(), None);
-        delete_token("test", "account").await.unwrap();
+    async fn test_isolated_store_roundtrip_and_failed_mutations() {
+        let store = CredentialStore::default();
+        let other = CredentialStore::default();
+        store.store("test", "account", "token").await.unwrap();
+        assert_eq!(store.clone().get("test", "account").await.unwrap().as_deref(), Some("token"));
+        assert_eq!(store.get("test", "other").await.unwrap(), None);
+        assert_eq!(other.get("test", "account").await.unwrap(), None);
+        store.fail_writes.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(store.store("test", "account", "replacement").await.is_err());
+        assert!(store.delete("test", "account").await.is_err());
+        assert_eq!(store.get("test", "account").await.unwrap().as_deref(), Some("token"));
+        store.fail_writes.store(false, std::sync::atomic::Ordering::SeqCst);
+        store.delete("test", "account").await.unwrap();
+        assert_eq!(store.get("test", "account").await.unwrap(), None);
+    }
+
+    // Explicit opt-in because it requires a real unlocked native credential
+    // store. Unique synthetic service/account; never touches GitHub auth.
+    #[tokio::test]
+    #[ignore = "requires an unlocked native credential store; run on an isolated test account"]
+    async fn native_credential_contract() {
+        let service = format!("com.homerun.test.{}", uuid::Uuid::new_v4());
+        let account = "synthetic";
+        let result = async {
+            assert_eq!(native_get(&service, account).await?, None);
+            native_store(&service, account, "synthetic-value").await?;
+            let actual = native_get(&service, account).await?;
+            anyhow::ensure!(actual.as_deref() == Some("synthetic-value"), "Native roundtrip failed");
+            Ok::<_, anyhow::Error>(())
+        }.await;
+        let cleanup = native_delete(&service, account).await;
+        cleanup.unwrap();
+        result.unwrap();
+        assert_eq!(native_get(&service, account).await.unwrap(), None);
     }
 }
