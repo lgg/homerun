@@ -9,6 +9,14 @@ This file is auto-generated from [Conventional Commits](https://www.conventional
 
 ---
 
+## [0.12.9](https://github.com/lgg/homerun/compare/v0.12.8...v0.12.9) (2026-12-11)
+
+### Build and distribution
+
+- Apply the remaining Rust formatting correction to the Unicode log-parser regression test.
+- Install Linux native build prerequisites using the signed Ubuntu archive, independently of unrelated third-party package feeds.
+- Retain all cross-platform quality and packaging gates and validate the corrected revision on a new release tag.
+
 ## [0.12.8](https://github.com/lgg/homerun/compare/v0.12.7...v0.12.8) (2026-12-11)
 
 ### Build and distribution
