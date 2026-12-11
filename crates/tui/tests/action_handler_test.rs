@@ -180,7 +180,10 @@ async fn test_login_poll_returns_authorized_user_and_rejects_wrong_code() {
     let client = DaemonClient::new(mock.socket_path().clone());
     let flow = client.start_device_flow().await.unwrap();
     let wrong = client.poll_device_flow("wrong-code", flow.interval).await;
-    assert!(wrong.unwrap_err().to_string().contains("Invalid device code"));
+    assert!(wrong
+        .unwrap_err()
+        .to_string()
+        .contains("Invalid device code"));
     let auth = client
         .poll_device_flow(&flow.device_code, flow.interval)
         .await
