@@ -83,6 +83,13 @@ impl ScanState {
         }
     }
 
+    pub async fn wait_for_commits(&self) {
+        // cancel_all closes admission before this barrier is used. Any commit
+        // admitted earlier keeps the persistence guard until the atomic write
+        // finishes; no new commit can begin once the registry is closed.
+        let _guard = self.persistence_lock.lock().await;
+    }
+
     async fn begin_commit(&self, scan_id: &str) -> bool {
         let mut registry = self.active_scans.lock().await;
         if registry.closed {

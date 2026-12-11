@@ -58,3 +58,5 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and the pull request checklist.
 
 - Once a durable state-changing operation is admitted, its ownership must survive a disconnected HTTP client; release reservations on all terminal paths. Bound concurrent mutations.
 - API shutdown and OS signals must share the same lifecycle admission barrier. Cancellation and durable commit must have an explicit linearization point.
+
+- Shutdown must drain already-admitted durable mutations and scan commits before releasing process ownership. Remote named-pipe clients are not admitted to the local daemon IPC endpoint.

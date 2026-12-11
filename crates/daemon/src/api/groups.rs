@@ -366,18 +366,20 @@ pub async fn scale_group(
             "No auth token available. Please authenticate first.".to_string(),
         ));
     }
-    if scaling_down
-        && token.is_none()
-        && existing.iter().any(|runner| {
-            runner.config.work_dir.join(".runner").exists()
-                || runner.config.work_dir.join(".runner_migrated").exists()
-        })
-    {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            "Authentication is required to deregister configured runners while scaling down"
-                .to_string(),
-        ));
+    if scaling_down && token.is_none() {
+        for runner in &existing {
+            let configured = runner.config.work_dir.join(".runner").try_exists()
+                .and_then(|exists| if exists { Ok(true) } else {
+                    runner.config.work_dir.join(".runner_migrated").try_exists()
+                })
+                .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+            if configured {
+                return Err((
+                    StatusCode::UNAUTHORIZED,
+                    "Authentication is required to deregister configured runners while scaling down".to_string(),
+                ));
+            }
+        }
     }
      let response = state
         .runner_manager

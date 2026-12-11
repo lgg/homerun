@@ -44,6 +44,7 @@ pub mod named_pipe {
         pub fn bind(pipe_name: &str) -> io::Result<Self> {
             let server = ServerOptions::new()
                 .first_pipe_instance(true)
+                .reject_remote_clients(true)
                 .create(pipe_name)?;
             Ok(Self {
                 pipe_name: pipe_name.to_string(),
@@ -55,7 +56,7 @@ pub mod named_pipe {
         async fn accept_client(&mut self) -> io::Result<NamedPipeServer> {
             // Wait for a client on the current instance.
             if let Err(error) = self.current.connect().await {
-                if let Ok(replacement) = ServerOptions::new().create(&self.pipe_name) {
+                if let Ok(replacement) = ServerOptions::new().reject_remote_clients(true).create(&self.pipe_name) {
                     self.current = replacement;
                 } else if let Err(reset_error) = self.current.disconnect() {
                     tracing::warn!(%reset_error, "Cannot reset named pipe");
@@ -63,7 +64,7 @@ pub mod named_pipe {
                 return Err(error);
             }
             // Reserve the next listener before handing off the connected pipe.
-            let new_server = match ServerOptions::new().create(&self.pipe_name) {
+            let new_server = match ServerOptions::new().reject_remote_clients(true).create(&self.pipe_name) {
                 Ok(server) => server,
                 Err(error) => {
                     if let Err(disconnect_error) = self.current.disconnect() {

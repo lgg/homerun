@@ -107,6 +107,8 @@ async fn drain_and_shutdown(state: &AppState, preserve_services: bool) -> anyhow
         anyhow::bail!("Cannot confirm runner termination: {}", failures.join("; "));
     }
     state.scan_state.cancel_all().await;
+    state.scan_state.wait_for_commits().await;
+    state.auth.cancel_pending_attempts().await;
     state.shutdown.cancel();
     Ok(())
 }

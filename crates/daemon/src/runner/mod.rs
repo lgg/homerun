@@ -2274,6 +2274,11 @@ impl RunnerManager {
             None
         };
         let container_cfg = config.container.as_ref();
+        if self.auth_manager.is_some()
+            && self.current_auth_token().await.as_deref() != Some(auth_token)
+        {
+            bail!("Authentication changed before runner registration");
+        }
 
         // If already configured, deregister before re-configuring. GitHub
         // requires a dedicated remove token; a registration token is not valid for

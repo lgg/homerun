@@ -450,14 +450,17 @@ where
 /// Run `git config --get remote.origin.url` in `repo_root` and extract
 /// `owner/repo` from the result.
 async fn git_remote_full_name(repo_root: &Path) -> Result<Option<String>> {
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .args(["config", "--get", "remote.origin.url"])
         .current_dir(repo_root)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
-        .kill_on_drop(true)
-        .output();
-    let output = output.await.with_context(|| format!("Cannot inspect git remote in {}", repo_root.display()))?;
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+        .await
+        .with_context(|| format!("Git remote lookup timed out in {}", repo_root.display()))?
+        .with_context(|| format!("Cannot inspect git remote in {}", repo_root.display()))?;
     if output.status.code() == Some(1) && output.stderr.is_empty() {
         return Ok(None);
     }

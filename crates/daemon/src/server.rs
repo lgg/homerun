@@ -103,6 +103,9 @@ async fn complete_mutation(
     };
     match tokio::spawn(async move {
         let _permit = permit;
+        if state.shutdown.is_cancelled() {
+            return (StatusCode::SERVICE_UNAVAILABLE, "Daemon is shutting down").into_response();
+        }
         next.run(request).await
     }).await {
         Ok(response) => response,
@@ -361,6 +364,7 @@ pub async fn serve(config: Config, daemon_logs: DaemonLogState) -> Result<()> {
     state.runner_manager.start_job_context_poller();
 
     let shutdown_state = state.clone();
+    let mutation_slots = state.mutation_slots.clone();
     let app = create_router(state);
 
     // --- Serve and drain connections ---
@@ -436,6 +440,9 @@ pub async fn serve(config: Config, daemon_logs: DaemonLogState) -> Result<()> {
         // Named pipes are kernel objects — no file cleanup needed.
     }
 
+    // A disconnected client may have left an admitted mutation running.
+    // Wait for its owned task before dropping the instance lock and runtime.
+    let _drained = mutation_slots.acquire_many_owned(32).await?;
     tracing::info!("Daemon shut down gracefully");
     Ok(())
 }

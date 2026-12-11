@@ -101,6 +101,12 @@ impl AuthManager {
         self.generation.fetch_add(1, Ordering::SeqCst) + 1
     }
 
+    pub async fn cancel_pending_attempts(&self) {
+        let _commit = self.commit_lock.lock().await;
+        self.begin_auth_attempt();
+        *self.pending_device_flow.lock().await = None;
+    }
+
     async fn reserve_attempt(&self) -> u64 {
         let _commit = self.commit_lock.lock().await;
         *self.pending_device_flow.lock().await = None;

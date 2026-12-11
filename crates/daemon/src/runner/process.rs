@@ -114,6 +114,7 @@ pub fn clean_runner_config(runner_dir: &Path) -> Result<()> {
 pub async fn remove_runner(runner_dir: &Path, token: &str) -> Result<()> {
     let script = config_script();
     let output = Command::new(runner_dir.join(&script))
+        .kill_on_drop(true)
         .args(["remove", "--token", token])
         .current_dir(runner_dir)
         .stdout(Stdio::piped())
