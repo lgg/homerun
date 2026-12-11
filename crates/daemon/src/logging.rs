@@ -59,6 +59,12 @@ impl DaemonLogState {
     }
 
     pub async fn push(&self, entry: DaemonLogEntry) {
+        if let Err(error) = self.push_with_result(entry).await {
+            eprintln!("Cannot persist daemon log: {error:#}");
+        }
+    }
+
+    async fn push_with_result(&self, entry: DaemonLogEntry) -> anyhow::Result<()> {
         let _write = self.write_lock.lock().await;
         // Broadcast to SSE subscribers
         let _ = self.log_tx.send(entry.clone());
@@ -72,11 +78,7 @@ impl DaemonLogState {
         drop(recent);
 
         let path = self.log_file_path.clone();
-        match tokio::task::spawn_blocking(move || append_to_file(&path, &entry)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => eprintln!("Cannot persist daemon log: {error:#}"),
-            Err(error) => eprintln!("Daemon log writer task failed: {error}"),
-        }
+        tokio::task::spawn_blocking(move || append_to_file(&path, &entry)).await?
     }
 
     pub async fn get_recent(
@@ -151,7 +153,7 @@ const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 
 enum LogCommand {
     Entry(DaemonLogEntry),
-    Flush(oneshot::Sender<()>),
+    Flush(oneshot::Sender<anyhow::Result<()>>),
 }
 
 pub struct DaemonLogDrain {
@@ -164,8 +166,10 @@ impl DaemonLogDrain {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             self.tx.send(LogCommand::Flush(ack)).await
                 .map_err(|_| anyhow::anyhow!("Log writer stopped"))?;
-            done.await.map_err(|_| anyhow::anyhow!("Log writer did not acknowledge flush"))
-        }).await?
+            done.await
+                .map_err(|_| anyhow::anyhow!("Log writer did not acknowledge flush"))?
+        })
+        .await?
     }
 }
 
@@ -180,19 +184,39 @@ impl DaemonLogLayer {
         let dropped = Arc::new(AtomicU64::new(0));
         let lost = dropped.clone();
         runtime.spawn(async move {
+            let mut first_error = None;
             while let Some(command) = rx.recv().await {
                 let count = lost.swap(0, Ordering::Relaxed);
                 if count > 0 {
-                    state.push(DaemonLogEntry {
-                        timestamp: Utc::now(),
-                        level: "WARN".into(),
-                        target: "homerund::logging".into(),
-                        message: format!("{count} log events dropped because the log queue was full"),
-                    }).await;
+                    let result = state
+                        .push_with_result(DaemonLogEntry {
+                            timestamp: Utc::now(),
+                            level: "WARN".into(),
+                            target: "homerund::logging".into(),
+                            message: format!("{count} log events dropped because the log queue was full"),
+                        })
+                        .await;
+                    if let Err(error) = result {
+                        eprintln!("Cannot persist daemon log: {error:#}");
+                        first_error.get_or_insert(error);
+                    }
                 }
                 match command {
-                    LogCommand::Entry(entry) => state.push(entry).await,
-                    LogCommand::Flush(ack) => { let _ = ack.send(()); }
+                    LogCommand::Entry(entry) => {
+                        if let Err(error) = state.push_with_result(entry).await {
+                            eprintln!("Cannot persist daemon log: {error:#}");
+                            first_error.get_or_insert(error);
+                        }
+                    }
+                    LogCommand::Flush(ack) => {
+                        let result = match first_error.take() {
+                            Some(error) => Err(error),
+                            None => Ok(()),
+                        };
+                        if ack.send(result).is_err() {
+                            eprintln!("Daemon log flush acknowledgement receiver disconnected");
+                        }
+                    }
                 }
             }
         });
@@ -298,5 +322,22 @@ mod tests {
         assert!(recent[0].message.contains("offline"));
         assert!(recent[0].message.contains("runner_id"));
         assert!(!recent[0].message.contains("private"));
+        let persisted = std::fs::read_to_string(directory.path().join("daemon.log")).unwrap();
+        let entry: DaemonLogEntry = serde_json::from_str(persisted.trim_end()).unwrap();
+        assert_eq!(entry.message, recent[0].message);
+    }
+
+    #[tokio::test]
+    async fn flush_reports_file_write_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = DaemonLogState::new(directory.path());
+        std::fs::create_dir(directory.path().join("daemon.log")).unwrap();
+        let (layer, drain) = DaemonLogLayer::new(state.clone(), tokio::runtime::Handle::current());
+        let subscriber = tracing_subscriber::registry().with(layer);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!("Cannot persist this event");
+        });
+        assert!(drain.flush().await.is_err());
+        assert_eq!(state.get_recent(None, 1, None).await.len(), 1);
     }
 }
