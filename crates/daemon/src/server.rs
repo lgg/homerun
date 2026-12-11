@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::api::{service as api_service, updates as api_updates};
 use anyhow::Result;
@@ -34,6 +35,7 @@ pub struct AppState {
     pub daemon_pid: u32,
     pub shutdown: tokio_util::sync::CancellationToken,
     mutation_slots: Arc<tokio::sync::Semaphore>,
+    mutations_closed: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -58,7 +60,20 @@ impl AppState {
             daemon_pid: std::process::id(),
             shutdown: tokio_util::sync::CancellationToken::new(),
             mutation_slots: Arc::new(tokio::sync::Semaphore::new(32)),
+            mutations_closed: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub(crate) fn close_mutation_admission(&self) {
+        self.mutations_closed.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn reopen_mutation_admission(&self) {
+        self.mutations_closed.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) async fn drain_mutations(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        Ok(self.mutation_slots.clone().acquire_many_owned(32).await?)
     }
 
     #[cfg(test)]
@@ -95,7 +110,7 @@ async fn complete_mutation(
     if !mutation {
         return next.run(request).await;
     }
-    if state.shutdown.is_cancelled() {
+    if state.shutdown.is_cancelled() || state.mutations_closed.load(Ordering::SeqCst) {
         return (StatusCode::SERVICE_UNAVAILABLE, "Daemon is shutting down").into_response();
     }
     let Ok(permit) = state.mutation_slots.clone().try_acquire_owned() else {
@@ -103,7 +118,7 @@ async fn complete_mutation(
     };
     match tokio::spawn(async move {
         let _permit = permit;
-        if state.shutdown.is_cancelled() {
+        if state.shutdown.is_cancelled() || state.mutations_closed.load(Ordering::SeqCst) {
             return (StatusCode::SERVICE_UNAVAILABLE, "Daemon is shutting down").into_response();
         }
         next.run(request).await
@@ -213,8 +228,12 @@ async fn health() -> Json<serde_json::Value> {
     }))
 }
 
-pub async fn serve(config: Config, daemon_logs: DaemonLogState) -> Result<()> {
-    // Hold an exclusive file lock before any restoration or stale-process cleanup.
+pub struct DaemonInstanceLock {
+    _file: std::fs::File,
+}
+
+pub fn acquire_instance_lock(config: &Config) -> Result<DaemonInstanceLock> {
+    // Acquire ownership before opening or rotating logs as well as restoring state.
     // The persistent lock file is never unlinked, so contenders lock the same inode.
     let lock_path = config.config_path().with_extension("daemon.lock");
     let daemon_lock = std::fs::OpenOptions::new()
@@ -224,7 +243,10 @@ pub async fn serve(config: Config, daemon_logs: DaemonLogState) -> Result<()> {
         .write(true)
         .open(lock_path)?;
     daemon_lock.try_lock().map_err(|error| anyhow::anyhow!("Cannot acquire daemon instance lock: {error}"))?;
+    Ok(DaemonInstanceLock { _file: daemon_lock })
+}
 
+pub async fn serve(config: Config, daemon_logs: DaemonLogState, _instance: &DaemonInstanceLock) -> Result<()> {
     // --- Platform-specific: extract IPC address & check for running daemon ---
 
     #[cfg(unix)]
@@ -266,7 +288,17 @@ pub async fn serve(config: Config, daemon_logs: DaemonLogState) -> Result<()> {
     }
 
     #[cfg(unix)]
-    let listener = UnixListener::bind(&socket_path)?;
+    let listener = {
+        use std::os::unix::fs::PermissionsExt;
+        let listener = UnixListener::bind(&socket_path)?;
+        if let Err(error) = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)) {
+            if let Err(cleanup) = std::fs::remove_file(&socket_path) {
+                tracing::warn!(%cleanup, "Cannot remove unsecured IPC socket");
+            }
+            return Err(error.into());
+        }
+        listener
+    };
     #[cfg(windows)]
     let listener = crate::platform::ipc::named_pipe::NamedPipeListener::bind(&pipe_name)?;
 
@@ -453,6 +485,22 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn closed_admission_rejects_mutations_without_invoking_handler() {
+        use axum::{body::Body, http::Request, routing::post};
+        use tower::ServiceExt;
+        let state = AppState::new_test();
+        state.close_mutation_admission();
+        let app = Router::new().route("/mutation", post(|| async {
+            panic!("Closed admission must reject the handler");
+            #[allow(unreachable_code)]
+            ()
+        })).layer(axum::middleware::from_fn_with_state(state, complete_mutation));
+        let response = app.oneshot(Request::builder().method("POST")
+            .uri("/mutation").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    }
 
     #[tokio::test]
     async fn disconnected_mutation_keeps_its_owned_task() {

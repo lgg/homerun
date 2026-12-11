@@ -23,7 +23,12 @@ async fn remove_legacy() -> Result<()> {
 #[cfg(not(test))]
 pub async fn store_token(service: &str, account: &str, token: &str) -> Result<()> {
     native_store(service, account, token).await?;
-    remove_legacy().await
+    // The secure write has committed. Report cleanup separately instead of
+    // returning an apparent failed login after replacing the stored token.
+    if let Err(error) = remove_legacy().await {
+        tracing::error!(%error, "Credential saved securely, but legacy plaintext cleanup requires attention");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -34,7 +39,9 @@ pub async fn store_token(_service: &str, _account: &str, _token: &str) -> Result
 #[cfg(not(test))]
 pub async fn get_token(service: &str, account: &str) -> Result<Option<String>> {
     if let Some(token) = native_get(service, account).await? {
-        remove_legacy().await?;
+        if let Err(error) = remove_legacy().await {
+            tracing::error!(%error, "Legacy plaintext credential cleanup requires attention");
+        }
         return Ok(Some(token));
     }
     let token = match tokio::fs::read_to_string(legacy_path()?).await {
@@ -263,6 +270,15 @@ async fn native_get(service: &str, account: &str) -> Result<Option<String>> {
         if search.status.success() && search.stdout.is_empty() && search.stderr.is_empty() {
             return Ok(None);
         }
+        if search.status.success() && !search.stdout.is_empty() {
+            let retry = secret_tool("lookup", service, account, None).await?;
+            if retry.status.success() {
+                let token = String::from_utf8(retry.stdout)?.trim_end_matches(['\r', '\n']).to_owned();
+                if !token.is_empty() {
+                    return Ok(Some(token));
+                }
+            }
+        }
         anyhow::bail!("Secret Service credential presence could not be verified");
     }
     anyhow::bail!("Secret Service lookup failed ({})", result.status)
@@ -271,7 +287,9 @@ async fn native_get(service: &str, account: &str) -> Result<Option<String>> {
 #[cfg(all(not(test), not(any(windows, target_os = "macos"))))]
 async fn native_delete(service: &str, account: &str) -> Result<()> {
     // Lookup requests an unlock before clear, which only removes unlocked items.
-    let _existing = native_get(service, account).await?;
+    if native_get(service, account).await?.is_none() {
+        return Ok(());
+    }
     let result = secret_tool("clear", service, account, None).await?;
     if !result.status.success() && !(result.status.code() == Some(1) && result.stderr.is_empty()) {
         anyhow::bail!("Secret Service deletion failed ({})", result.status);

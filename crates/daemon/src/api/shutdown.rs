@@ -34,6 +34,7 @@ pub async fn shutdown_daemon(
             )
         })?;
 
+    state.close_mutation_admission();
     let runners = state.runner_manager.list().await;
     let mut observed_active = 0usize;
     for runner in &runners {
@@ -67,8 +68,27 @@ pub async fn shutdown_daemon(
 }
 
 async fn drain_and_shutdown(state: &AppState, preserve_services: bool) -> anyhow::Result<()> {
-    // All operations admitted before the barrier must finish before enumeration.
-    state.runner_manager.wait_for_lifecycle_operations_to_finish().await;
+    state.close_mutation_admission();
+    state.auth.cancel_pending_attempts().await;
+    let drain = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let permit = state.drain_mutations().await?;
+        state.runner_manager.wait_for_lifecycle_operations_to_finish().await;
+        Ok::<_, anyhow::Error>(permit)
+    }).await;
+    let _admitted = match drain {
+        Ok(Ok(permit)) => permit,
+        outcome => {
+            // No runner stop has started. Existing operations retain ownership
+            // and the normal lifecycle reservations when admission is reopened.
+            state.runner_manager.cancel_shutdown_operation().await;
+            state.reopen_mutation_admission();
+            match outcome {
+                Ok(Err(error)) => return Err(error),
+                Err(_) => anyhow::bail!("Timed out draining admitted operations; daemon remains running"),
+                Ok(Ok(_)) => unreachable!(),
+            }
+        }
+    };
     let runners = state.runner_manager.list().await;
     let mut stop_futures = Vec::new();
     for runner in runners {
@@ -96,15 +116,18 @@ async fn drain_and_shutdown(state: &AppState, preserve_services: bool) -> anyhow
     while let Some((id, result)) = results.next().await {
         match result {
             Ok(()) => stopped.push(id),
-            Err(error) => failures.push(format!("{id}: {error:#}")),
+            Err(error) => failures.push((id, format!("{error:#}"))),
         }
     }
     if !failures.is_empty() {
         state.runner_manager.cancel_shutdown_operation().await;
-        for id in stopped {
+        state.reopen_mutation_admission();
+        drop(_admitted);
+        for id in stopped.into_iter().chain(failures.iter().map(|(id, _)| id.clone())) {
             state.runner_manager.schedule_recovery(id);
         }
-        anyhow::bail!("Cannot confirm runner termination: {}", failures.join("; "));
+        let details = failures.into_iter().map(|(id, error)| format!("{id}: {error}")).collect::<Vec<_>>();
+        anyhow::bail!("Cannot confirm runner termination: {}", details.join("; "));
     }
     state.scan_state.cancel_all().await;
     state.scan_state.wait_for_commits().await;

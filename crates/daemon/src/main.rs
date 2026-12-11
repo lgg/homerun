@@ -28,12 +28,13 @@ async fn main() -> Result<()> {
     }
     config.ensure_dirs()?;
 
+    let instance = homerund::server::acquire_instance_lock(&config)?;
     let daemon_log_state = DaemonLogState::new(&config.log_dir());
     let runtime = tokio::runtime::Handle::current();
 
     let fmt_layer = tracing_subscriber::fmt::layer();
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let daemon_layer = DaemonLogLayer::new(daemon_log_state.clone(), runtime);
+    let (daemon_layer, log_drain) = DaemonLogLayer::new(daemon_log_state.clone(), runtime);
 
     tracing_subscriber::registry()
         .with(filter)
@@ -42,5 +43,9 @@ async fn main() -> Result<()> {
         .init();
 
     tracing::info!("HomeRun daemon starting...");
-    homerund::server::serve(config, daemon_log_state).await
+    let result = homerund::server::serve(config, daemon_log_state, &instance).await;
+    if let Err(error) = log_drain.flush().await {
+        eprintln!("Cannot flush daemon log queue: {error:#}");
+    }
+    result
 }

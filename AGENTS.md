@@ -64,3 +64,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and the pull request checklist.
 - Bound cache memory by both entry count and item size. Scope private cached data to the credential and repository, and do not cache error responses as successful data.
 - Log parsing must preserve UTF-8 and meaningful whitespace. A missing result must not hide a failed upstream request or malformed response.
 - Match GitHub jobs by confirmed runner identity and job name rather than a name-only fallback. Download large archives incrementally with limits rather than buffering entire archives in memory.
+
+- Close mutation admission before shutdown, allow already admitted work to finish, and reopen only when a failed shutdown leaves the daemon running. Never leave an unmonitored failed stop represented as an endlessly pending operation.
+- Acquire daemon instance ownership before rotating logs; use a bounded, ordered logging pipeline, preserve diagnostic fields, and report dropped events or failed writes without recursive logging.
+- After an external credential write has committed, distinguish successful authentication from legacy-file cleanup failures instead of reporting a false rollback.

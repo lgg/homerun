@@ -78,7 +78,7 @@ pub async fn ensure_runner_binary(cache_dir: &Path) -> Result<PathBuf> {
     let version = get_latest_runner_version()
         .await
         .context("Failed to determine latest runner version")?;
-    let runner_dir = cache_dir.join(format!("runner-{version}-{os}-{arch}"));
+    let runner_dir = cache_dir.join(format!("runner-{version}-native-{os}-{arch}"));
     fetch_and_cache(runner_dir, &version, os, arch).await
 }
 

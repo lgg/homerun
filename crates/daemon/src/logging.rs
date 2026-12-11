@@ -5,7 +5,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::{broadcast, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
 use tracing::field::{Field, Visit};
 use tracing::Subscriber;
 use tracing_subscriber::layer::Context;
@@ -28,6 +29,7 @@ pub struct DaemonLogState {
     pub log_tx: Arc<broadcast::Sender<DaemonLogEntry>>,
     pub recent_logs: Arc<Mutex<VecDeque<DaemonLogEntry>>>,
     log_file_path: PathBuf,
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl DaemonLogState {
@@ -37,7 +39,9 @@ impl DaemonLogState {
         // Rotate existing log file on startup
         if log_file_path.exists() {
             let backup = log_dir.join("daemon.log.1");
-            let _ = fs::rename(&log_file_path, &backup);
+            if let Err(error) = fs::rename(&log_file_path, &backup) {
+                eprintln!("Cannot rotate daemon log: {error}");
+            }
         }
 
         let (log_tx, _) = broadcast::channel(DAEMON_LOG_BROADCAST_CAPACITY);
@@ -46,6 +50,7 @@ impl DaemonLogState {
             log_tx: Arc::new(log_tx),
             recent_logs: Arc::new(Mutex::new(VecDeque::with_capacity(RECENT_DAEMON_LOGS_MAX))),
             log_file_path,
+            write_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -54,6 +59,7 @@ impl DaemonLogState {
     }
 
     pub async fn push(&self, entry: DaemonLogEntry) {
+        let _write = self.write_lock.lock().await;
         // Broadcast to SSE subscribers
         let _ = self.log_tx.send(entry.clone());
 
@@ -65,39 +71,11 @@ impl DaemonLogState {
         recent.push_back(entry.clone());
         drop(recent);
 
-        // Append to file
-        self.append_to_file(&entry);
-    }
-
-    fn append_to_file(&self, entry: &DaemonLogEntry) {
-        let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log_file_path)
-        else {
-            eprintln!("Failed to open daemon log file: {:?}", self.log_file_path);
-            return;
-        };
-
-        // Check file size for mid-session rotation
-        if let Ok(metadata) = file.metadata() {
-            if metadata.len() > DAEMON_LOG_FILE_MAX_BYTES {
-                drop(file);
-                let backup = self.log_file_path.with_extension("log.1");
-                let _ = fs::rename(&self.log_file_path, &backup);
-                let Ok(new_file) = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&self.log_file_path)
-                else {
-                    return;
-                };
-                file = new_file;
-            }
-        }
-
-        if let Ok(json) = serde_json::to_string(entry) {
-            let _ = writeln!(file, "{}", json);
+        let path = self.log_file_path.clone();
+        match tokio::task::spawn_blocking(move || append_to_file(&path, &entry)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => eprintln!("Cannot persist daemon log: {error:#}"),
+            Err(error) => eprintln!("Daemon log writer task failed: {error}"),
         }
     }
 
@@ -134,6 +112,29 @@ impl DaemonLogState {
     }
 }
 
+fn open_log(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+fn append_to_file(path: &Path, entry: &DaemonLogEntry) -> anyhow::Result<()> {
+    let mut file = open_log(path)?;
+    if file.metadata()?.len() > DAEMON_LOG_FILE_MAX_BYTES {
+        drop(file);
+        fs::rename(path, path.with_extension("log.1"))?;
+        file = open_log(path)?;
+    }
+    serde_json::to_writer(&mut file, entry)?;
+    writeln!(file)?;
+    Ok(())
+}
+
 pub fn level_value(level: &str) -> u8 {
     match level.to_uppercase().as_str() {
         "ERROR" => 5,
@@ -145,52 +146,157 @@ pub fn level_value(level: &str) -> u8 {
     }
 }
 
-pub struct DaemonLogLayer {
-    state: DaemonLogState,
-    runtime: tokio::runtime::Handle,
+const LOG_QUEUE_CAPACITY: usize = 1024;
+const MAX_MESSAGE_BYTES: usize = 16 * 1024;
+
+enum LogCommand {
+    Entry(DaemonLogEntry),
+    Flush(oneshot::Sender<()>),
 }
 
-impl DaemonLogLayer {
-    pub fn new(state: DaemonLogState, runtime: tokio::runtime::Handle) -> Self {
-        Self { state, runtime }
+pub struct DaemonLogDrain {
+    tx: mpsc::Sender<LogCommand>,
+}
+
+impl DaemonLogDrain {
+    pub async fn flush(self) -> anyhow::Result<()> {
+        let (ack, done) = oneshot::channel();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            self.tx.send(LogCommand::Flush(ack)).await
+                .map_err(|_| anyhow::anyhow!("Log writer stopped"))?;
+            done.await.map_err(|_| anyhow::anyhow!("Log writer did not acknowledge flush"))
+        }).await?
     }
 }
 
+pub struct DaemonLogLayer {
+    tx: mpsc::Sender<LogCommand>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl DaemonLogLayer {
+    pub fn new(state: DaemonLogState, runtime: tokio::runtime::Handle) -> (Self, DaemonLogDrain) {
+        let (tx, mut rx) = mpsc::channel::<LogCommand>(LOG_QUEUE_CAPACITY);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let lost = dropped.clone();
+        runtime.spawn(async move {
+            while let Some(command) = rx.recv().await {
+                let count = lost.swap(0, Ordering::Relaxed);
+                if count > 0 {
+                    state.push(DaemonLogEntry {
+                        timestamp: Utc::now(),
+                        level: "WARN".into(),
+                        target: "homerund::logging".into(),
+                        message: format!("{count} log events dropped because the log queue was full"),
+                    }).await;
+                }
+                match command {
+                    LogCommand::Entry(entry) => state.push(entry).await,
+                    LogCommand::Flush(ack) => { let _ = ack.send(()); }
+                }
+            }
+        });
+        (Self { tx: tx.clone(), dropped }, DaemonLogDrain { tx })
+    }
+}
+
+#[derive(Default)]
 struct MessageVisitor {
     message: String,
+    fields: Vec<String>,
+}
+
+fn sensitive_field(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["token", "password", "secret", "authorization", "credential"]
+        .iter().any(|needle| name.contains(needle))
+}
+
+fn limit_message(mut message: String) -> String {
+    if message.len() > MAX_MESSAGE_BYTES {
+        let suffix = " [truncated]";
+        let mut boundary = MAX_MESSAGE_BYTES - suffix.len();
+        while !message.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        message.truncate(boundary);
+        message.push_str(suffix);
+    }
+    message
 }
 
 impl Visit for MessageVisitor {
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
         if field.name() == "message" {
-            self.message = format!("{:?}", value);
+            self.message = format!("{value:?}");
+        } else if !sensitive_field(field.name()) {
+            self.fields.push(format!("{}={value:?}", field.name()));
         }
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
         if field.name() == "message" {
-            self.message = value.to_string();
+            self.message = value.to_owned();
+        } else {
+            self.record_debug(field, &value);
         }
     }
 }
 
 impl<S: Subscriber> Layer<S> for DaemonLogLayer {
     fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
-        let mut visitor = MessageVisitor {
-            message: String::new(),
-        };
+        let mut visitor = MessageVisitor::default();
         event.record(&mut visitor);
-
+        if !visitor.fields.is_empty() {
+            visitor.message.push(' ');
+            visitor.message.push_str(&visitor.fields.join(" "));
+        }
         let entry = DaemonLogEntry {
             timestamp: Utc::now(),
             level: event.metadata().level().to_string(),
             target: event.metadata().target().to_string(),
-            message: visitor.message,
+            message: limit_message(visitor.message),
         };
+        match self.tx.try_send(LogCommand::Entry(entry)) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                if self.dropped.fetch_add(1, Ordering::Relaxed) == 0 {
+                    eprintln!("Daemon log queue is full; some log events will be dropped");
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                eprintln!("Daemon log writer is unavailable");
+            }
+        }
+    }
+}
 
-        let state = self.state.clone();
-        self.runtime.spawn(async move {
-            state.push(entry).await;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    #[test]
+    fn log_message_truncation_respects_utf8() {
+        let message = limit_message("🦀".repeat(MAX_MESSAGE_BYTES));
+        assert!(message.len() <= MAX_MESSAGE_BYTES);
+        assert!(message.ends_with(" [truncated]"));
+    }
+
+    #[tokio::test]
+    async fn flush_persists_structured_fields_without_credential_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = DaemonLogState::new(directory.path());
+        let (layer, drain) = DaemonLogLayer::new(state.clone(), tokio::runtime::Handle::current());
+        let subscriber = tracing_subscriber::registry().with(layer);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(runner_id = "abc", error = "offline", token = "private", "Operation failed");
         });
+        drain.flush().await.unwrap();
+        let recent = state.get_recent(None, 1, None).await;
+        assert_eq!(recent.len(), 1);
+        assert!(recent[0].message.contains("offline"));
+        assert!(recent[0].message.contains("runner_id"));
+        assert!(!recent[0].message.contains("private"));
     }
 }

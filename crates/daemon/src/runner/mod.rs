@@ -3165,11 +3165,22 @@ impl RunnerManager {
         } else {
             // A missing monitor is not proof that a process is absent.
             let config = self.get(id).await.context("Runner not found")?.config;
-            if config.mode == RunnerMode::Container {
-                let client = docker::connect()?;
-                docker::stop_existing_runner(&client, &config.name, &config.work_dir).await?;
-            } else {
-                kill_orphaned_processes(&config.work_dir).await?;
+            let cleanup = async {
+                if config.mode == RunnerMode::Container {
+                    let client = docker::connect()?;
+                    docker::stop_existing_runner(&client, &config.name, &config.work_dir).await
+                } else {
+                    kill_orphaned_processes(&config.work_dir).await
+                }
+            }.await;
+            if let Err(error) = cleanup {
+                if let Err(state_error) = self.update_state_with_error(id, RunnerState::Error,
+                    Some(format!("Runner termination unconfirmed: {error:#}"))).await
+                {
+                    tracing::error!(%state_error, runner_id = %id, "Cannot publish stop failure");
+                }
+                self.emit_state_event(id, "error");
+                return Err(error);
             }
             let mut runners = self.runners.write().await;
             if let Some(runner) = runners.get_mut(id) {
