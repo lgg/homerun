@@ -116,8 +116,12 @@ pub async fn rerun_workflow(
         .await
         .ok_or_else(|| (StatusCode::NOT_FOUND, format!("Runner '{id}' not found")))?;
 
-    let run_id = parse_run_id(&req.run_url, &runner.config.repo_owner, &runner.config.repo_name)
-        .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid run_url".to_string()))?;
+    let run_id = parse_run_id(
+        &req.run_url,
+        &runner.config.repo_owner,
+        &runner.config.repo_name,
+    )
+    .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid run_url".to_string()))?;
 
     let token = state.auth.token().await.ok_or_else(|| {
         (
@@ -167,8 +171,12 @@ pub async fn get_run_status(
         .await
         .ok_or_else(|| (StatusCode::NOT_FOUND, format!("Runner '{id}' not found")))?;
 
-    let run_id = parse_run_id(&req.run_url, &runner.config.repo_owner, &runner.config.repo_name)
-        .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid run_url".to_string()))?;
+    let run_id = parse_run_id(
+        &req.run_url,
+        &runner.config.repo_owner,
+        &runner.config.repo_name,
+    )
+    .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid run_url".to_string()))?;
 
     let token = state.auth.token().await.ok_or_else(|| {
         (
@@ -225,11 +233,42 @@ mod tests {
 
     #[test]
     fn rejects_run_ids_from_other_hosts_and_non_action_paths() {
-        assert_eq!(parse_run_id("https://example.com/owner/repo/actions/runs/123", "owner", "repo"), None);
-        assert_eq!(parse_run_id("https://github.com/owner/repo/runs/123", "owner", "repo"), None);
-        assert_eq!(parse_run_id("https://github.com/owner/repo/actions/runs/0", "owner", "repo"), None);
-        assert_eq!(parse_run_id("https://github.com/other/repo/actions/runs/123", "owner", "repo"), None);
-        assert_eq!(parse_run_id("https://github.com/OWNER/REPO/actions/runs/123", "owner", "repo"), Some(123));
+        assert_eq!(
+            parse_run_id(
+                "https://example.com/owner/repo/actions/runs/123",
+                "owner",
+                "repo"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_run_id("https://github.com/owner/repo/runs/123", "owner", "repo"),
+            None
+        );
+        assert_eq!(
+            parse_run_id(
+                "https://github.com/owner/repo/actions/runs/0",
+                "owner",
+                "repo"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_run_id(
+                "https://github.com/other/repo/actions/runs/123",
+                "owner",
+                "repo"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_run_id(
+                "https://github.com/OWNER/REPO/actions/runs/123",
+                "owner",
+                "repo"
+            ),
+            Some(123)
+        );
     }
 
     #[test]
@@ -250,7 +289,10 @@ mod tests {
 
     #[test]
     fn test_parse_run_id_no_runs_segment() {
-        assert_eq!(parse_run_id("https://github.com/owner/repo", "owner", "repo"), None);
+        assert_eq!(
+            parse_run_id("https://github.com/owner/repo", "owner", "repo"),
+            None
+        );
     }
 
     #[tokio::test]

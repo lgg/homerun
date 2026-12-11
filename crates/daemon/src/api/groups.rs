@@ -191,8 +191,10 @@ pub async fn stop_group(
     let mut results = Vec::new();
     for runner in &runners {
         let id = runner.config.id.clone();
-        if matches!(runner.state, RunnerState::Online | RunnerState::Busy | RunnerState::Stopping | RunnerState::Error)
-            || state.runner_manager.has_active_process(&id).await
+        if matches!(
+            runner.state,
+            RunnerState::Online | RunnerState::Busy | RunnerState::Stopping | RunnerState::Error
+        ) || state.runner_manager.has_active_process(&id).await
         {
             match state.runner_manager.stop_process(&id).await {
                 Ok(_) => results.push(GroupActionResult {
@@ -368,9 +370,17 @@ pub async fn scale_group(
     }
     if scaling_down && token.is_none() {
         for runner in &existing {
-            let configured = runner.config.work_dir.join(".runner").try_exists()
-                .and_then(|exists| if exists { Ok(true) } else {
-                    runner.config.work_dir.join(".runner_migrated").try_exists()
+            let configured = runner
+                .config
+                .work_dir
+                .join(".runner")
+                .try_exists()
+                .and_then(|exists| {
+                    if exists {
+                        Ok(true)
+                    } else {
+                        runner.config.work_dir.join(".runner_migrated").try_exists()
+                    }
                 })
                 .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
             if configured {
@@ -381,7 +391,7 @@ pub async fn scale_group(
             }
         }
     }
-     let response = state
+    let response = state
         .runner_manager
         .scale_group(&group_id, req.count)
         .await

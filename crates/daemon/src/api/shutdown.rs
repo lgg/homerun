@@ -93,9 +93,13 @@ async fn drain_and_shutdown(state: &AppState, preserve_services: bool) -> anyhow
     state.auth.cancel_pending_attempts().await;
     let drain = tokio::time::timeout(std::time::Duration::from_secs(120), async {
         let permit = state.drain_mutations().await?;
-        state.runner_manager.wait_for_lifecycle_operations_to_finish().await;
+        state
+            .runner_manager
+            .wait_for_lifecycle_operations_to_finish()
+            .await;
         Ok::<_, anyhow::Error>(permit)
-    }).await;
+    })
+    .await;
     let admitted = match drain {
         Ok(Ok(permit)) => permit,
         outcome => {
@@ -105,7 +109,9 @@ async fn drain_and_shutdown(state: &AppState, preserve_services: bool) -> anyhow
             state.reopen_mutation_admission();
             match outcome {
                 Ok(Err(error)) => return Err(error),
-                Err(_) => anyhow::bail!("Timed out draining admitted operations; daemon remains running"),
+                Err(_) => {
+                    anyhow::bail!("Timed out draining admitted operations; daemon remains running")
+                }
                 Ok(Ok(_)) => unreachable!(),
             }
         }
@@ -117,8 +123,13 @@ async fn drain_and_shutdown(state: &AppState, preserve_services: bool) -> anyhow
         if preserve_services && runner.config.mode == RunnerMode::Service {
             continue;
         }
-        let active = matches!(runner.state, RunnerState::Online | RunnerState::Busy | RunnerState::Stopping | RunnerState::Error)
-            || state.runner_manager.has_active_process(&runner.config.id).await;
+        let active = matches!(
+            runner.state,
+            RunnerState::Online | RunnerState::Busy | RunnerState::Stopping | RunnerState::Error
+        ) || state
+            .runner_manager
+            .has_active_process(&runner.config.id)
+            .await;
         if active {
             let manager = state.runner_manager.clone();
             let id = runner.config.id;
@@ -144,10 +155,16 @@ async fn drain_and_shutdown(state: &AppState, preserve_services: bool) -> anyhow
         state.runner_manager.cancel_shutdown_operation().await;
         state.reopen_mutation_admission();
         drop(admitted);
-        for id in stopped.into_iter().chain(failures.iter().map(|(id, _)| id.clone())) {
+        for id in stopped
+            .into_iter()
+            .chain(failures.iter().map(|(id, _)| id.clone()))
+        {
             state.runner_manager.schedule_recovery(id);
         }
-        let details = failures.into_iter().map(|(id, error)| format!("{id}: {error}")).collect::<Vec<_>>();
+        let details = failures
+            .into_iter()
+            .map(|(id, error)| format!("{id}: {error}"))
+            .collect::<Vec<_>>();
         anyhow::bail!("Cannot confirm runner termination: {}", details.join("; "));
     }
     state.scan_state.cancel_all().await;
@@ -215,7 +232,11 @@ mod tests {
     #[tokio::test]
     async fn duplicate_shutdown_cannot_acquire_lifecycle_admission() {
         let state = AppState::new_test();
-        state.runner_manager.begin_shutdown_operation().await.unwrap();
+        state
+            .runner_manager
+            .begin_shutdown_operation()
+            .await
+            .unwrap();
         let (status, _) = shutdown_with_service_status(state.clone(), false)
             .await
             .unwrap_err();
@@ -229,10 +250,11 @@ mod tests {
         use axum::{body::Body, http::Request};
         use tower::ServiceExt;
         let state = AppState::new_test();
-        let installed = tokio::task::spawn_blocking(crate::platform::service::try_is_daemon_installed)
-            .await
-            .unwrap()
-            .unwrap();
+        let installed =
+            tokio::task::spawn_blocking(crate::platform::service::try_is_daemon_installed)
+                .await
+                .unwrap()
+                .unwrap();
         let response = crate::server::create_router(state)
             .oneshot(
                 Request::builder()

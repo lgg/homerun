@@ -53,12 +53,27 @@ impl ScanState {
     ) -> Result<(), (StatusCode, String)> {
         let mut registry = self.active_scans.lock().await;
         if registry.closed {
-            return Err((StatusCode::SERVICE_UNAVAILABLE, "Scanner is shutting down".into()));
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Scanner is shutting down".into(),
+            ));
         }
-        if registry.active.contains_key(&scan_id) || registry.active.values().any(|scan| scan.kind == scan_type) {
-            return Err((StatusCode::CONFLICT, "A scan of this type or ID is already active".into()));
+        if registry.active.contains_key(&scan_id)
+            || registry.active.values().any(|scan| scan.kind == scan_type)
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "A scan of this type or ID is already active".into(),
+            ));
         }
-        registry.active.insert(scan_id, ActiveScan { kind: scan_type.to_owned(), cancel, committing: false });
+        registry.active.insert(
+            scan_id,
+            ActiveScan {
+                kind: scan_type.to_owned(),
+                cancel,
+                committing: false,
+            },
+        );
         Ok(())
     }
 
@@ -182,7 +197,10 @@ async fn persist_scan_outcome(
         anyhow::bail!("Incomplete scan; previous results preserved");
     }
     if !outcome.failed_repos.is_empty() {
-        anyhow::bail!("Partial scan: {} repository checks failed; previous results preserved", outcome.failed_repos.len());
+        anyhow::bail!(
+            "Partial scan: {} repository checks failed; previous results preserved",
+            outcome.failed_repos.len()
+        );
     }
     let _guard = state.persistence_lock.lock().await;
     let existing = persistence::load_scan_results(path)
@@ -244,25 +262,27 @@ async fn finish_scan(
             checked: outcome.checked,
             total: outcome.total,
         },
-        Ok(outcome) => match persist_scan_outcome(state, path, scan_type, scan_id, &outcome).await {
-            Ok(false) => ScanProgressEvent::Cancelled {
-                scan_id: scan_id.to_owned(),
-                scan_type: scan_type.to_owned(),
-                checked: outcome.checked,
-                total: outcome.total,
-            },
-            Ok(true) => ScanProgressEvent::Done {
-                scan_id: scan_id.to_owned(),
-                scan_type: scan_type.to_owned(),
-                total_found: outcome.results.len(),
-                total_checked: outcome.checked,
-            },
-            Err(error) => ScanProgressEvent::Failed {
-                scan_id: scan_id.to_owned(),
-                scan_type: scan_type.to_owned(),
-                message: format!("{error:#}"),
-            },
-        },
+        Ok(outcome) => {
+            match persist_scan_outcome(state, path, scan_type, scan_id, &outcome).await {
+                Ok(false) => ScanProgressEvent::Cancelled {
+                    scan_id: scan_id.to_owned(),
+                    scan_type: scan_type.to_owned(),
+                    checked: outcome.checked,
+                    total: outcome.total,
+                },
+                Ok(true) => ScanProgressEvent::Done {
+                    scan_id: scan_id.to_owned(),
+                    scan_type: scan_type.to_owned(),
+                    total_found: outcome.results.len(),
+                    total_checked: outcome.checked,
+                },
+                Err(error) => ScanProgressEvent::Failed {
+                    scan_id: scan_id.to_owned(),
+                    scan_type: scan_type.to_owned(),
+                    message: format!("{error:#}"),
+                },
+            }
+        }
         Err(error) => ScanProgressEvent::Failed {
             scan_id: scan_id.to_owned(),
             scan_type: scan_type.to_owned(),
@@ -278,7 +298,8 @@ async fn finish_scan(
 pub async fn scan_local_stream(
     State(state): State<AppState>,
     Json(body): Json<LocalStreamRequest>,
-) -> Result<Sse<impl futures::stream::Stream<Item = Result<Event, Infallible>>>, (StatusCode, String)> {
+) -> Result<Sse<impl futures::stream::Stream<Item = Result<Event, Infallible>>>, (StatusCode, String)>
+{
     let labels = state.config.read().await.preferences.scan_labels.clone();
     let results_path = state.config.read().await.scan_results_path();
     let scan_id = body
@@ -297,10 +318,16 @@ pub async fn scan_local_stream(
     let task_scan_id = scan_id.clone();
 
     tokio::spawn(async move {
-        let scan = scan_local_with_progress(&body.path, &labels, &task_scan_id, cancel.clone(), move |event| {
-            let tx = progress_tx.clone();
-            async move { send_scan_progress(&tx, event).await }
-        });
+        let scan = scan_local_with_progress(
+            &body.path,
+            &labels,
+            &task_scan_id,
+            cancel.clone(),
+            move |event| {
+                let tx = progress_tx.clone();
+                async move { send_scan_progress(&tx, event).await }
+            },
+        );
         let result = tokio::select! {
             result = scan => result,
             _ = tx.closed() => {
@@ -309,7 +336,16 @@ pub async fn scan_local_stream(
             }
         };
 
-        finish_scan(&scan_state, &results_path, "local", &task_scan_id, &cancel, result, &tx).await;
+        finish_scan(
+            &scan_state,
+            &results_path,
+            "local",
+            &task_scan_id,
+            &cancel,
+            result,
+            &tx,
+        )
+        .await;
     });
 
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(stream_event);
@@ -342,10 +378,16 @@ pub async fn scan_remote_stream(
     let task_scan_id = scan_id.clone();
 
     tokio::spawn(async move {
-        let scan = scan_remote_with_progress(&client, &labels, &task_scan_id, cancel.clone(), move |event| {
-            let tx = progress_tx.clone();
-            async move { send_scan_progress(&tx, event).await }
-        });
+        let scan = scan_remote_with_progress(
+            &client,
+            &labels,
+            &task_scan_id,
+            cancel.clone(),
+            move |event| {
+                let tx = progress_tx.clone();
+                async move { send_scan_progress(&tx, event).await }
+            },
+        );
         let result = tokio::select! {
             result = scan => result,
             _ = tx.closed() => {
@@ -354,7 +396,16 @@ pub async fn scan_remote_stream(
             }
         };
 
-        finish_scan(&scan_state, &results_path, "remote", &task_scan_id, &cancel, result, &tx).await;
+        finish_scan(
+            &scan_state,
+            &results_path,
+            "remote",
+            &task_scan_id,
+            &cancel,
+            result,
+            &tx,
+        )
+        .await;
     });
 
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(stream_event);
@@ -403,7 +454,9 @@ mod tests {
             remote_results: Vec::new(),
             merged_results: Vec::new(),
         };
-        persistence::save_scan_results(&path, &original).await.unwrap();
+        persistence::save_scan_results(&path, &original)
+            .await
+            .unwrap();
         let before = tokio::fs::read(&path).await.unwrap();
         let outcome = ScanOutcome {
             results: Vec::new(),
@@ -412,7 +465,11 @@ mod tests {
             cancelled: false,
             failed_repos: vec!["owner/repo".into()],
         };
-        assert!(persist_scan_outcome(&ScanState::new(), &path, "local", "partial", &outcome).await.is_err());
+        assert!(
+            persist_scan_outcome(&ScanState::new(), &path, "local", "partial", &outcome)
+                .await
+                .is_err()
+        );
         assert_eq!(tokio::fs::read(&path).await.unwrap(), before);
     }
 
@@ -420,16 +477,29 @@ mod tests {
     async fn cancelled_scan_cannot_commit_and_committing_scan_cannot_be_cancelled() {
         let state = ScanState::new();
         let token = tokio_util::sync::CancellationToken::new();
-        state.register("first".into(), "local", token).await.unwrap();
+        state
+            .register("first".into(), "local", token)
+            .await
+            .unwrap();
         assert!(state.cancel("first").await);
         assert!(!state.begin_commit("first").await);
         state.remove("first").await;
         let token = tokio_util::sync::CancellationToken::new();
-        state.register("second".into(), "local", token).await.unwrap();
+        state
+            .register("second".into(), "local", token)
+            .await
+            .unwrap();
         assert!(state.begin_commit("second").await);
         assert!(!state.cancel("second").await);
         state.cancel_all().await;
-        assert!(state.register("third".into(), "remote", tokio_util::sync::CancellationToken::new()).await.is_err());
+        assert!(state
+            .register(
+                "third".into(),
+                "remote",
+                tokio_util::sync::CancellationToken::new()
+            )
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -542,9 +612,18 @@ mod tests {
     async fn test_scan_state_registers_and_cancels_by_id() {
         let state = super::ScanState::new();
         let token = tokio_util::sync::CancellationToken::new();
-        state.register("scan-1".to_string(), "local", token.clone()).await.unwrap();
-        assert!(state.register("scan-1".to_string(), "remote", token.clone()).await.is_err());
-        assert!(state.register("scan-2".to_string(), "local", token.clone()).await.is_err());
+        state
+            .register("scan-1".to_string(), "local", token.clone())
+            .await
+            .unwrap();
+        assert!(state
+            .register("scan-1".to_string(), "remote", token.clone())
+            .await
+            .is_err());
+        assert!(state
+            .register("scan-2".to_string(), "local", token.clone())
+            .await
+            .is_err());
 
         assert!(state.contains("scan-1").await);
         assert!(state.cancel("scan-1").await);

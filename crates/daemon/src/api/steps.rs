@@ -36,7 +36,10 @@ pub async fn get_step_logs(
     if state.auth.token().await.is_none() {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    state.runner_manager.get_step_logs(&id, step_number).await
+    state
+        .runner_manager
+        .get_step_logs(&id, step_number)
+        .await
         .map_err(|error| {
             tracing::warn!(runner_id = %id, %error, "Cannot retrieve step logs");
             StatusCode::BAD_GATEWAY

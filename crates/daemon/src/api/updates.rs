@@ -82,7 +82,9 @@ mod tests {
         if status == StatusCode::OK {
             let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert!(value["update_available"].is_boolean());
-            assert!(value["latest"].as_str().is_some_and(|version| !version.is_empty()));
+            assert!(value["latest"]
+                .as_str()
+                .is_some_and(|version| !version.is_empty()));
         } else {
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
             assert!(!bytes.is_empty());
