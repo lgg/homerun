@@ -167,6 +167,76 @@ where
     })
 }
 
+const MAX_EXPANDED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 50_000;
+
+fn extract_zip<R: std::io::Read + std::io::Seek>(
+    reader: R,
+    destination: &Path,
+    max_bytes: u64,
+    max_entries: usize,
+) -> Result<()> {
+    use std::io::Read;
+    let mut archive = zip::ZipArchive::new(reader)?;
+    if archive.len() > max_entries {
+        anyhow::bail!("Runner ZIP contains too many entries");
+    }
+    let mut remaining = max_bytes;
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index)?;
+        let relative = entry
+            .enclosed_name()
+            .context("Unsafe path in runner ZIP")?;
+        if relative.as_os_str().is_empty()
+            || relative
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+            || entry.is_symlink()
+        {
+            anyhow::bail!("Unsupported path or link in runner ZIP");
+        }
+        let output = destination.join(relative);
+        if entry.is_dir() {
+            std::fs::create_dir_all(output)?;
+            continue;
+        }
+        let expected = entry.size();
+        if expected > remaining {
+            anyhow::bail!("Runner ZIP exceeds expanded size limit");
+        }
+        if let Some(parent) = output.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&output)?;
+        let written = std::io::copy(&mut entry.take(remaining + 1), &mut file)?;
+        if written > remaining || written != expected {
+            anyhow::bail!("Runner ZIP contains an oversized or inconsistent entry");
+        }
+        remaining -= written;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn zip_extraction_rejects_expansion_and_entry_limits() {
+    use std::io::{Cursor, Write};
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    writer
+        .start_file("file.txt", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(b"12345").unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+    let dir = tempfile::tempdir().unwrap();
+    assert!(extract_zip(Cursor::new(&bytes), dir.path(), 4, 10).is_err());
+    assert!(extract_zip(Cursor::new(&bytes), dir.path(), 10, 0).is_err());
+    extract_zip(Cursor::new(bytes), dir.path(), 10, 10).unwrap();
+    assert_eq!(std::fs::read(dir.path().join("file.txt")).unwrap(), b"12345");
+}
+
 async fn download_and_extract(
     runner_dir: PathBuf,
     version: &str,
@@ -249,9 +319,7 @@ async fn download_and_extract(
         let dir_clone = runner_dir.clone();
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let file = std::fs::File::open(&archive_clone)?;
-            let mut archive = zip::ZipArchive::new(file)?;
-            archive.extract(&dir_clone)?;
-            Ok(())
+            extract_zip(file, &dir_clone, MAX_EXPANDED_BYTES, MAX_ARCHIVE_ENTRIES)
         })
         .await
         .context("Zip extraction task panicked")??;
