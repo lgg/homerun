@@ -2,6 +2,7 @@ use crate::runner::LogEntry;
 use crate::server::AppState;
 use axum::{
     extract::{Path, State},
+    http::StatusCode,
     response::sse::{Event, Sse},
     Json,
 };
@@ -36,22 +37,28 @@ where
 pub async fn stream_logs(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Sse<impl Stream<Item = Result<Event, io::Error>>> {
+) -> Result<Sse<impl Stream<Item = Result<Event, io::Error>>>, StatusCode> {
+    if state.runner_manager.get(&id).await.is_none() {
+        return Err(StatusCode::NOT_FOUND);
+    }
     let stream = log_event_stream(state.runner_manager.subscribe_logs(), move |log| {
         log.runner_id == id
     });
-    Sse::new(futures::StreamExt::take_until(
+    Ok(Sse::new(futures::StreamExt::take_until(
         stream,
         state.shutdown.cancelled_owned(),
-    ))
+    )))
 }
 
 pub async fn recent_logs(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Json<Vec<LogEntry>> {
+) -> Result<Json<Vec<LogEntry>>, StatusCode> {
+    if state.runner_manager.get(&id).await.is_none() {
+        return Err(StatusCode::NOT_FOUND);
+    }
     let logs = state.runner_manager.get_recent_logs(&id).await;
-    Json(logs)
+    Ok(Json(logs))
 }
 
 #[cfg(test)]
@@ -83,7 +90,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_stream_logs_returns_200() {
+    async fn test_stream_logs_returns_404_for_unknown_runner() {
         let state = AppState::new_test();
         let app = create_router(state);
 
@@ -97,11 +104,11 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
-    async fn test_recent_logs_returns_200_with_empty_array_for_unknown_runner() {
+    async fn test_recent_logs_returns_404_for_unknown_runner() {
         let state = AppState::new_test();
         let app = create_router(state);
 
@@ -115,12 +122,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(json, serde_json::json!([]));
     }
 }

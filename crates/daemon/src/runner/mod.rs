@@ -2,6 +2,7 @@ pub mod binary;
 pub mod docker;
 pub mod history;
 mod log_tail;
+mod bounded_logs;
 pub mod process;
 pub mod state;
 pub mod step_log_cache;
@@ -128,7 +129,7 @@ pub struct RunnerManager {
     /// a save concurrently, and unsynchronized writes can truncate runners.json.
     persistence_lock: Arc<Mutex<()>>,
     /// Serialize group resizing requests across desktop and CLI clients.
-    pub(crate) group_scale_lock: Arc<Mutex<()>>,
+    group_mutation_locks: Arc<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
     auth_manager: Option<AuthManager>,
     step_watcher: WorkerLogWatcher,
     pub step_log_cache: step_log_cache::StepLogCache,
@@ -216,7 +217,7 @@ impl RunnerManager {
             lifecycle_operations: Arc::new(Mutex::new(LifecycleOperations::default())),
             update_lock: Arc::new(Mutex::new(())),
             persistence_lock: Arc::new(Mutex::new(())),
-            group_scale_lock: Arc::new(Mutex::new(())),
+            group_mutation_locks: Arc::new(Mutex::new(HashMap::new())),
             auth_manager: None,
             step_watcher: WorkerLogWatcher::new(),
             step_log_cache: step_log_cache::StepLogCache::new(),
@@ -495,6 +496,20 @@ impl RunnerManager {
 
     pub fn log_sender(&self) -> &broadcast::Sender<LogEntry> {
         &self.log_tx
+    }
+
+    async fn record_runner_log(&self, mut entry: LogEntry) -> bool {
+        // Hold the runner read guard until insertion and publication finish.
+        // Durable deletion then removes its buffer; late readers cannot recreate it.
+        let runners = self.runners.read().await;
+        if !runners.contains_key(&entry.runner_id) {
+            return false;
+        }
+        entry.line = bounded_logs::limit_line(entry.line);
+        let mut logs = self.recent_logs.write().await;
+        bounded_logs::insert(&mut logs, entry.clone(), RECENT_LOGS_MAX);
+        let _ = self.log_tx.send(entry);
+        true
     }
 
     pub async fn get_recent_logs(&self, runner_id: &str) -> Vec<LogEntry> {
@@ -972,16 +987,8 @@ impl RunnerManager {
                         line: stdout_line.to_string(),
                         stream: "stdout".to_string(),
                     };
-                    let _ = manager.log_tx.send(entry.clone());
-                    {
-                        let mut map = manager.recent_logs.write().await;
-                        let dq = map
-                            .entry(runner_id.to_string())
-                            .or_insert_with(VecDeque::new);
-                        dq.push_back(entry);
-                        if dq.len() > RECENT_LOGS_MAX {
-                            dq.pop_front();
-                        }
+                    if !manager.record_runner_log(entry).await {
+                        return;
                     }
                 }
 
@@ -1490,6 +1497,23 @@ impl RunnerManager {
             .collect()
     }
 
+    /// Serialize group membership mutations without blocking other groups.
+    pub(crate) async fn lock_group(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.group_mutation_locks.lock().await;
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            match locks.get(id).and_then(std::sync::Weak::upgrade) {
+                Some(lock) => lock,
+                None => {
+                    let lock = Arc::new(Mutex::new(()));
+                    locks.insert(id.to_owned(), Arc::downgrade(&lock));
+                    lock
+                }
+            }
+        };
+        lock.lock_owned().await
+    }
+
     pub async fn scale_group(
         &self,
         group_id: &str,
@@ -1991,6 +2015,7 @@ impl RunnerManager {
         // references this runner. A failed write therefore cannot resurrect a
         // deleted runner with a missing work directory on the next launch.
         self.processes.write().await.remove(id);
+        self.recent_logs.write().await.remove(id);
         if let Err(error) = self.delete_job_history(id).await {
             tracing::warn!(runner_id = %id, %error, "Deleted runner history cleanup failed");
         }
@@ -2442,8 +2467,6 @@ impl RunnerManager {
         // 5c. Spawn log reader tasks
         if let Some(stdout) = stdout {
             let parse_stdout_events = !cfg!(windows) || config.mode == RunnerMode::Container;
-            let log_tx = self.log_tx.clone();
-            let recent_logs = self.recent_logs.clone();
             let runners = self.runners.clone();
             let step_watcher = self.step_watcher.clone();
             let job_history_arc = self.job_history.clone();
@@ -2452,27 +2475,18 @@ impl RunnerManager {
             let auth_manager_for_logs = self.clone();
             let rid = id.to_string();
             tokio::spawn(async move {
-                use tokio::io::{AsyncBufReadExt, BufReader};
-                let reader = BufReader::new(stdout);
-                let mut lines = reader.lines();
-                while let Ok(Some(line)) = lines.next_line().await {
+                let mut reader = tokio::io::BufReader::new(stdout);
+                while let Ok(Some((line, complete))) = bounded_logs::read_line(&mut reader).await {
                     let entry = LogEntry {
                         runner_id: rid.clone(),
                         timestamp: chrono::Utc::now(),
                         line: line.clone(),
                         stream: "stdout".to_string(),
                     };
-                    let _ = log_tx.send(entry.clone());
-                    // Store in ring buffer
-                    {
-                        let mut map = recent_logs.write().await;
-                        let dq = map.entry(rid.clone()).or_insert_with(VecDeque::new);
-                        dq.push_back(entry);
-                        if dq.len() > RECENT_LOGS_MAX {
-                            dq.pop_front();
-                        }
+                    if !auth_manager_for_logs.record_runner_log(entry).await {
+                        break;
                     }
-                    if !parse_stdout_events {
+                    if !parse_stdout_events || !complete {
                         continue;
                     }
                     // Parse job events from stdout
@@ -2763,29 +2777,19 @@ impl RunnerManager {
             });
         }
         if let Some(stderr) = stderr {
-            let log_tx = self.log_tx.clone();
-            let recent_logs = self.recent_logs.clone();
+            let manager = self.clone();
             let rid = id.to_string();
             tokio::spawn(async move {
-                use tokio::io::{AsyncBufReadExt, BufReader};
-                let reader = BufReader::new(stderr);
-                let mut lines = reader.lines();
-                while let Ok(Some(line)) = lines.next_line().await {
+                let mut reader = tokio::io::BufReader::new(stderr);
+                while let Ok(Some((line, _))) = bounded_logs::read_line(&mut reader).await {
                     let entry = LogEntry {
                         runner_id: rid.clone(),
                         timestamp: chrono::Utc::now(),
                         line,
                         stream: "stderr".to_string(),
                     };
-                    let _ = log_tx.send(entry.clone());
-                    // Store in ring buffer
-                    {
-                        let mut map = recent_logs.write().await;
-                        let dq = map.entry(rid.clone()).or_insert_with(VecDeque::new);
-                        dq.push_back(entry);
-                        if dq.len() > RECENT_LOGS_MAX {
-                            dq.pop_front();
-                        }
+                    if !manager.record_runner_log(entry).await {
+                        break;
                     }
                 }
             });
@@ -4403,6 +4407,38 @@ name"
     }
 
     // ── recent_logs ────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn deleted_runner_cannot_recreate_log_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::with_base_dir(dir.path().join(".homerun"));
+        config.ensure_dirs().unwrap();
+        let manager = RunnerManager::new(config);
+        let runner = manager.create("owner/repo", None, None, None, None, None).await.unwrap();
+        let id = runner.config.id;
+        let entry = LogEntry {
+            runner_id: id.clone(),
+            timestamp: chrono::Utc::now(),
+            line: "test".into(),
+            stream: "stdout".into(),
+        };
+        assert!(manager.record_runner_log(entry.clone()).await);
+        manager.delete(&id).await.unwrap();
+        assert!(!manager.record_runner_log(entry).await);
+        assert!(!manager.recent_logs.read().await.contains_key(&id));
+    }
+
+    #[tokio::test]
+    async fn group_locks_serialize_same_group_but_not_other_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = RunnerManager::new(Config::with_base_dir(dir.path().join(".homerun")));
+        let first = manager.lock_group("one").await;
+        let second = tokio::time::timeout(std::time::Duration::from_secs(1), manager.lock_group("two")).await.unwrap();
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), manager.lock_group("one")).await.is_err());
+        drop(first);
+        let again = tokio::time::timeout(std::time::Duration::from_secs(1), manager.lock_group("one")).await.unwrap();
+        drop((again, second));
+    }
 
     #[tokio::test]
     async fn test_get_recent_logs_empty_for_unknown_runner() {
