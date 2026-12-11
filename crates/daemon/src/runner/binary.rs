@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tokio::sync::Mutex;
 
@@ -9,6 +10,7 @@ static DOWNLOAD_LOCK: Mutex<()> = Mutex::const_new(());
 /// scripts have been verified. Its presence distinguishes a complete cache
 /// from a directory left behind by an interrupted/failed extraction.
 const CACHE_READY_MARKER: &str = ".homerun-cache-ready";
+const VERIFIED_MARKER: &[u8] = b"verified-v2\n";
 
 fn runner_script_name(os: &str, base: &str) -> String {
     if os == "win" {
@@ -21,12 +23,12 @@ fn runner_script_name(os: &str, base: &str) -> String {
 fn cache_is_ready(runner_dir: &Path, os: &str) -> bool {
     use std::io::Read;
     let marker_path = runner_dir.join(CACHE_READY_MARKER);
-    let mut marker = Vec::with_capacity(7);
+    let mut marker = Vec::with_capacity(VERIFIED_MARKER.len());
     marker_path.is_file()
         && std::fs::File::open(marker_path)
-            .and_then(|file| file.take(7).read_to_end(&mut marker))
+            .and_then(|file| file.take(VERIFIED_MARKER.len() as u64 + 1).read_to_end(&mut marker))
             .is_ok()
-        && marker == b"ready\n"
+        && marker == VERIFIED_MARKER
         && runner_dir.join(runner_script_name(os, "run")).is_file()
         && runner_dir.join(runner_script_name(os, "config")).is_file()
 }
@@ -237,6 +239,62 @@ fn zip_extraction_rejects_expansion_and_entry_limits() {
     assert_eq!(std::fs::read(dir.path().join("file.txt")).unwrap(), b"12345");
 }
 
+#[derive(serde::Deserialize)]
+struct ReleaseAsset {
+    name: String,
+    digest: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ReleaseMetadata {
+    tag_name: String,
+    assets: Vec<ReleaseAsset>,
+}
+
+fn expected_asset_digest(metadata: ReleaseMetadata, version: &str, name: &str) -> Result<String> {
+    if metadata.tag_name != format!("v{version}") {
+        anyhow::bail!("Runner metadata refers to an unexpected release");
+    }
+    let mut matching = metadata.assets.into_iter().filter(|asset| asset.name == name);
+    let digest = matching
+        .next()
+        .and_then(|asset| asset.digest)
+        .context("No SHA-256 digest published for the runner archive")?;
+    if matching.next().is_some() {
+        anyhow::bail!("Ambiguous runner archive metadata");
+    }
+    let digest = digest.strip_prefix("sha256:").context("Unsupported runner digest algorithm")?;
+    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        anyhow::bail!("Invalid runner archive SHA-256 digest");
+    }
+    Ok(digest.to_ascii_lowercase())
+}
+
+async fn fetch_asset_digest(client: &reqwest::Client, version: &str, name: &str) -> Result<String> {
+    let mut response = client
+        .get(format!("https://api.github.com/repos/actions/runner/releases/tags/v{version}"))
+        .header("User-Agent", "homerun-runner-manager")
+        .send()
+        .await?
+        .error_for_status()?;
+    const MAX_METADATA_BYTES: usize = 2 * 1024 * 1024;
+    let mut metadata = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > MAX_METADATA_BYTES.saturating_sub(metadata.len()) {
+            anyhow::bail!("Runner release metadata exceeds size limit");
+        }
+        metadata.extend_from_slice(&chunk);
+    }
+    expected_asset_digest(serde_json::from_slice(&metadata)?, version, name)
+}
+
+fn verify_digest(hasher: Sha256, expected: &str) -> Result<()> {
+    if format!("{:x}", hasher.finalize()) != expected {
+        anyhow::bail!("Runner archive SHA-256 mismatch");
+    }
+    Ok(())
+}
+
 async fn download_and_extract(
     runner_dir: PathBuf,
     version: &str,
@@ -273,6 +331,11 @@ async fn download_and_extract(
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(std::time::Duration::from_secs(300))
         .build()?;
+    let ext = if os == "win" { "zip" } else { "tar.gz" };
+    let archive_name = format!("actions-runner-{os}-{arch}-{version}.{ext}");
+    let expected_digest = fetch_asset_digest(&client, version, &archive_name)
+        .await
+        .context("Cannot verify runner release integrity")?;
     let response = client
         .get(&url)
         .send()
@@ -283,8 +346,7 @@ async fn download_and_extract(
         anyhow::bail!("Failed to download runner: HTTP {}", response.status());
     }
 
-    let ext = if os == "win" { "zip" } else { "tar.gz" };
-    let archive_path = runner_dir.join(format!("actions-runner-{os}-{arch}-{version}.{ext}"));
+    let archive_path = runner_dir.join(archive_name);
 
     use tokio::io::AsyncWriteExt;
     const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
@@ -297,15 +359,18 @@ async fn download_and_extract(
     let mut response = response;
     let mut archive = tokio::fs::File::create(&archive_path).await?;
     let mut downloaded = 0u64;
+    let mut hasher = Sha256::new();
     while let Some(chunk) = response.chunk().await? {
         downloaded = downloaded.saturating_add(chunk.len() as u64);
         if downloaded > MAX_ARCHIVE_BYTES {
             anyhow::bail!("Runner archive exceeds the download size limit");
         }
+        hasher.update(&chunk);
         archive.write_all(&chunk).await?;
     }
     archive.sync_all().await?;
     drop(archive);
+    verify_digest(hasher, &expected_digest)?;
 
     tracing::info!("Extracting runner archive to {:?}", runner_dir);
 
@@ -324,14 +389,15 @@ async fn download_and_extract(
         .await
         .context("Zip extraction task panicked")??;
     } else {
-        let status = tokio::process::Command::new("tar")
+        let status = tokio::time::timeout(std::time::Duration::from_secs(120), tokio::process::Command::new("tar")
             .kill_on_drop(true)
             .arg("xzf")
             .arg(&archive_path)
             .arg("-C")
             .arg(&runner_dir)
-            .status()
+            .status())
             .await
+            .context("Runner tar extraction timed out")?
             .context("Failed to run tar to extract runner archive")?;
 
         if !status.success() {
@@ -357,7 +423,7 @@ async fn download_and_extract(
     let marker_path = runner_dir.join(CACHE_READY_MARKER);
     let temp_marker = runner_dir.join(".homerun-cache-ready.tmp");
     let mut marker = tokio::fs::File::create(&temp_marker).await?;
-    marker.write_all(b"ready\n").await?;
+    marker.write_all(VERIFIED_MARKER).await?;
     marker.sync_all().await?;
     drop(marker);
     tokio::fs::rename(&temp_marker, &marker_path)
@@ -372,6 +438,25 @@ async fn download_and_extract(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_missing_or_mismatched_asset_digest() {
+        let name = "actions-runner-win-x64-2.321.0.zip";
+        let digest = format!("{:x}", Sha256::digest(b"verified archive"));
+        let metadata = |value: Option<String>| ReleaseMetadata {
+            tag_name: "v2.321.0".into(),
+            assets: vec![ReleaseAsset { name: name.into(), digest: value }],
+        };
+        assert!(expected_asset_digest(metadata(None), "2.321.0", name).is_err());
+        assert!(expected_asset_digest(metadata(Some("sha256:invalid".into())), "2.321.0", name).is_err());
+        let expected = expected_asset_digest(metadata(Some(format!("sha256:{digest}"))), "2.321.0", name).unwrap();
+        let mut valid = Sha256::new();
+        valid.update(b"verified archive");
+        assert!(verify_digest(valid, &expected).is_ok());
+        let mut invalid = Sha256::new();
+        invalid.update(b"corrupted archive");
+        assert!(verify_digest(invalid, &expected).is_err());
+    }
 
     #[tokio::test]
     async fn cache_transaction_keeps_lock_after_caller_disconnects() {
@@ -488,7 +573,7 @@ mod tests {
             "scripts alone must not make an interrupted extraction a cache hit"
         );
 
-        std::fs::write(tmp.path().join(CACHE_READY_MARKER), "ready\n").unwrap();
+        std::fs::write(tmp.path().join(CACHE_READY_MARKER), VERIFIED_MARKER).unwrap();
         assert!(cache_is_ready(tmp.path(), "linux"));
     }
 
@@ -497,11 +582,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("run.sh"), "run").unwrap();
         std::fs::write(tmp.path().join("config.sh"), "config").unwrap();
-        for marker in ["", "rea", "ready", "invalid\n"] {
+        for marker in ["", "rea", "ready", "ready\n", "invalid\n"] {
             std::fs::write(tmp.path().join(CACHE_READY_MARKER), marker).unwrap();
             assert!(!cache_is_ready(tmp.path(), "linux"), "{marker:?}");
         }
-        std::fs::write(tmp.path().join(CACHE_READY_MARKER), "ready\n").unwrap();
+        std::fs::write(tmp.path().join(CACHE_READY_MARKER), VERIFIED_MARKER).unwrap();
         assert!(cache_is_ready(tmp.path(), "linux"));
     }
 
@@ -518,7 +603,7 @@ mod tests {
     #[test]
     fn test_cache_marker_requires_both_scripts() {
         let tmp = tempfile::tempdir().expect("failed to create temp dir");
-        std::fs::write(tmp.path().join(CACHE_READY_MARKER), "ready\n").unwrap();
+        std::fs::write(tmp.path().join(CACHE_READY_MARKER), VERIFIED_MARKER).unwrap();
         std::fs::write(tmp.path().join("run.sh"), "#!/bin/bash\n").unwrap();
 
         assert!(!cache_is_ready(tmp.path(), "linux"));
@@ -530,7 +615,7 @@ mod tests {
     #[test]
     fn test_cache_ready_uses_target_os_script_extension() {
         let tmp = tempfile::tempdir().expect("failed to create temp dir");
-        std::fs::write(tmp.path().join(CACHE_READY_MARKER), "ready\n").unwrap();
+        std::fs::write(tmp.path().join(CACHE_READY_MARKER), VERIFIED_MARKER).unwrap();
         std::fs::write(tmp.path().join("run.sh"), "#!/bin/bash\n").unwrap();
         std::fs::write(tmp.path().join("config.sh"), "#!/bin/bash\n").unwrap();
 
@@ -551,7 +636,7 @@ mod tests {
             .expect("failed to write run script");
         std::fs::write(runner_dir.join("config.sh"), "#!/bin/bash\necho config")
             .expect("failed to write config script");
-        std::fs::write(runner_dir.join(CACHE_READY_MARKER), "ready\n")
+        std::fs::write(runner_dir.join(CACHE_READY_MARKER), VERIFIED_MARKER)
             .expect("failed to write marker");
 
         assert!(cache_is_ready(&runner_dir, "linux"));
