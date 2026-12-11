@@ -149,8 +149,8 @@ mod macos {
     }
 
     /// Returns true if the launchd plist is installed at the expected location.
-    pub fn is_daemon_installed() -> bool {
-        plist_path().map(|p| p.exists()).unwrap_or(false)
+    pub fn try_is_daemon_installed() -> Result<bool> {
+        Ok(plist_path()?.try_exists()?)
     }
 }
 
@@ -195,7 +195,7 @@ mod windows {
     /// Remove the HomeRun daemon from the Windows Registry Run key.
     pub fn uninstall_daemon_service() -> Result<()> {
         // Query first instead of parsing localized `reg delete` error text.
-        if !is_daemon_installed() {
+        if !try_is_daemon_installed()? {
             tracing::info!("Daemon Registry Run entry is not installed");
             return Ok(());
         }
@@ -221,14 +221,51 @@ mod windows {
     }
 
     /// Returns true if the HomeRun daemon is registered in the Windows Registry Run key.
-    pub fn is_daemon_installed() -> bool {
-        std::process::Command::new("reg")
-            .args(["query", &format!("HKCU\\{}", REG_KEY), "/v", REG_VALUE])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+    pub fn try_is_daemon_installed() -> Result<bool> {
+        use windows_sys::Win32::System::Registry::{
+            RegGetValueW, HKEY_CURRENT_USER, RRF_RT_ANY,
+        };
+
+        let key: Vec<u16> = REG_KEY.encode_utf16().chain([0]).collect();
+        let value: Vec<u16> = REG_VALUE.encode_utf16().chain([0]).collect();
+        let mut size = 0;
+        // Both strings are NUL-terminated and the output size is writable.
+        // No value data is requested.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_ANY,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        registry_presence(status)
+    }
+
+    fn registry_presence(status: u32) -> Result<bool> {
+        use windows_sys::Win32::Foundation::{
+            ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
+        };
+        match status {
+            ERROR_SUCCESS => Ok(true),
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(false),
+            code => Err(std::io::Error::from_raw_os_error(code as i32))
+                .context("Cannot inspect daemon registry entry"),
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn registry_access_failure_is_not_absence() {
+        use windows_sys::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS,
+        };
+        assert!(registry_presence(ERROR_SUCCESS).unwrap());
+        assert!(!registry_presence(ERROR_FILE_NOT_FOUND).unwrap());
+        assert!(registry_presence(ERROR_ACCESS_DENIED).is_err());
     }
 }
 
@@ -245,8 +282,8 @@ mod linux_stub {
         anyhow::bail!("Auto-start is not yet supported on Linux")
     }
 
-    pub fn is_daemon_installed() -> bool {
-        false
+    pub fn try_is_daemon_installed() -> Result<bool> {
+        Ok(false)
     }
 }
 
@@ -256,6 +293,16 @@ pub use linux_stub::*;
 pub use macos::*;
 #[cfg(windows)]
 pub use windows::*;
+
+pub fn is_daemon_installed() -> bool {
+    match try_is_daemon_installed() {
+        Ok(installed) => installed,
+        Err(error) => {
+            tracing::warn!(%error, "Cannot inspect daemon service; treating status as potentially installed");
+            true
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
