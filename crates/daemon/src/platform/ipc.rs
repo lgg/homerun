@@ -54,9 +54,21 @@ pub mod named_pipe {
         /// Wait for a client to connect, then return the connected pipe.
         async fn accept_client(&mut self) -> io::Result<NamedPipeServer> {
             // Wait for a client on the current instance.
-            self.current.connect().await?;
-            // Create a replacement instance for the next caller.
-            let new_server = ServerOptions::new().create(&self.pipe_name)?;
+            if let Err(error) = self.current.connect().await {
+                let replacement = ServerOptions::new().create(&self.pipe_name)?;
+                self.current = replacement;
+                return Err(error);
+            }
+            // Reserve the next listener before handing off the connected pipe.
+            let new_server = match ServerOptions::new().create(&self.pipe_name) {
+                Ok(server) => server,
+                Err(error) => {
+                    if let Err(disconnect_error) = self.current.disconnect() {
+                        tracing::warn!(%disconnect_error, "Cannot reset named pipe");
+                    }
+                    return Err(error);
+                }
+            };
             let connected = std::mem::replace(&mut self.current, new_server);
             Ok(connected)
         }

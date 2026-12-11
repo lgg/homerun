@@ -90,6 +90,7 @@ pub struct ScanOutcome {
     pub checked: usize,
     pub total: usize,
     pub cancelled: bool,
+    pub failed_repos: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -145,17 +146,12 @@ async fn collect_workflow_files(
     labels: &[String],
     found: &mut HashMap<PathBuf, (String, Vec<String>, Vec<String>)>,
 ) -> Result<()> {
-    let mut read_dir = match fs::read_dir(dir).await {
-        Ok(rd) => rd,
-        Err(_) => return Ok(()), // skip unreadable dirs
-    };
+    let mut read_dir = fs::read_dir(dir).await
+        .with_context(|| format!("Cannot read directory {}", dir.display()))?;
 
-    while let Ok(Some(entry)) = read_dir.next_entry().await {
+    while let Some(entry) = read_dir.next_entry().await? {
         let path = entry.path();
-        let file_type = match entry.file_type().await {
-            Ok(ft) => ft,
-            Err(_) => continue,
-        };
+        let file_type = entry.file_type().await?;
 
         if !file_type.is_dir() {
             continue;
@@ -250,17 +246,12 @@ async fn discover_repos_recursive(
     dir: &Path,
     repos: &mut Vec<(String, PathBuf, PathBuf)>,
 ) -> Result<()> {
-    let mut read_dir = match fs::read_dir(dir).await {
-        Ok(rd) => rd,
-        Err(_) => return Ok(()),
-    };
+    let mut read_dir = fs::read_dir(dir).await
+        .with_context(|| format!("Cannot read directory {}", dir.display()))?;
 
-    while let Ok(Some(entry)) = read_dir.next_entry().await {
+    while let Some(entry) = read_dir.next_entry().await? {
         let path = entry.path();
-        let file_type = match entry.file_type().await {
-            Ok(ft) => ft,
-            Err(_) => continue,
-        };
+        let file_type = entry.file_type().await?;
         if !file_type.is_dir() {
             continue;
         }
@@ -368,6 +359,7 @@ where
 
     let mut results = Vec::new();
     let mut checked = 0;
+    let mut failed_repos = Vec::new();
 
     for (index, (full_name, repo_root, workflows_dir)) in repos.into_iter().enumerate() {
         if cancel.is_cancelled() {
@@ -376,6 +368,7 @@ where
                 checked,
                 total,
                 cancelled: true,
+                failed_repos,
             });
         }
 
@@ -392,6 +385,7 @@ where
             match check_workflows_dir(&workflows_dir, &repo_root, labels).await {
                 Ok(matches) => matches,
                 Err(error) => {
+                    failed_repos.push(full_name.clone());
                     on_progress(ScanProgressEvent::Warning {
                         scan_id: scan_id.to_string(),
                         scan_type: scan_type.clone(),
@@ -425,6 +419,7 @@ where
         checked,
         total,
         cancelled: false,
+        failed_repos,
     })
 }
 
@@ -530,6 +525,7 @@ where
 
     let mut results = Vec::new();
     let mut checked = 0;
+    let mut failed_repos = Vec::new();
 
     for (index, repo) in repos.into_iter().enumerate() {
         if cancel.is_cancelled() {
@@ -538,6 +534,7 @@ where
                 checked,
                 total,
                 cancelled: true,
+                failed_repos,
             });
         }
 
@@ -570,12 +567,15 @@ where
                     results.push(discovered);
                 }
             }
-            Err(error) => on_progress(ScanProgressEvent::Warning {
-                scan_id: scan_id.to_string(),
-                scan_type: scan_type.clone(),
-                repo: Some(repo.full_name.clone()),
-                message: error.to_string(),
-            }),
+            Err(error) => {
+                failed_repos.push(repo.full_name.clone());
+                on_progress(ScanProgressEvent::Warning {
+                    scan_id: scan_id.to_string(),
+                    scan_type: scan_type.clone(),
+                    repo: Some(repo.full_name.clone()),
+                    message: error.to_string(),
+                });
+            }
         }
         checked = index + 1;
     }
@@ -586,6 +586,7 @@ where
         checked,
         total,
         cancelled: false,
+        failed_repos,
     })
 }
 

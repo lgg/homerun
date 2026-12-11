@@ -1,3 +1,4 @@
+use anyhow::{Context, Result};
 use std::path::Path;
 
 // ── Script name helpers ──────────────────────────────────────────────
@@ -124,99 +125,117 @@ pub async fn find_runner_pid(runner_dir: &Path) -> Option<u32> {
     .flatten()
 }
 
-// ── Kill orphaned processes ──────────────────────────────────────────
+// ── Confirmed process termination ──────────────────────────────────
 
 #[cfg(unix)]
-pub async fn kill_orphaned_processes(runner_dir: &Path) {
-    let dir_str = runner_dir.to_string_lossy().to_string();
-
-    let pids = find_runner_pids(&dir_str).await;
-    if pids.is_empty() {
-        return;
+pub async fn process_is_alive(pid: u32) -> Result<bool> {
+    let pid = i32::try_from(pid).context("Invalid process ID")?;
+    if pid <= 0 {
+        anyhow::bail!("Invalid process ID");
     }
-
-    tracing::info!(
-        "Killing {} orphaned process(es) for runner dir {}",
-        pids.len(),
-        dir_str
-    );
-
-    // SIGTERM the process groups for graceful shutdown
-    for pid in &pids {
-        let pid_i32 = *pid as i32;
-        unsafe {
-            libc::kill(-pid_i32, libc::SIGTERM);
-            libc::kill(pid_i32, libc::SIGTERM);
-        }
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return Ok(true);
     }
-
-    // Wait up to 5s for processes to die, checking every 500ms
-    for _ in 0..10 {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        if find_runner_pids(&dir_str).await.is_empty() {
-            tracing::info!("Orphaned processes terminated cleanly");
-            return;
-        }
-    }
-
-    // Force-kill any stragglers
-    let remaining = find_runner_pids(&dir_str).await;
-    if !remaining.is_empty() {
-        tracing::warn!("Force-killing {} remaining process(es)", remaining.len());
-        for pid in &remaining {
-            let pid_i32 = *pid as i32;
-            unsafe {
-                libc::kill(-pid_i32, libc::SIGKILL);
-                libc::kill(pid_i32, libc::SIGKILL);
-            }
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ESRCH) => Ok(false),
+        Some(libc::EPERM) => Ok(true),
+        _ => Err(error.into()),
     }
 }
 
 #[cfg(windows)]
-pub async fn kill_orphaned_processes(runner_dir: &Path) {
-    use std::process::Stdio;
-    use tokio::process::Command;
-
-    let dir_str = runner_dir.to_string_lossy().to_string();
-
-    let pids = find_runner_pids(&dir_str).await;
-    if pids.is_empty() {
-        return;
-    }
-
-    tracing::info!(
-        "Killing {} orphaned process(es) for runner dir {}",
-        pids.len(),
-        dir_str
-    );
-
-    for pid in &pids {
-        let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-    }
-
-    // Wait up to 5s for processes to die, checking every 500ms
-    for _ in 0..10 {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        if find_runner_pids(&dir_str).await.is_empty() {
-            tracing::info!("Orphaned processes terminated cleanly");
-            return;
-        }
-    }
-
-    let remaining = find_runner_pids(&dir_str).await;
-    if !remaining.is_empty() {
-        tracing::warn!(
-            "{} process(es) still alive after taskkill — may need manual cleanup",
-            remaining.len()
+pub async fn process_is_alive(pid: u32) -> Result<bool> {
+    tokio::task::spawn_blocking(move || {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
+            true,
+            ProcessRefreshKind::nothing(),
         );
+        sys.process(Pid::from_u32(pid)).is_some()
+    })
+    .await
+    .context("Process inspection task failed")
+}
+
+#[cfg(unix)]
+pub fn signal_process_group(pid: u32, signal: i32) -> Result<()> {
+    let pid = i32::try_from(pid).context("Invalid process ID")?;
+    if pid <= 0 {
+        anyhow::bail!("Invalid process ID");
     }
+    if unsafe { libc::kill(-pid, signal) } == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() != Some(libc::ESRCH) {
+        return Err(error.into());
+    }
+    if unsafe { libc::kill(pid, signal) } == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        Ok(())
+    } else {
+        Err(error.into())
+    }
+}
+
+#[cfg(windows)]
+pub async fn terminate_process_tree(pid: u32) -> Result<()> {
+    let status = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .kill_on_drop(true)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status(),
+    )
+    .await
+    .context("Timed out terminating process tree")??;
+    if !status.success() && process_is_alive(pid).await? {
+        anyhow::bail!("taskkill failed: {status}");
+    }
+    Ok(())
+}
+
+pub async fn stop_orphan(pid: u32) -> Result<()> {
+    #[cfg(unix)]
+    {
+        signal_process_group(pid, libc::SIGTERM)?;
+        for _ in 0..10 {
+            if !process_is_alive(pid).await? {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        signal_process_group(pid, libc::SIGKILL)?;
+    }
+    #[cfg(windows)]
+    terminate_process_tree(pid).await?;
+
+    for _ in 0..10 {
+        if !process_is_alive(pid).await? {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    anyhow::bail!("Process {pid} is still running after termination")
+}
+
+pub async fn kill_orphaned_processes(runner_dir: &Path) -> Result<()> {
+    let dir = runner_dir.to_string_lossy();
+    for pid in find_runner_pids(&dir).await {
+        stop_orphan(pid).await?;
+    }
+    if !find_runner_pids(&dir).await.is_empty() {
+        anyhow::bail!("Runner processes remain in {}", runner_dir.display());
+    }
+    Ok(())
 }
 
 // ── Process group configuration ──────────────────────────────────────
@@ -225,7 +244,9 @@ pub async fn kill_orphaned_processes(runner_dir: &Path) {
 pub fn configure_process_group(cmd: &mut tokio::process::Command) {
     unsafe {
         cmd.pre_exec(|| {
-            libc::setsid();
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
             Ok(())
         });
     }

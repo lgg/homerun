@@ -187,10 +187,11 @@ pub async fn serve(config: Config, daemon_logs: DaemonLogState) -> Result<()> {
                         socket_path.display()
                     );
                 }
-                Err(_) => {
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
                     tracing::info!("Removing stale socket file: {}", socket_path.display());
                     std::fs::remove_file(&socket_path)?;
                 }
+                Err(error) => return Err(error.into()),
             }
         }
         if let Some(parent) = socket_path.parent() {
@@ -228,13 +229,7 @@ pub async fn serve(config: Config, daemon_logs: DaemonLogState) -> Result<()> {
     // Load persisted runner configs from disk.
     // Returns IDs of runners that were previously running but whose process is dead.
     // Runners whose process is still alive are reattached automatically.
-    let need_restart = match state.runner_manager.load_from_disk().await {
-        Ok(ids) => ids,
-        Err(e) => {
-            tracing::warn!("Failed to load runners from disk: {}", e);
-            Vec::new()
-        }
-    };
+    let need_restart = state.runner_manager.load_from_disk().await?;
 
     // Monitor reattached runners (still-alive orphaned processes)
     {

@@ -26,9 +26,17 @@ pub fn load_all(history_dir: &Path) -> Result<HashMap<String, Vec<JobHistoryEntr
             None => continue,
         };
 
-        let content = std::fs::read_to_string(&path)?;
-        let entries: Vec<JobHistoryEntry> = serde_json::from_str(&content)?;
-        result.insert(runner_id, entries);
+        let entries = std::fs::read_to_string(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|content| serde_json::from_str::<Vec<JobHistoryEntry>>(&content).map_err(Into::into));
+        match entries {
+            Ok(entries) => { result.insert(runner_id, entries); }
+            Err(error) => {
+                tracing::error!(path = %path.display(), %error, "Cannot load runner history");
+                let quarantine = path.with_extension(format!("corrupt-{}", uuid::Uuid::new_v4()));
+                std::fs::rename(&path, &quarantine).with_context(|| format!("Cannot preserve unreadable history {}", path.display()))?;
+            }
+        }
     }
 
     Ok(result)

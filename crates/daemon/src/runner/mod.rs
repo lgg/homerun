@@ -615,7 +615,7 @@ impl RunnerManager {
                 }
             } else if entry.was_running {
                 // App runners stop with daemon — kill any orphaned process
-                kill_orphaned_processes(&entry.config.work_dir).await;
+                kill_orphaned_processes(&entry.config.work_dir).await?;
                 need_restart.push(id.clone());
                 (RunnerState::Offline, None)
             } else {
@@ -743,49 +743,23 @@ impl RunnerManager {
                 });
             }
 
+            let mut stopping = false;
             loop {
+                if stopping {
+                    match crate::platform::process::stop_orphan(pid).await {
+                        Ok(()) => break,
+                        Err(error) => tracing::warn!(runner_id = %rid, %error, "Orphan termination unconfirmed"),
+                    }
+                } else {
+                    match crate::platform::process::process_is_alive(pid).await {
+                        Ok(false) => break,
+                        Ok(true) => {}
+                        Err(error) => tracing::warn!(runner_id = %rid, %error, "Orphan status unavailable"),
+                    }
+                }
                 tokio::select! {
-                    _ = kill_signal.notified() => {
-                        #[cfg(unix)]
-                        {
-                            let pgid = pid as i32;
-                            unsafe { libc::kill(-pgid, libc::SIGTERM); }
-                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                            unsafe { libc::kill(-pgid, libc::SIGKILL); }
-                        }
-                        #[cfg(windows)]
-                        {
-                            let _ = std::process::Command::new("taskkill")
-                                .args(["/T", "/F", "/PID", &pid.to_string()])
-                                .stdout(std::process::Stdio::null())
-                                .stderr(std::process::Stdio::null())
-                                .status();
-                        }
-                        break;
-                    }
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
-                        #[cfg(unix)]
-                        let alive = {
-                            let result = unsafe { libc::kill(pid as i32, 0) };
-                            result == 0
-                                || std::io::Error::last_os_error().raw_os_error()
-                                    == Some(libc::EPERM)
-                        };
-                        #[cfg(windows)]
-                        let alive = {
-                            use sysinfo::{Pid, ProcessesToUpdate, ProcessRefreshKind, System};
-                            let mut sys = System::new();
-                            sys.refresh_processes_specifics(
-                                ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
-                                true,
-                                ProcessRefreshKind::nothing(),
-                            );
-                            sys.process(Pid::from_u32(pid)).is_some()
-                        };
-                        if !alive {
-                            break;
-                        }
-                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                    _ = kill_signal.notified() => { stopping = true; }
                 }
             }
 
@@ -819,7 +793,9 @@ impl RunnerManager {
             if unexpected && manager.is_desired_running(&rid).await {
                 manager.schedule_recovery(rid.clone());
             } else {
-                let _ = manager.save_to_disk().await;
+                if let Err(error) = manager.save_to_disk().await {
+                    tracing::error!(%error, "Runner state persistence failed");
+                }
             }
             let _ = exit_tx.send(true);
         });
@@ -2081,7 +2057,9 @@ impl RunnerManager {
         };
         let now_running = state == RunnerState::Online || state == RunnerState::Busy;
         if prev_running != now_running {
-            let _ = self.save_to_disk().await;
+            if let Err(error) = self.save_to_disk().await {
+                tracing::error!(%error, "Runner state persistence failed");
+            }
         }
 
         Ok(())
@@ -2197,7 +2175,7 @@ impl RunnerManager {
         // BEFORE reconfiguring, so the old process releases the GitHub session.
         // Not applicable to container runners — nothing native was ever spawned.
         if config.mode != RunnerMode::Container {
-            kill_orphaned_processes(&config.work_dir).await;
+            kill_orphaned_processes(&config.work_dir).await?;
         }
 
         let gh = GitHubClient::new(Some(auth_token.to_string()))?;
@@ -2722,62 +2700,57 @@ impl RunnerManager {
         tokio::spawn(async move {
             let exit_description = match running {
                 RunningProcess::Native(mut child) => {
-                    let exit_status = tokio::select! {
-                        status = child.wait() => status,
-                        _ = kill_signal.notified() => {
-                            // Kill signal received — gracefully stop the entire process group.
-                            // The runner script spawns .NET child processes that hold the GitHub session,
-                            // so we must signal the whole group to let them deregister cleanly.
+                    let mut stopping = false;
+                    loop {
+                        let status = if stopping {
                             if let Some(pid) = child.id() {
-                                // Gracefully stop the entire process tree
                                 #[cfg(unix)]
                                 {
-                                    let pgid = pid as i32;
-                                    // SIGTERM the process group for graceful shutdown
-                                    unsafe { libc::kill(-pgid, libc::SIGTERM); }
-
-                                    // Wait up to 10s for graceful exit
-                                    match tokio::time::timeout(
-                                        std::time::Duration::from_secs(10),
+                                    if let Err(error) = crate::platform::process::signal_process_group(pid, libc::SIGTERM) {
+                                        tracing::warn!(%runner_id, %error, "Graceful termination failed");
+                                    }
+                                    if let Ok(status) = tokio::time::timeout(
+                                        std::time::Duration::from_secs(5),
                                         child.wait(),
-                                    )
-                                    .await
-                                    {
-                                        Ok(status) => status,
-                                        Err(_) => {
-                                            tracing::warn!(
-                                                "Runner {} did not exit gracefully, sending SIGKILL",
-                                                runner_id
-                                            );
-                                            unsafe {
-                                                libc::kill(-pgid, libc::SIGKILL);
-                                            }
-                                            child.wait().await
+                                    ).await {
+                                        if let Ok(status) = status {
+                                            break format!("{status}");
                                         }
+                                    }
+                                    if let Err(error) = crate::platform::process::signal_process_group(pid, libc::SIGKILL) {
+                                        tracing::warn!(%runner_id, %error, "Forced termination failed");
                                     }
                                 }
                                 #[cfg(windows)]
-                                {
-                                    // On Windows, use taskkill /T to kill the process tree
-                                    match tokio::process::Command::new("taskkill")
-                                        .args(["/T", "/F", "/PID", &pid.to_string()])
-                                        .stdout(std::process::Stdio::null())
-                                        .stderr(std::process::Stdio::null())
-                                        .status()
-                                        .await
-                                    {
-                                        Ok(status) if status.success() => {}
-                                        result => tracing::warn!(%runner_id, ?result, "Process tree termination unconfirmed"),
-                                    }
-                                    child.wait().await
+                                if let Err(error) = crate::platform::process::terminate_process_tree(pid).await {
+                                    tracing::warn!(%runner_id, %error, "Process tree termination failed");
                                 }
-                            } else {
-                                // No PID — process already exited
-                                child.wait().await
                             }
+                            match tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                child.wait(),
+                            ).await {
+                                Ok(status) => status,
+                                Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "Process exit unconfirmed")),
+                            }
+                        } else {
+                            tokio::select! {
+                                status = child.wait() => status,
+                                _ = kill_signal.notified() => {
+                                    stopping = true;
+                                    continue;
+                                }
+                            }
+                        };
+                        match status {
+                            Ok(status) => break format!("{status}"),
+                            Err(error) => tracing::warn!(%runner_id, %error, "Native process exit unconfirmed"),
                         }
-                    };
-                    format!("{exit_status:?}")
+                        tokio::select! {
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                            _ = kill_signal.notified() => { stopping = true; }
+                        }
+                    }
                 }
                 RunningProcess::Container {
                     docker,
@@ -2863,7 +2836,9 @@ impl RunnerManager {
             if should_recover {
                 manager.schedule_recovery(runner_id.clone());
             } else {
-                let _ = manager.save_to_disk().await;
+                if let Err(error) = manager.save_to_disk().await {
+                    tracing::error!(%error, "Runner state persistence failed");
+                }
             }
             let _ = exit_tx.send(true);
         });
@@ -2955,7 +2930,9 @@ impl RunnerManager {
                         }
                     }
                     manager.emit_state_event(&runner_id, "error");
-                    let _ = manager.save_to_disk().await;
+                    if let Err(error) = manager.save_to_disk().await {
+                    tracing::error!(%error, "Runner state persistence failed");
+                }
                     attempt += 1;
                     continue;
                 };

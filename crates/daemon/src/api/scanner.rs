@@ -119,6 +119,9 @@ async fn persist_scan_outcome(
     scan_type: &str,
     outcome: &ScanOutcome,
 ) -> anyhow::Result<()> {
+    if !outcome.failed_repos.is_empty() {
+        anyhow::bail!("Partial scan: {} repository checks failed; previous results preserved", outcome.failed_repos.len());
+    }
     let _guard = state.persistence_lock.lock().await;
     let existing = persistence::load_scan_results(path)
         .await?

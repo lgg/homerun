@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use homerund::logging::{DaemonLogLayer, DaemonLogState};
 use tracing_subscriber::layer::SubscriberExt;
@@ -23,7 +23,7 @@ async fn main() -> Result<()> {
     if config_path.exists() {
         match homerund::config::Config::load(&config_path) {
             Ok(saved) => config = saved,
-            Err(e) => tracing::warn!("Failed to load config.toml, using defaults: {}", e),
+            Err(error) => return Err(error.context("Cannot load existing configuration")),
         }
     }
     config.ensure_dirs()?;
