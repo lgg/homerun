@@ -9,6 +9,13 @@ This file is auto-generated from [Conventional Commits](https://www.conventional
 
 ---
 
+## [0.12.14](https://github.com/lgg/homerun/compare/v0.12.13...v0.12.14) (2026-12-11)
+
+### Build and distribution
+
+- Seed deterministic runner lifecycle fixtures for both start and stop conflict tests, avoiding background registration races while retaining HTTP 409 assertions.
+- Report all workspace test failures in a single CI run without relaxing the required successful test outcome.
+
 ## [0.12.13](https://github.com/lgg/homerun/compare/v0.12.12...v0.12.13) (2026-12-11)
 
 ### Build and distribution
