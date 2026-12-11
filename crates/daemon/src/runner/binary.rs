@@ -19,7 +19,14 @@ fn runner_script_name(os: &str, base: &str) -> String {
 }
 
 fn cache_is_ready(runner_dir: &Path, os: &str) -> bool {
-    runner_dir.join(CACHE_READY_MARKER).is_file()
+    use std::io::Read;
+    let marker_path = runner_dir.join(CACHE_READY_MARKER);
+    let mut marker = Vec::with_capacity(7);
+    marker_path.is_file()
+        && std::fs::File::open(marker_path)
+        .and_then(|file| file.take(7).read_to_end(&mut marker))
+        .is_ok()
+        && marker == b"ready\n"
         && runner_dir.join(runner_script_name(os, "run")).is_file()
         && runner_dir.join(runner_script_name(os, "config")).is_file()
 }
@@ -82,6 +89,13 @@ pub async fn ensure_runner_binary(cache_dir: &Path) -> Result<PathBuf> {
     fetch_and_cache(runner_dir, &version, os, arch).await
 }
 
+fn validate_container_arch(arch: &str) -> Result<()> {
+    match arch {
+        "x64" | "arm64" | "arm" => Ok(()),
+        _ => anyhow::bail!("Unsupported Linux runner architecture: {arch}"),
+    }
+}
+
 /// Ensures a **Linux** GitHub Actions runner binary is downloaded and
 /// extracted to cache_dir, for bind-mounting into a Docker container.
 ///
@@ -91,6 +105,7 @@ pub async fn ensure_runner_binary(cache_dir: &Path) -> Result<PathBuf> {
 /// Cached under a distinct `runner-{version}-linux-{arch}` directory so it
 /// never collides with (or reuses) the host-native cache entry.
 pub async fn ensure_runner_binary_for_container(cache_dir: &Path, arch: &str) -> Result<PathBuf> {
+    validate_container_arch(arch)?;
     let version = get_latest_runner_version()
         .await
         .context("Failed to determine latest runner version")?;
@@ -263,9 +278,14 @@ async fn download_and_extract(
     // process exits before here, the next caller will discard and rebuild the
     // incomplete directory instead of accepting it as a cache hit.
     let marker_path = runner_dir.join(CACHE_READY_MARKER);
-    tokio::fs::write(&marker_path, b"ready\n")
+    let temp_marker = runner_dir.join(".homerun-cache-ready.tmp");
+    let mut marker = tokio::fs::File::create(&temp_marker).await?;
+    marker.write_all(b"ready\n").await?;
+    marker.sync_all().await?;
+    drop(marker);
+    tokio::fs::rename(&temp_marker, &marker_path)
         .await
-        .with_context(|| format!("Failed to write runner cache marker {:?}", marker_path))?;
+        .with_context(|| format!("Failed to publish runner cache marker {:?}", marker_path))?;
 
     tracing::info!("Runner binary ready at {:?}", runner_dir);
 
@@ -393,6 +413,29 @@ mod tests {
 
         std::fs::write(tmp.path().join(CACHE_READY_MARKER), "ready\n").unwrap();
         assert!(cache_is_ready(tmp.path(), "linux"));
+    }
+
+    #[test]
+    fn incomplete_marker_is_not_a_cache_hit() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("run.sh"), "run").unwrap();
+        std::fs::write(tmp.path().join("config.sh"), "config").unwrap();
+        for marker in ["", "rea", "ready", "invalid\n"] {
+            std::fs::write(tmp.path().join(CACHE_READY_MARKER), marker).unwrap();
+            assert!(!cache_is_ready(tmp.path(), "linux"), "{marker:?}");
+        }
+        std::fs::write(tmp.path().join(CACHE_READY_MARKER), "ready\n").unwrap();
+        assert!(cache_is_ready(tmp.path(), "linux"));
+    }
+
+    #[test]
+    fn container_architecture_rejects_path_components_and_unknown_targets() {
+        for arch in ["x64", "arm64", "arm"] {
+            assert!(validate_container_arch(arch).is_ok());
+        }
+        for arch in ["", "../x64", "x64/../../escape", "x86", "aarch64"] {
+            assert!(validate_container_arch(arch).is_err());
+        }
     }
 
     #[test]
