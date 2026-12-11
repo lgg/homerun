@@ -9,6 +9,13 @@ This file is auto-generated from [Conventional Commits](https://www.conventional
 
 ---
 
+## [0.12.13](https://github.com/lgg/homerun/compare/v0.12.12...v0.12.13) (2026-12-11)
+
+### Build and distribution
+
+- Verify that the TUI receives an explicit error on terminal device authorization denial and remains unauthenticated without a user.
+- Preserve the successful authorization tests and all release quality gates.
+
 ## [0.12.12](https://github.com/lgg/homerun/compare/v0.12.11...v0.12.12) (2026-12-11)
 
 ### Build and distribution
