@@ -9,6 +9,13 @@ This file is auto-generated from [Conventional Commits](https://www.conventional
 
 ---
 
+## [0.12.8](https://github.com/lgg/homerun/compare/v0.12.7...v0.12.8) (2026-12-11)
+
+### Build and distribution
+
+- Apply the Rust formatter's CI diagnostics throughout the daemon and terminal client without weakening the formatting gate.
+- Retry cross-platform validation and release packaging on a new immutable version tag.
+
 ## [0.12.7](https://github.com/lgg/homerun/compare/v0.12.6...v0.12.7) (2026-12-11)
 
 ### Reliability and code quality

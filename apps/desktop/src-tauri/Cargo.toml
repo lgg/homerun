@@ -3,7 +3,7 @@
 
 [package]
 name = "homerun-app"
-version = "0.12.7"
+version = "0.12.8"
 repository = "https://github.com/lgg/homerun"
 edition = "2021"
 
