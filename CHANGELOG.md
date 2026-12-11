@@ -9,6 +9,13 @@ This file is auto-generated from [Conventional Commits](https://www.conventional
 
 ---
 
+## [0.12.11](https://github.com/lgg/homerun/compare/v0.12.10...v0.12.11) (2026-12-11)
+
+### Build and distribution
+
+- Apply the exact rustfmt layout reported by Windows and Ubuntu CI for the device authorization regression assertion.
+- Retain all quality gates and rebuild the corrected revision on a new immutable release tag.
+
 ## [0.12.10](https://github.com/lgg/homerun/compare/v0.12.9...v0.12.10) (2026-12-11)
 
 ### Build and distribution
