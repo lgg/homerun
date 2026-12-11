@@ -120,15 +120,17 @@ mod macos {
 
             if !status.success() {
                 let loaded = std::process::Command::new("launchctl")
-                    .args(["list", PLIST_LABEL])
+                    .arg("list")
                     .output()
                     .context("Failed to verify launchd service state")?;
-                if loaded.status.success() {
-                    anyhow::bail!("launchctl unload failed: {status}");
+                if !loaded.status.success() {
+                    anyhow::bail!("Cannot enumerate launchd services: {}", loaded.status);
                 }
-                let stderr = String::from_utf8_lossy(&loaded.stderr);
-                if !stderr.contains("Could not find service") {
-                    anyhow::bail!("Cannot verify service removal: {stderr}");
+                if String::from_utf8_lossy(&loaded.stdout)
+                    .lines()
+                    .any(|line| line.split_whitespace().last() == Some(PLIST_LABEL))
+                {
+                    anyhow::bail!("launchctl unload failed: {status}");
                 }
             }
 

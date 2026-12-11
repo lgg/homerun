@@ -18,10 +18,14 @@ function formatDuration(secs: number): string {
 }
 
 async function notify(title: string, body: string) {
-  try {
-    await invoke("send_notification", { title, body });
-  } catch (e) {
-    console.error("Failed to send notification:", e);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await invoke("send_notification", { title, body });
+      return;
+    } catch (error) {
+      console.warn("Notification delivery failed:", error);
+      if (attempt < 2) await new Promise<void>((resolve) => window.setTimeout(resolve, 1000 * 2 ** attempt));
+    }
   }
 }
 

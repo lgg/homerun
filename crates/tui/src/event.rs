@@ -1,36 +1,26 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use crossterm::event::{self, Event as CrosstermEvent, KeyEvent};
 use futures::StreamExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-/// Events the TUI reacts to.
 pub enum AppEvent {
-    /// A key press from the terminal.
     Key(KeyEvent),
     InputError(String),
-    /// Periodic tick for polling daemon state.
     Tick,
-    /// A runner event from the daemon WebSocket.
-    DaemonEvent(String),
-    /// Completion of a background GitHub Device Flow poll.
     LoginCompleted(Result<crate::client::AuthStatus, String>),
 }
 
-/// Spawns a background task that sends AppEvents into a channel.
-/// Returns the receiver and the sender so callers can attach WebSocket forwarders.
 pub fn start_event_loop(
     tick_rate: Duration,
-) -> Result<(
-    mpsc::UnboundedSender<AppEvent>,
-    mpsc::UnboundedReceiver<AppEvent>,
-)> {
-    let (tx, rx) = mpsc::unbounded_channel();
+) -> Result<(mpsc::Sender<AppEvent>, mpsc::Receiver<AppEvent>, Arc<Notify>)> {
+    let (tx, rx) = mpsc::channel(64);
+    let refresh = Arc::new(Notify::new());
 
     let key_tx = tx.clone();
-    // Crossterm event polling (blocking, so run in a blocking task)
     tokio::task::spawn_blocking(move || {
         while !key_tx.is_closed() {
             let input = match event::poll(tick_rate.min(Duration::from_millis(250))) {
@@ -40,13 +30,13 @@ pub fn start_event_loop(
             };
             match input {
                 Ok(CrosstermEvent::Key(key)) => {
-                    if key_tx.send(AppEvent::Key(key)).is_err() {
+                    if key_tx.blocking_send(AppEvent::Key(key)).is_err() {
                         break;
                     }
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    let _ = key_tx.send(AppEvent::InputError(error.to_string()));
+                    let _ = key_tx.blocking_send(AppEvent::InputError(error.to_string()));
                     break;
                 }
             }
@@ -54,53 +44,37 @@ pub fn start_event_loop(
     });
 
     let tick_tx = tx.clone();
-    // Tick timer
+    let tick_refresh = refresh.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(tick_rate);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            interval.tick().await;
-            if tick_tx.send(AppEvent::Tick).is_err() {
-                break;
+            tokio::select! {
+                _ = tick_tx.closed() => break,
+                _ = interval.tick() => tick_refresh.notify_one(),
             }
         }
     });
 
-    Ok((tx, rx))
+    Ok((tx, rx, refresh))
 }
 
-/// Start WebSocket event forwarding (optional — if daemon is reachable).
-#[cfg(unix)]
-pub fn start_ws_forwarding(
-    tx: mpsc::UnboundedSender<AppEvent>,
-    mut ws_read: futures::stream::SplitStream<
-        tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
-    >,
-) {
+/// Refresh notifications coalesce into one permit rather than queueing snapshots.
+pub fn start_ws_forwarding<S>(
+    tx: mpsc::Sender<AppEvent>,
+    refresh: Arc<Notify>,
+    mut ws_read: futures::stream::SplitStream<tokio_tungstenite::WebSocketStream<S>>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     tokio::spawn(async move {
-        while let Some(Ok(msg)) = ws_read.next().await {
-            if let WsMessage::Text(text) = msg {
-                if tx.send(AppEvent::DaemonEvent(text.to_string())).is_err() {
-                    break;
-                }
-            }
-        }
-    });
-}
-
-/// Start WebSocket event forwarding (optional — if daemon is reachable).
-#[cfg(windows)]
-pub fn start_ws_forwarding(
-    tx: mpsc::UnboundedSender<AppEvent>,
-    mut ws_read: futures::stream::SplitStream<
-        tokio_tungstenite::WebSocketStream<tokio::net::windows::named_pipe::NamedPipeClient>,
-    >,
-) {
-    tokio::spawn(async move {
-        while let Some(Ok(msg)) = ws_read.next().await {
-            if let WsMessage::Text(text) = msg {
-                if tx.send(AppEvent::DaemonEvent(text.to_string())).is_err() {
-                    break;
+        loop {
+            tokio::select! {
+                _ = tx.closed() => break,
+                message = ws_read.next() => match message {
+                    Some(Ok(WsMessage::Text(_))) => refresh.notify_one(),
+                    Some(Ok(_)) => {}
+                    _ => break,
                 }
             }
         }

@@ -345,6 +345,7 @@ impl tower::Service<hyper::Uri> for NamedPipeConnector {
 
 // --- DaemonClient ---
 
+#[derive(Clone)]
 pub struct DaemonClient {
     #[cfg(unix)]
     socket_path: PathBuf,

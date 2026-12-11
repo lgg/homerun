@@ -24,7 +24,7 @@ pub fn config_script() -> String {
 // ── Process discovery ────────────────────────────────────────────────
 
 #[cfg(unix)]
-pub async fn find_runner_pids(dir_str: &str) -> Vec<u32> {
+pub async fn find_runner_pids(dir_str: &str) -> Result<Vec<u32>> {
     use std::process::Stdio;
     use tokio::process::Command;
 
@@ -38,14 +38,16 @@ pub async fn find_runner_pids(dir_str: &str) -> Vec<u32> {
     match output {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
             .lines()
-            .filter_map(|line| line.trim().parse::<u32>().ok())
+            .map(|line| line.trim().parse::<u32>().map_err(Into::into))
             .collect(),
-        _ => Vec::new(),
+        Ok(out) if out.status.code() == Some(1) => Ok(Vec::new()),
+        Ok(out) => anyhow::bail!("Process discovery failed: {}", out.status),
+        Err(error) => Err(error.into()),
     }
 }
 
 #[cfg(windows)]
-pub async fn find_runner_pids(dir_str: &str) -> Vec<u32> {
+pub async fn find_runner_pids(dir_str: &str) -> Result<Vec<u32>> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
     let dir_lower = dir_str.to_lowercase();
@@ -67,11 +69,11 @@ pub async fn find_runner_pids(dir_str: &str) -> Vec<u32> {
             .collect()
     })
     .await
-    .unwrap_or_default()
+    .context("Process discovery task failed")
 }
 
 #[cfg(unix)]
-pub async fn find_runner_pid(runner_dir: &Path) -> Option<u32> {
+pub async fn find_runner_pid(runner_dir: &Path) -> Result<Option<u32>> {
     use std::process::Stdio;
     use tokio::process::Command;
 
@@ -83,21 +85,23 @@ pub async fn find_runner_pid(runner_dir: &Path) -> Option<u32> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .await
-        .ok()?;
+        .await?;
 
-    if !output.status.success() {
-        return None;
+    if output.status.code() == Some(1) {
+        return Ok(None);
     }
-
+    if !output.status.success() {
+        anyhow::bail!("Process discovery failed: {}", output.status);
+    }
     String::from_utf8_lossy(&output.stdout)
         .lines()
-        .filter_map(|line| line.trim().parse::<u32>().ok())
         .next()
+        .map(|line| line.trim().parse::<u32>().map_err(Into::into))
+        .transpose()
 }
 
 #[cfg(windows)]
-pub async fn find_runner_pid(runner_dir: &Path) -> Option<u32> {
+pub async fn find_runner_pid(runner_dir: &Path) -> Result<Option<u32>> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
     let run = run_script();
@@ -121,8 +125,7 @@ pub async fn find_runner_pid(runner_dir: &Path) -> Option<u32> {
             .map(|(pid, _)| pid.as_u32())
     })
     .await
-    .ok()
-    .flatten()
+    .context("Process discovery task failed")
 }
 
 // ── Confirmed process termination ──────────────────────────────────
@@ -229,10 +232,10 @@ pub async fn stop_orphan(pid: u32) -> Result<()> {
 
 pub async fn kill_orphaned_processes(runner_dir: &Path) -> Result<()> {
     let dir = runner_dir.to_string_lossy();
-    for pid in find_runner_pids(&dir).await {
+    for pid in find_runner_pids(&dir).await? {
         stop_orphan(pid).await?;
     }
-    if !find_runner_pids(&dir).await.is_empty() {
+    if !find_runner_pids(&dir).await?.is_empty() {
         anyhow::bail!("Runner processes remain in {}", runner_dir.display());
     }
     Ok(())

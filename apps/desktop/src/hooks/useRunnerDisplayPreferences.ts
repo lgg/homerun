@@ -16,6 +16,8 @@ export function useRunnerDisplayPreferences(): RunnerDisplayPreferences {
 
   useEffect(() => {
     let cancelled = false;
+    let timer: number | undefined;
+    let reportedFailure = false;
 
     async function refresh() {
       try {
@@ -25,16 +27,21 @@ export function useRunnerDisplayPreferences(): RunnerDisplayPreferences {
           hideOfflineRunnersInMiniView: saved.hide_offline_runners_in_mini_view ?? false,
           sortRunnersByActivity: saved.sort_runners_by_activity ?? false,
         });
-      } catch {
-        // Keep backward-compatible defaults while the daemon is unavailable.
+        reportedFailure = false;
+      } catch (error) {
+        if (!cancelled && !reportedFailure) {
+          console.warn("Display preferences unavailable; retaining last known preferences:", error);
+          reportedFailure = true;
+        }
+      } finally {
+        if (!cancelled) timer = window.setTimeout(() => void refresh(), reportedFailure ? 5000 : 2000);
       }
     }
 
     void refresh();
-    const interval = window.setInterval(() => void refresh(), 2000);
     return () => {
       cancelled = true;
-      window.clearInterval(interval);
+      if (timer !== undefined) window.clearTimeout(timer);
     };
   }, []);
 

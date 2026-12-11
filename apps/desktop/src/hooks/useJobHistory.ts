@@ -7,22 +7,31 @@ export function useJobHistory(runnerId: string | undefined) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const refreshGeneration = useRef(0);
+  const activeRequest = useRef<{ id: string; promise: Promise<void> } | null>(null);
 
-  const fetchHistory = useCallback(async () => {
-    if (!runnerId) return;
+  const fetchHistory = useCallback((): Promise<void> => {
+    if (!runnerId) return Promise.resolve();
+    if (activeRequest.current?.id === runnerId) return activeRequest.current.promise;
     const generation = ++refreshGeneration.current;
     setLoading(true);
-    try {
-      const entries = await api.getRunnerHistory(runnerId);
-      if (generation === refreshGeneration.current) {
-        setHistory(entries);
-        setError(null);
+    const promise = (async () => {
+      try {
+        const entries = await api.getRunnerHistory(runnerId);
+        if (generation === refreshGeneration.current) {
+          setHistory(entries);
+          setError(null);
+        }
+      } catch (cause) {
+        if (generation === refreshGeneration.current) setError(String(cause));
+      } finally {
+        if (generation === refreshGeneration.current) setLoading(false);
       }
-    } catch (cause) {
-      if (generation === refreshGeneration.current) setError(String(cause));
-    } finally {
-      if (generation === refreshGeneration.current) setLoading(false);
-    }
+    })();
+    activeRequest.current = { id: runnerId, promise };
+    void promise.finally(() => {
+      if (activeRequest.current?.promise === promise) activeRequest.current = null;
+    });
+    return promise;
   }, [runnerId]);
 
   useEffect(() => {
@@ -47,6 +56,7 @@ export function useJobHistory(runnerId: string | undefined) {
     return () => {
       cancelled = true;
       refreshGeneration.current += 1;
+      activeRequest.current = null;
       if (timer !== undefined) window.clearTimeout(timer);
     };
   }, [runnerId, fetchHistory]);

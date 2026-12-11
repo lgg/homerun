@@ -26,9 +26,14 @@ pub fn load_all(history_dir: &Path) -> Result<HashMap<String, Vec<JobHistoryEntr
             None => continue,
         };
 
-        let entries = std::fs::read_to_string(&path)
-            .map_err(anyhow::Error::from)
-            .and_then(|content| serde_json::from_str::<Vec<JobHistoryEntry>>(&content).map_err(Into::into));
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) => {
+                tracing::error!(path = %path.display(), %error, "Cannot read runner history");
+                continue;
+            }
+        };
+        let entries = serde_json::from_str::<Vec<JobHistoryEntry>>(&content);
         match entries {
             Ok(entries) => { result.insert(runner_id, entries); }
             Err(error) => {

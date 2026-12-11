@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::Parser;
 use homerund::logging::{DaemonLogLayer, DaemonLogState};
 use tracing_subscriber::layer::SubscriberExt;
