@@ -9,6 +9,13 @@ This file is auto-generated from [Conventional Commits](https://www.conventional
 
 ---
 
+## [0.12.15](https://github.com/lgg/homerun/compare/v0.12.14...v0.12.15) (2026-12-11)
+
+### Build and distribution
+
+- Simplify the Unix process termination wait result match without changing timeout or forced termination behavior.
+- Resolve the Linux Clippy failure while preserving strict lint and test gates.
+
 ## [0.12.14](https://github.com/lgg/homerun/compare/v0.12.13...v0.12.14) (2026-12-11)
 
 ### Build and distribution
