@@ -39,8 +39,7 @@ pub fn save(history_dir: &Path, runner_id: &str, entries: &[JobHistoryEntry]) ->
     std::fs::create_dir_all(history_dir)?;
     let path = history_dir.join(format!("{}.json", runner_id));
     let content = serde_json::to_string_pretty(entries)?;
-    std::fs::write(path, content)?;
-    Ok(())
+    crate::persistence::atomic_write(&path, content.as_bytes(), Some(0o600))
 }
 
 /// Delete a runner's history file.

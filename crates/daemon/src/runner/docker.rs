@@ -124,18 +124,27 @@ pub async fn stop_container(docker: &Docker, container_id: &str, timeout: Durati
     let options = StopContainerOptionsBuilder::new()
         .t(timeout.as_secs() as i32)
         .build();
-    // Ignore "already stopped"/"not found" — stopping is best-effort during shutdown.
-    let _ = docker.stop_container(container_id, Some(options)).await;
+    match docker.stop_container(container_id, Some(options)).await {
+        Ok(()) => {}
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 304 | 404,
+            ..
+        }) => {}
+        Err(error) => return Err(error).context("Failed to stop container"),
+    }
     remove_container(docker, container_id).await
 }
 
-/// Force-removes a container by id or name. Best-effort: ignores
-/// "not found"/"already removed". Used both when stopping a runner and when a
-/// container exits on its own, so exited containers don't accumulate.
+/// Force-remove a container. A confirmed missing container is already removed.
 pub async fn remove_container(docker: &Docker, container_id: &str) -> Result<()> {
     let options = RemoveContainerOptionsBuilder::new().force(true).build();
-    let _ = docker.remove_container(container_id, Some(options)).await;
-    Ok(())
+    match docker.remove_container(container_id, Some(options)).await {
+        Ok(()) => Ok(()),
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        }) => Ok(()),
+        Err(error) => Err(error).context("Failed to remove container"),
+    }
 }
 
 /// Runs `config.sh remove --token <token>` in a short-lived helper
@@ -180,9 +189,7 @@ async fn create_and_start(
 ) -> Result<String> {
     pull_image(docker, image).await?;
 
-    // Best-effort cleanup of a leftover container from a previous daemon
-    // session with the same deterministic name (mirrors what
-    // `kill_orphaned_processes` does for the native process backend).
+    // Require removal of a stale container before reusing its deterministic name.
     remove_container(docker, container_name).await?;
 
     let bind = format!("{}:{}", work_dir.to_string_lossy(), WORKSPACE);
@@ -313,13 +320,15 @@ pub async fn wait_container(docker: &Docker, container_id: &str) -> Result<i64> 
         Some(Ok(response)) => Ok(response.status_code),
         Some(Err(e)) => {
             // DockerContainerWaitError still carries the real exit code.
-            if let bollard::errors::Error::DockerContainerWaitError { code, .. } = e {
-                Ok(code)
-            } else {
-                Err(e).context("Failed waiting for container to exit")
+            match e {
+                bollard::errors::Error::DockerContainerWaitError { code, .. } => Ok(code),
+                bollard::errors::Error::DockerResponseServerError {
+                    status_code: 404, ..
+                } => Ok(0),
+                error => Err(error).context("Failed waiting for container to exit"),
             }
         }
-        None => Ok(0),
+        None => anyhow::bail!("Container wait ended without an exit status"),
     }
 }
 
@@ -419,15 +428,20 @@ mod tests {
         assert!(result.is_err());
     }
 
-    /// `remove_container` is best-effort cleanup — it must never error even
-    /// when Docker is unreachable or the container is already gone, so the
-    /// natural-exit cleanup path never fails the monitor task.
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_remove_container_is_best_effort_without_daemon() {
+    async fn test_remove_container_reports_unreachable_daemon() {
         let docker = broken_docker_client();
         let result = remove_container(&docker, "nonexistent-container").await;
-        assert!(result.is_ok());
+        assert!(result.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_stop_container_reports_unreachable_daemon() {
+        let docker = broken_docker_client();
+        let result = stop_container(&docker, "nonexistent-container", Duration::from_secs(1)).await;
+        assert!(result.is_err());
     }
 
     #[test]

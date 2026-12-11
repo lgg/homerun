@@ -30,10 +30,19 @@ pub fn start_event_loop(
 
     let key_tx = tx.clone();
     // Crossterm event polling (blocking, so run in a blocking task)
-    tokio::task::spawn_blocking(move || loop {
-        if event::poll(tick_rate).unwrap_or(false) {
-            if let Ok(CrosstermEvent::Key(key)) = event::read() {
-                if key_tx.send(AppEvent::Key(key)).is_err() {
+    tokio::task::spawn_blocking(move || {
+        while !key_tx.is_closed() {
+            match event::poll(tick_rate.min(Duration::from_millis(100))) {
+                Ok(true) => {
+                    if let Ok(CrosstermEvent::Key(key)) = event::read() {
+                        if key_tx.send(AppEvent::Key(key)).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    eprintln!("Terminal input failed: {error}");
                     break;
                 }
             }

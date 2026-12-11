@@ -1,6 +1,6 @@
 pub mod types;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use types::{RepoInfo, RunnerRegistration};
 
@@ -85,7 +85,19 @@ impl GitHubClient {
         let route = format!("/repos/{owner}/{repo}/contents/.github/workflows");
         let items: Vec<ContentItem> = match self.octocrab.get(route, None::<&()>).await {
             Ok(v) => v,
-            Err(_) => return Ok((Vec::new(), Vec::new())), // directory missing or no access
+            Err(octocrab::Error::GitHub { source, .. })
+                if source.status_code.as_u16() == 404 =>
+            {
+                // A private or inaccessible repository can also return 404.
+                // Verify access to the repository before treating the folder as absent.
+                let _: serde_json::Value = self
+                    .octocrab
+                    .get(format!("/repos/{owner}/{repo}"), None::<&()>)
+                    .await
+                    .context("Cannot verify repository access")?;
+                return Ok((Vec::new(), Vec::new()));
+            }
+            Err(error) => return Err(error).context("Cannot list repository workflows"),
         };
 
         let mut matching: Vec<String> = Vec::new();
@@ -103,20 +115,22 @@ impl GitHubClient {
                 continue;
             }
 
-            let download_url = match item.download_url {
-                Some(u) => u,
-                None => continue,
-            };
-
-            // _get fetches a URL; body_to_string reads the response body
-            let response = match self.octocrab._get(download_url).await {
-                Ok(r) => r,
-                Err(_) => continue,
-            };
-            let content = match self.octocrab.body_to_string(response).await {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
+            let download_url = item
+                .download_url
+                .context("Workflow file has no download URL")?;
+            let response = self
+                .octocrab
+                ._get(download_url)
+                .await
+                .with_context(|| format!("Cannot download workflow {}", item.name))?;
+            if !response.status().is_success() {
+                bail!("Cannot download workflow {}: HTTP {}", item.name, response.status());
+            }
+            let content = self
+                .octocrab
+                .body_to_string(response)
+                .await
+                .with_context(|| format!("Cannot read workflow {}", item.name))?;
 
             let file_matches = crate::workflow::matching_runs_on_labels(&content, labels);
             if !file_matches.is_empty() {
@@ -642,20 +656,14 @@ mod tests {
         );
     }
 
-    /// Verify that list_workflows_with_labels returns empty tuples (not an error)
-    /// when the workflows directory is inaccessible (error is swallowed by design).
     #[tokio::test]
-    async fn test_list_workflows_with_labels_inaccessible_repo_returns_empty() {
+    async fn test_list_workflows_with_labels_inaccessible_repo_returns_error() {
         let client = GitHubClient::new(Some("invalid_token_xyz".to_string())).unwrap();
         let labels = vec!["self-hosted".to_string()];
         let result = client
             .list_workflows_with_labels("fake-owner-xyz-123", "fake-repo-xyz-456", &labels)
             .await;
-        // By design the function swallows errors and returns Ok((Vec::new(), Vec::new()))
-        assert!(result.is_ok());
-        let (files, matched) = result.unwrap();
-        assert!(files.is_empty());
-        assert!(matched.is_empty());
+        assert!(result.is_err());
     }
 
     #[test]
@@ -787,18 +795,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_list_workflows_with_labels_empty_token_returns_empty() {
-        // Even with an empty token, the function should return Ok(empty tuples)
-        // because it swallows directory-access errors.
+    async fn test_list_workflows_with_labels_empty_token_returns_error() {
         let client = GitHubClient::new(Some(String::new())).unwrap();
         let labels = vec!["self-hosted".to_string()];
         let result = client
             .list_workflows_with_labels("any-owner", "any-repo", &labels)
             .await;
-        assert!(result.is_ok());
-        let (files, matched) = result.unwrap();
-        assert!(files.is_empty());
-        assert!(matched.is_empty());
+        assert!(result.is_err());
     }
 
     #[test]

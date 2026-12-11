@@ -512,8 +512,7 @@ pub async fn scan_remote(
     for repo in repos {
         let (workflow_files, matched_labels) = github_client
             .list_workflows_with_labels(&repo.owner, &repo.name, labels)
-            .await
-            .unwrap_or_default();
+            .await?;
 
         if !workflow_files.is_empty() {
             results.push(DiscoveredRepo {

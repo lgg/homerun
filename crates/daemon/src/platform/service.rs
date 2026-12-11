@@ -119,8 +119,17 @@ mod macos {
                 .context("Failed to run launchctl unload")?;
 
             if !status.success() {
-                // Log but don't fail — plist may already be unloaded
-                tracing::warn!("launchctl unload exited with: {}", status);
+                let loaded = std::process::Command::new("launchctl")
+                    .args(["list", PLIST_LABEL])
+                    .output()
+                    .context("Failed to verify launchd service state")?;
+                if loaded.status.success() {
+                    anyhow::bail!("launchctl unload failed: {status}");
+                }
+                let stderr = String::from_utf8_lossy(&loaded.stderr);
+                if !stderr.contains("Could not find service") {
+                    anyhow::bail!("Cannot verify service removal: {stderr}");
+                }
             }
 
             std::fs::remove_file(&plist_path)

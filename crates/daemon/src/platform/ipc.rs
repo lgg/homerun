@@ -74,14 +74,14 @@ pub mod named_pipe {
         type Addr = String;
 
         async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-            // axum's Listener::accept must not return errors; retry on
-            // transient failures (back off briefly to avoid busy-loop).
+            let mut delay = std::time::Duration::from_millis(50);
             loop {
                 match self.accept_client().await {
                     Ok(server) => return (server, self.pipe_name.clone()),
                     Err(e) => {
                         tracing::error!("Named-pipe accept error: {e}");
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(std::time::Duration::from_secs(5));
                     }
                 }
             }

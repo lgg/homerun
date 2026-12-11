@@ -22,7 +22,6 @@ use crate::runner::types::{RunnerConfig, RunnerInfo, RunnerMode};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::Write;
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::io::AsyncRead;
@@ -564,58 +563,13 @@ impl RunnerManager {
                 })
                 .collect::<Vec<_>>()
         };
-        let json = serde_json::to_string_pretty(&persisted)?;
         let path = self.config.runners_json_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        // Never truncate the live state file in place. A daemon crash or power
-        // loss during a direct write otherwise leaves invalid JSON and prevents
-        // every runner from loading on the next launch.
-        let temp_path = path.with_extension(format!("json.tmp-{}", std::process::id()));
-        let write_result = (|| -> Result<()> {
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&temp_path)
-                .with_context(|| {
-                    format!("creating temporary runner state {}", temp_path.display())
-                })?;
-            file.write_all(json.as_bytes())
-                .context("writing temporary runner state")?;
-            file.sync_all().context("syncing temporary runner state")?;
-            Ok(())
-        })();
-        if let Err(error) = write_result {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(error);
-        }
-
-        #[cfg(not(windows))]
-        std::fs::rename(&temp_path, &path)
-            .with_context(|| format!("replacing runner state {}", path.display()))?;
-
-        #[cfg(windows)]
-        {
-            // Windows rename does not replace an existing destination. Keep a
-            // recoverable backup while swapping the fully-synced temporary file.
-            let backup_path = path.with_extension("json.bak");
-            let _ = std::fs::remove_file(&backup_path);
-            if path.exists() {
-                std::fs::rename(&path, &backup_path).context("backing up previous runner state")?;
-            }
-            if let Err(error) = std::fs::rename(&temp_path, &path) {
-                if backup_path.exists() {
-                    let _ = std::fs::rename(&backup_path, &path);
-                }
-                return Err(error).context("installing new runner state");
-            }
-            let _ = std::fs::remove_file(&backup_path);
-        }
-
-        Ok(())
+        tokio::task::spawn_blocking(move || {
+            let json = serde_json::to_vec_pretty(&persisted)?;
+            crate::persistence::atomic_write(&path, &json, Some(0o600))
+        })
+        .await
+        .context("runner persistence task failed")?
     }
 
     /// Load runner configs from disk. For runners that were previously running,
@@ -982,7 +936,6 @@ impl RunnerManager {
                                 r.state = RunnerState::Busy;
                                 r.current_job = Some(job_name.clone());
                                 r.job_started_at = Some(chrono::Utc::now());
-                                r.last_completed_job = None;
                             }
                         }
                         manager.emit_state_event(runner_id, "busy");
@@ -2433,8 +2386,7 @@ impl RunnerManager {
                                     r.state = RunnerState::Busy;
                                     r.current_job = Some(job_name.clone());
                                     r.job_started_at = Some(chrono::Utc::now());
-                                    r.last_completed_job = None;
-                                    Some(r.config.work_dir.clone())
+                                        Some(r.config.work_dir.clone())
                                 } else {
                                     None
                                 }
@@ -2791,11 +2743,16 @@ impl RunnerManager {
                                 #[cfg(windows)]
                                 {
                                     // On Windows, use taskkill /T to kill the process tree
-                                    let _ = std::process::Command::new("taskkill")
+                                    match tokio::process::Command::new("taskkill")
                                         .args(["/T", "/F", "/PID", &pid.to_string()])
                                         .stdout(std::process::Stdio::null())
                                         .stderr(std::process::Stdio::null())
-                                        .status();
+                                        .status()
+                                        .await
+                                    {
+                                        Ok(status) if status.success() => {}
+                                        result => tracing::warn!(%runner_id, ?result, "Process tree termination unconfirmed"),
+                                    }
                                     child.wait().await
                                 }
                             } else {
@@ -2810,24 +2767,45 @@ impl RunnerManager {
                     docker,
                     container_id,
                 } => {
-                    tokio::select! {
-                        result = docker::wait_container(&docker, &container_id) => {
-                            // The container exited on its own — remove it so
-                            // exited containers don't pile up (the kill path
-                            // below removes via stop_container).
-                            let _ = docker::remove_container(&docker, &container_id).await;
-                            format!("{result:?}")
-                        }
-                        _ = kill_signal.notified() => {
-                            // Docker's stop already does SIGTERM-then-SIGKILL
-                            // with a timeout, so no manual escalation needed.
-                            let _ = docker::stop_container(
+                    let mut stopping = false;
+                    loop {
+                        if stopping {
+                            match docker::stop_container(
                                 &docker,
                                 &container_id,
                                 std::time::Duration::from_secs(10),
                             )
-                            .await;
-                            "stopped by request".to_string()
+                            .await
+                            {
+                                Ok(()) => break "stopped by request".to_string(),
+                                Err(error) => {
+                                    tracing::warn!(%runner_id, %error, "Container stop unconfirmed; retaining supervision");
+                                }
+                            }
+                        } else {
+                            tokio::select! {
+                                result = docker::wait_container(&docker, &container_id) => {
+                                    match result {
+                                        Ok(code) => {
+                                            if let Err(error) = docker::remove_container(&docker, &container_id).await {
+                                                tracing::warn!(%runner_id, %error, "Exited container cleanup failed");
+                                            }
+                                            break format!("exit code {code}");
+                                        }
+                                        Err(error) => {
+                                            tracing::warn!(%runner_id, %error, "Container exit unconfirmed; retaining supervision");
+                                        }
+                                    }
+                                }
+                                _ = kill_signal.notified() => {
+                                    stopping = true;
+                                    continue;
+                                }
+                            }
+                        }
+                        tokio::select! {
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                            _ = kill_signal.notified() => { stopping = true; }
                         }
                     }
                 }
@@ -3020,7 +2998,9 @@ impl RunnerManager {
             let runner = runners
                 .get_mut(id)
                 .ok_or_else(|| anyhow::anyhow!("Runner not found"))?;
-            if !runner.state.can_transition_to(&RunnerState::Stopping) {
+            if runner.state != RunnerState::Stopping
+                && !runner.state.can_transition_to(&RunnerState::Stopping)
+            {
                 bail!(
                     "Invalid state transition: {:?} -> {:?}",
                     runner.state,

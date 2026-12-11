@@ -9,7 +9,9 @@ pub async fn install_service(
     let daemon_path =
         std::env::current_exe().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    crate::platform::service::install_daemon_service(&daemon_path)
+    tokio::task::spawn_blocking(move || crate::platform::service::install_daemon_service(&daemon_path))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let config = state.config.read().await;
@@ -24,7 +26,9 @@ pub async fn install_service(
 pub async fn uninstall_service(
     State(_state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    crate::platform::service::uninstall_daemon_service()
+    tokio::task::spawn_blocking(crate::platform::service::uninstall_daemon_service)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     Ok(Json(json!({ "status": "uninstalled" })))

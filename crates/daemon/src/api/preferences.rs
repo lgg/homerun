@@ -16,9 +16,10 @@ pub async fn update_preferences(
     let mut updated = config.clone();
     updated.preferences = prefs.clone();
 
-    let config_path = updated.config_path();
-    updated
-        .save(&config_path)
+    let snapshot = updated.clone();
+    tokio::task::spawn_blocking(move || snapshot.save(&snapshot.config_path()))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     *config = updated;
     drop(config);

@@ -206,7 +206,7 @@ async fn run_tui() -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
-    let terminal_restore = TerminalRestoreGuard;
+    let _terminal_restore = TerminalRestoreGuard;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -340,10 +340,7 @@ async fn run_tui() -> Result<()> {
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
-    std::mem::forget(terminal_restore);
-
-    // Force exit — spawn_blocking tasks can keep the tokio runtime alive
-    std::process::exit(0);
+    Ok(())
 }
 
 fn start_login_polling(
