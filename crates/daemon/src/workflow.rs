@@ -65,8 +65,7 @@ mod tests {
             vec!["self-hosted"]
         );
         assert_eq!(
-            matching_runs_on_labels("jobs: {build: {runs-on: 'SELF-HOSTED'}}", &labels())
-                .unwrap(),
+            matching_runs_on_labels("jobs: {build: {runs-on: 'SELF-HOSTED'}}", &labels()).unwrap(),
             vec!["self-hosted"]
         );
     }
@@ -109,8 +108,11 @@ mod tests {
     fn deduplicates_configured_labels_case_insensitively() {
         let configured = vec!["self-hosted".into(), "SELF-HOSTED".into()];
         assert_eq!(
-            matching_runs_on_labels("jobs: {build: {runs-on: [self-hosted, self-hosted]}}", &configured)
-                .unwrap(),
+            matching_runs_on_labels(
+                "jobs: {build: {runs-on: [self-hosted, self-hosted]}}",
+                &configured
+            )
+            .unwrap(),
             vec!["self-hosted"]
         );
     }

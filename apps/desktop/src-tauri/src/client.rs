@@ -586,14 +586,11 @@ impl DaemonClient {
         let mut body = response.into_body();
         let mut buffer = Vec::new();
         loop {
-            let frame = tokio::time::timeout(
-                std::time::Duration::from_secs(45),
-                body.frame(),
-            )
-            .await
-            .map_err(|_| "Scan progress stream timed out".to_string())?
-            .ok_or_else(|| "Scan progress stream ended before completion".to_string())?
-            .map_err(|e| format!("Failed to read scan stream: {e}"))?;
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(45), body.frame())
+                .await
+                .map_err(|_| "Scan progress stream timed out".to_string())?
+                .ok_or_else(|| "Scan progress stream ended before completion".to_string())?
+                .map_err(|e| format!("Failed to read scan stream: {e}"))?;
             let Ok(data) = frame.into_data() else {
                 continue;
             };
@@ -623,8 +620,8 @@ impl DaemonClient {
                 if data.is_empty() {
                     continue;
                 }
-                let value: serde_json::Value = serde_json::from_str(&data)
-                    .map_err(|e| format!("Invalid scan event: {e}"))?;
+                let value: serde_json::Value =
+                    serde_json::from_str(&data).map_err(|e| format!("Invalid scan event: {e}"))?;
                 if value.get("scan_id").and_then(serde_json::Value::as_str) != Some(scan_id) {
                     return Err("Scan event has an unexpected operation ID".to_string());
                 }
