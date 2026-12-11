@@ -72,24 +72,37 @@ pub struct RerunRequest {
     pub run_url: String,
 }
 
-/// Extract the numeric run ID from a GitHub Actions run URL.
-/// Handles both formats:
-/// - "https://github.com/owner/repo/actions/runs/12345"
-/// - "https://github.com/owner/repo/actions/runs/12345/job/67890"
+fn positive_decimal_id(value: &str) -> Option<u64> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u64>().ok().filter(|id| *id > 0)
+}
+
+/// Extract the numeric run ID from a GitHub Actions run or job URL.
 fn parse_run_id(run_url: &str, expected_owner: &str, expected_repo: &str) -> Option<u64> {
     let url = reqwest::Url::parse(run_url).ok()?;
-    if url.scheme() != "https" || url.host_str() != Some("github.com")
-        || !url.username().is_empty() || url.password().is_some() || url.port().is_some()
+    if url.scheme() != "https"
+        || url.host_str() != Some("github.com")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
     {
         return None;
     }
     let parts: Vec<_> = url.path_segments()?.collect();
-    match parts.as_slice() {
-        [owner, repo, "actions", "runs", id] | [owner, repo, "actions", "runs", id, "job", _]
-            if owner.eq_ignore_ascii_case(expected_owner) && repo.eq_ignore_ascii_case(expected_repo) =>
-                id.parse::<u64>().ok().filter(|id| *id > 0),
-        _ => None,
+    let (owner, repo, id) = match parts.as_slice() {
+        [owner, repo, "actions", "runs", id] => (*owner, *repo, *id),
+        [owner, repo, "actions", "runs", id, "job", job] => {
+            positive_decimal_id(job)?;
+            (*owner, *repo, *id)
+        }
+        _ => return None,
+    };
+    if !owner.eq_ignore_ascii_case(expected_owner) || !repo.eq_ignore_ascii_case(expected_repo) {
+        return None;
     }
+    positive_decimal_id(id)
 }
 
 pub async fn rerun_workflow(
@@ -217,6 +230,22 @@ mod tests {
         assert_eq!(parse_run_id("https://github.com/owner/repo/actions/runs/0", "owner", "repo"), None);
         assert_eq!(parse_run_id("https://github.com/other/repo/actions/runs/123", "owner", "repo"), None);
         assert_eq!(parse_run_id("https://github.com/OWNER/REPO/actions/runs/123", "owner", "repo"), Some(123));
+    }
+
+    #[test]
+    fn rejects_malformed_run_and_job_identifiers() {
+        for suffix in [
+            "+123",
+            "18446744073709551616",
+            "123/job/0",
+            "123/job/not-a-job",
+            "123/job/+456",
+            "123/job/18446744073709551616",
+            "123/job/456/extra",
+        ] {
+            let url = format!("https://github.com/owner/repo/actions/runs/{suffix}");
+            assert_eq!(parse_run_id(&url, "owner", "repo"), None, "{url}");
+        }
     }
 
     #[test]
