@@ -78,7 +78,9 @@ export function useScan() {
   }, [refreshResults, releaseProgressListener]);
 
   useEffect(() => {
-    refreshResults().catch(() => {});
+    refreshResults().catch((error) => {
+      if (mounted.current) setScanError(String(error));
+    });
   }, [refreshResults]);
 
   const handleProgress = useCallback(
@@ -144,8 +146,8 @@ export function useScan() {
             void finishIfIdle();
             break;
         }
-      } catch {
-        // Ignore malformed events from an incompatible/older daemon.
+      } catch (error) {
+        if (mounted.current) setScanError(`Invalid scan progress event: ${String(error)}`);
       }
     },
     [appendFailure, finishIfIdle],

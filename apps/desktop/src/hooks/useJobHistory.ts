@@ -5,6 +5,7 @@ import type { JobHistoryEntry } from "../api/types";
 export function useJobHistory(runnerId: string | undefined) {
   const [history, setHistory] = useState<JobHistoryEntry[]>([]);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const refreshGeneration = useRef(0);
 
   const fetchHistory = useCallback(async () => {
@@ -13,9 +14,12 @@ export function useJobHistory(runnerId: string | undefined) {
     setLoading(true);
     try {
       const entries = await api.getRunnerHistory(runnerId);
-      if (generation === refreshGeneration.current) setHistory(entries);
-    } catch {
-      // Ignore errors (the runner may not exist yet).
+      if (generation === refreshGeneration.current) {
+        setHistory(entries);
+        setError(null);
+      }
+    } catch (cause) {
+      if (generation === refreshGeneration.current) setError(String(cause));
     } finally {
       if (generation === refreshGeneration.current) setLoading(false);
     }
@@ -24,6 +28,7 @@ export function useJobHistory(runnerId: string | undefined) {
   useEffect(() => {
     refreshGeneration.current += 1;
     setHistory([]);
+    setError(null);
     if (!runnerId) {
       setLoading(false);
       return;
@@ -46,5 +51,5 @@ export function useJobHistory(runnerId: string | undefined) {
     };
   }, [runnerId, fetchHistory]);
 
-  return { history, loading, refresh: fetchHistory };
+  return { history, loading, error, refresh: fetchHistory };
 }

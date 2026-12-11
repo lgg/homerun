@@ -232,11 +232,18 @@ export function RunnerDetail() {
     useOutletContext<RunnersContextType>();
   const { metrics } = useMetrics();
   const runner = runners.find((r) => r.config.id === id);
-  const { steps, stepsDiscovered, jobName, expandedStep, stepLogs, toggleStep } = useJobSteps(
-    id,
-    runner?.state === "busy",
-  );
-  const { history, refresh: refreshHistory } = useJobHistory(id);
+  const {
+    steps,
+    stepsDiscovered,
+    jobName,
+    expandedStep,
+    stepLogs,
+    toggleStep,
+    error: stepsError,
+    logError: stepLogError,
+  } = useJobSteps(id, runner?.state === "busy");
+  const { history, refresh: refreshHistory, error: historyError } = useJobHistory(id);
+  const [rerunStatusError, setRerunStatusError] = useState<string | null>(null);
   const [expandedHistoryIndices, setExpandedHistoryIndices] = useState<Set<number>>(new Set());
   const expandedHistoryRef = useRef<HTMLDivElement | null>(null);
   const [deletingHistoryEntries, setDeletingHistoryEntries] = useState<Set<string>>(new Set());
@@ -247,41 +254,44 @@ export function RunnerDetail() {
   const rerunTimers = useRef<Map<string, number>>(new Map());
   const [clearingHistory, setClearingHistory] = useState(false);
 
-  // Poll queued entries every 10s to verify they're still queued.
-  // Clears the entry if the run is no longer queued (started, completed, or error).
   useEffect(() => {
-    const queuedEntries = [...rerunningEntries.entries()].filter(([, s]) => s === "queued");
-    if (queuedEntries.length === 0 || !id) return;
-
-    const interval = setInterval(() => {
+    const queuedEntries = [...rerunningEntries.entries()].filter(([, state]) => state === "queued");
+    if (queuedEntries.length === 0 || !id) {
+      setRerunStatusError(null);
+      return;
+    }
+    let cancelled = false;
+    let timer: number | undefined;
+    const poll = async () => {
+      const completed: string[] = [];
+      let error: string | null = null;
       for (const [key] of queuedEntries) {
-        // Find the history entry to get the run_url
-        const entry = history.find((e) => e.started_at === key);
+        if (cancelled) return;
+        const entry = history.find((item) => item.started_at === key);
         if (!entry?.run_url) continue;
-        api
-          .getRunStatus(id!, entry.run_url)
-          .then((res) => {
-            // "queued" or "waiting" means still in queue — keep showing queued
-            if (res.status === "queued" || res.status === "waiting") return;
-            // Any other status (in_progress, completed) — clear it
-            setRerunningEntries((m) => {
-              const next = new Map(m);
-              next.delete(key);
-              return next;
-            });
-          })
-          .catch(() => {
-            // API error — clear to avoid stuck state
-            setRerunningEntries((m) => {
-              const next = new Map(m);
-              next.delete(key);
-              return next;
-            });
-          });
+        try {
+          const result = await api.getRunStatus(id, entry.run_url);
+          if (result.status !== "queued" && result.status !== "waiting") completed.push(key);
+        } catch (cause) {
+          error = String(cause);
+        }
       }
-    }, 10_000);
-
-    return () => clearInterval(interval);
+      if (cancelled) return;
+      setRerunStatusError(error);
+      if (completed.length > 0) {
+        setRerunningEntries((previous) => {
+          const next = new Map(previous);
+          for (const key of completed) next.delete(key);
+          return next;
+        });
+      }
+      timer = window.setTimeout(() => void poll(), 10_000);
+    };
+    timer = window.setTimeout(() => void poll(), 10_000);
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
   }, [rerunningEntries, id, history]);
 
   // Cleanup all timers on unmount
@@ -310,6 +320,7 @@ export function RunnerDetail() {
   const [deleting, setDeleting] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [runnerLogsError, setRunnerLogsError] = useState<string | null>(null);
   const [followLogs, setFollowLogs] = useState(true);
   const logContainerRef = useRef<HTMLDivElement>(null);
   const logsGeneration = useRef(0);
@@ -317,15 +328,21 @@ export function RunnerDetail() {
   useEffect(() => {
     if (!id) return;
     const generation = ++logsGeneration.current;
+    setRunnerLogsError(null);
     let cancelled = false;
     let timer: number | undefined;
 
     async function fetchLogs() {
       try {
         const entries = await api.getRunnerLogs(id!);
-        if (!cancelled && generation === logsGeneration.current) setLogs(entries);
-      } catch {
-        // Ignore errors while the runner is offline or transitioning.
+        if (!cancelled && generation === logsGeneration.current) {
+          setLogs(entries);
+          setRunnerLogsError(null);
+        }
+      } catch (cause) {
+        if (!cancelled && generation === logsGeneration.current) {
+          setRunnerLogsError(String(cause));
+        }
       } finally {
         if (!cancelled && generation === logsGeneration.current) {
           timer = window.setTimeout(() => void fetchLogs(), 2000);
@@ -450,6 +467,13 @@ export function RunnerDetail() {
       {/* Content area */}
       <div className="runner-detail-content">
         {actionError && <div className="error-banner">{actionError}</div>}
+        {historyError && <div className="error-banner">Job history: {historyError}</div>}
+        {stepsError && <div className="error-banner">Job steps: {stepsError}</div>}
+        {stepLogError && <div className="error-banner">Step logs: {stepLogError}</div>}
+        {runnerLogsError && <div className="error-banner">Runner logs: {runnerLogsError}</div>}
+        {rerunStatusError && (
+          <div className="error-banner">Run status unavailable: {rerunStatusError}</div>
+        )}
         {state === "error" && runner.error_message && !actionError && (
           <div className="error-banner">{runner.error_message}</div>
         )}
@@ -1183,7 +1207,8 @@ export function RunnerDetail() {
                                       .then(() => {
                                         setRerunningEntries((m) => new Map(m).set(key, "queued"));
                                       })
-                                      .catch(() => {
+                                      .catch((error) => {
+                                        setActionError(String(error));
                                         setRerunningEntries((m) => {
                                           const next = new Map(m);
                                           next.delete(key);

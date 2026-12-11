@@ -11,6 +11,16 @@ import { api } from "../api/commands";
 const mockedApi = vi.mocked(api);
 
 describe("useJobHistory", () => {
+  it("reports a failed history request and clears the error after recovery", async () => {
+    mockedApi.getRunnerHistory.mockRejectedValueOnce(new Error("offline")).mockResolvedValue([]);
+    const { result, unmount } = renderHook(() => useJobHistory("runner-1"));
+    await act(async () => Promise.resolve());
+    expect(result.current.error).toContain("offline");
+    await act(async () => result.current.refresh());
+    expect(result.current.error).toBeNull();
+    unmount();
+  });
+
   beforeEach(() => vi.clearAllMocks());
   afterEach(() => vi.useRealTimers());
 

@@ -1,21 +1,13 @@
 import { useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { resolveResource } from "@tauri-apps/api/path";
 import type { RunnerInfo, Preferences } from "../api/types";
-
-type NotificationIcon = "active" | "error" | "offline";
 
 interface TrackedRunner {
   name: string;
   state: string;
-  lastJobKey: string | null;
+  completedJobs: number;
+  failedJobs: number;
   totalJobs: number;
-}
-
-function jobKey(runner: RunnerInfo): string | null {
-  const job = runner.last_completed_job;
-  if (!job) return null;
-  return `${job.job_name}@${job.completed_at}`;
 }
 
 function formatDuration(secs: number): string {
@@ -25,14 +17,9 @@ function formatDuration(secs: number): string {
   return s === 0 ? `${m}m` : `${m}m ${s}s`;
 }
 
-async function notify(title: string, body: string, icon: NotificationIcon) {
+async function notify(title: string, body: string) {
   try {
-    const iconPath = await resolveResource(`resources/notifications/${icon}.png`);
-    await invoke("send_notification", {
-      title,
-      body,
-      icon_path: iconPath,
-    });
+    await invoke("send_notification", { title, body });
   } catch (e) {
     console.error("Failed to send notification:", e);
   }
@@ -54,7 +41,8 @@ export function useNotifications(runners: RunnerInfo[], preferences: Preferences
         initial.set(r.config.id, {
           name: r.config.display_name ?? r.config.name,
           state: r.state,
-          lastJobKey: jobKey(r),
+          completedJobs: r.jobs_completed,
+          failedJobs: r.jobs_failed,
           totalJobs: r.jobs_completed + r.jobs_failed,
         });
       }
@@ -69,45 +57,43 @@ export function useNotifications(runners: RunnerInfo[], preferences: Preferences
       const id = r.config.id;
       const name = r.config.display_name ?? r.config.name;
       const old = prev.get(id);
-      const currentJobKey = jobKey(r);
 
       // Runner status change notifications
       if (preferences.notify_status_changes && old && old.state !== r.state) {
         if (r.state === "online" && old.state !== "busy") {
-          notify("Runner Online", `${name} is now online and ready for jobs`, "active");
+          notify("Runner Online", `${name} is now online and ready for jobs`);
         } else if (r.state === "offline") {
-          notify("Runner Offline", `${name} went offline`, "offline");
+          notify("Runner Offline", `${name} went offline`);
         } else if (r.state === "error") {
-          notify("Runner Error", `${name} encountered an error`, "error");
+          notify("Runner Error", `${name} encountered an error`);
         }
       }
 
-      // Job completion notifications — use the monotonic job counter as the
-      // primary trigger so we never miss a completion even when last_completed_job
-      // is briefly cleared between consecutive jobs.
       const currentTotalJobs = r.jobs_completed + r.jobs_failed;
-      if (
-        preferences.notify_job_completions &&
-        old &&
-        currentTotalJobs > old.totalJobs &&
-        r.last_completed_job
-      ) {
+      if (preferences.notify_job_completions && old && currentTotalJobs > old.totalJobs) {
         const job = r.last_completed_job;
-        if (job.succeeded) {
-          notify(
-            "Job Completed",
-            `${job.job_name} on ${name} passed in ${formatDuration(job.duration_secs)}`,
-            "active",
-          );
+        const completed = Math.max(0, r.jobs_completed - old.completedJobs);
+        const failed = Math.max(0, r.jobs_failed - old.failedJobs);
+        if (completed + failed === 1 && job) {
+          if (job.succeeded) {
+            notify(
+              "Job Completed",
+              `${job.job_name} on ${name} passed in ${formatDuration(job.duration_secs)}`,
+            );
+          } else {
+            notify("Job Failed", `${job.job_name} on ${name} failed`);
+          }
         } else {
-          notify("Job Failed", `${job.job_name} on ${name} failed`, "error");
+          // A polling snapshot may cover multiple completions or omit job details.
+          notify("Jobs Finished", `${name}: ${completed} passed, ${failed} failed`);
         }
       }
 
       next.set(id, {
         name,
         state: r.state,
-        lastJobKey: currentJobKey,
+        completedJobs: r.jobs_completed,
+        failedJobs: r.jobs_failed,
         totalJobs: currentTotalJobs,
       });
     }
@@ -116,7 +102,7 @@ export function useNotifications(runners: RunnerInfo[], preferences: Preferences
     if (preferences.notify_status_changes) {
       for (const [id, old] of prev) {
         if (!next.has(id)) {
-          notify("Runner Deleted", `${old.name} was removed`, "offline");
+          notify("Runner Deleted", `${old.name} was removed`);
         }
       }
     }

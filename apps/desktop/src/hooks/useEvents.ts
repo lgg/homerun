@@ -8,32 +8,30 @@ export function useEvents(onEvent?: (event: RunnerEvent) => void) {
   useEffect(() => {
     let disposed = false;
     let removeListener: (() => void) | undefined;
+    let timer: number | undefined;
 
-    try {
-      void listen<RunnerEvent>("runner-event", (event) => {
-        if (disposed) return;
-        setLastEvent(event.payload);
-        onEvent?.(event.payload);
-      })
-        .then((unlisten) => {
-          if (disposed) {
-            unlisten();
-          } else {
-            removeListener = unlisten;
-          }
-        })
-        .catch(() => {
-          // The hook is also rendered by browser previews and unit tests where
-          // the Tauri event bridge is intentionally unavailable. Polling remains
-          // active, so a missing realtime bridge must not crash the UI.
+    const subscribe = async () => {
+      try {
+        const unlisten = await listen<RunnerEvent>("runner-event", (event) => {
+          if (disposed) return;
+          setLastEvent(event.payload);
+          onEvent?.(event.payload);
         });
-    } catch {
-      // Tauri's listen() may throw synchronously before returning a Promise when
-      // no runtime bridge exists. Treat that the same as an unavailable stream.
-    }
+        if (disposed) unlisten();
+        else removeListener = unlisten;
+      } catch (error) {
+        // Browser previews have no native bridge; production failures require recovery.
+        if (!disposed && "__TAURI_INTERNALS__" in window) {
+          console.warn("Runner event subscription failed:", error);
+          timer = window.setTimeout(() => void subscribe(), 5000);
+        }
+      }
+    };
 
+    void subscribe();
     return () => {
       disposed = true;
+      if (timer !== undefined) window.clearTimeout(timer);
       removeListener?.();
     };
   }, [onEvent]);

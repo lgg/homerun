@@ -56,6 +56,28 @@ describe("useJobSteps", () => {
     unmount();
   });
 
+  it("retries a failed terminal step log request", async () => {
+    vi.useFakeTimers();
+    mockedApi.getRunnerSteps.mockResolvedValue({
+      job_name: "CI",
+      steps_discovered: 1,
+      steps: [{ number: 1, name: "Build", status: "succeeded" }],
+    });
+    mockedApi.getStepLogs
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValue({ step_number: 1, step_name: "Build", lines: ["final"] });
+    const { result, unmount } = renderHook(() => useJobSteps("runner-1", true));
+    await act(async () => Promise.resolve());
+    await act(async () => result.current.toggleStep(1));
+    expect(result.current.logError).toContain("offline");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(result.current.stepLogs[1]).toEqual(["final"]);
+    expect(result.current.logError).toBeNull();
+    unmount();
+  });
+
   it("does not reuse terminal logs for the same step number in a later job", async () => {
     vi.useFakeTimers();
     const firstJob: StepsResponse = {

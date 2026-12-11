@@ -85,9 +85,7 @@ impl GitHubClient {
         let route = format!("/repos/{owner}/{repo}/contents/.github/workflows");
         let items: Vec<ContentItem> = match self.octocrab.get(route, None::<&()>).await {
             Ok(v) => v,
-            Err(octocrab::Error::GitHub { source, .. })
-                if source.status_code.as_u16() == 404 =>
-            {
+            Err(octocrab::Error::GitHub { source, .. }) if source.status_code.as_u16() == 404 => {
                 // A private or inaccessible repository can also return 404.
                 // Verify access to the repository before treating the folder as absent.
                 let _: serde_json::Value = self
@@ -124,7 +122,11 @@ impl GitHubClient {
                 .await
                 .with_context(|| format!("Cannot download workflow {}", item.name))?;
             if !response.status().is_success() {
-                bail!("Cannot download workflow {}: HTTP {}", item.name, response.status());
+                bail!(
+                    "Cannot download workflow {}: HTTP {}",
+                    item.name,
+                    response.status()
+                );
             }
             let content = self
                 .octocrab
@@ -132,7 +134,8 @@ impl GitHubClient {
                 .await
                 .with_context(|| format!("Cannot read workflow {}", item.name))?;
 
-            let file_matches = crate::workflow::matching_runs_on_labels(&content, labels);
+            let file_matches = crate::workflow::matching_runs_on_labels(&content, labels)
+                .with_context(|| format!("Invalid workflow {}", item.name))?;
             if !file_matches.is_empty() {
                 matching.push(format!(".github/workflows/{}", item.name));
                 for label in file_matches {

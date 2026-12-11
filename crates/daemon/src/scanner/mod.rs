@@ -3,7 +3,7 @@ pub mod persistence;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::fs;
 use tokio::process::Command;
@@ -178,7 +178,7 @@ async fn collect_workflow_files(
                 // The repo root is the parent of .github
                 if let Some(repo_root) = path.parent() {
                     if repo_root.join(".git").exists() {
-                        process_workflows_dir(repo_root, &workflows_dir, labels, found).await;
+                        process_workflows_dir(repo_root, &workflows_dir, labels, found).await?;
                     }
                 }
             }
@@ -198,46 +198,13 @@ async fn process_workflows_dir(
     workflows_dir: &Path,
     labels: &[String],
     found: &mut HashMap<PathBuf, (String, Vec<String>, Vec<String>)>,
-) {
-    let mut rd = match fs::read_dir(workflows_dir).await {
-        Ok(rd) => rd,
-        Err(_) => return,
-    };
-
-    let mut matching_files: Vec<String> = Vec::new();
-    let mut matched_labels: Vec<String> = Vec::new();
-
-    while let Ok(Some(entry)) = rd.next_entry().await {
-        let path = entry.path();
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if ext != "yml" && ext != "yaml" {
-            continue;
-        }
-
-        if let Ok(content) = fs::read_to_string(&path).await {
-            let file_matches = crate::workflow::matching_runs_on_labels(&content, labels);
-            if !file_matches.is_empty() {
-                let rel = path
-                    .strip_prefix(repo_root)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .to_string();
-                matching_files.push(rel);
-                for label in file_matches {
-                    if !matched_labels.contains(&label) {
-                        matched_labels.push(label);
-                    }
-                }
-            }
-        }
-    }
+) -> Result<()> {
+    let (matching_files, matched_labels) =
+        check_workflows_dir(workflows_dir, repo_root, labels).await?;
 
     if matching_files.is_empty() {
-        return;
+        return Ok(());
     }
-
-    matching_files.sort();
-    matched_labels.sort();
 
     // Determine the repo full name from the git remote URL
     let full_name = git_remote_full_name(repo_root).await.unwrap_or_else(|| {
@@ -263,6 +230,7 @@ async fn process_workflows_dir(
         }
     }
     entry.2.sort();
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -335,35 +303,34 @@ async fn check_workflows_dir(
     workflows_dir: &Path,
     repo_root: &Path,
     labels: &[String],
-) -> (Vec<String>, Vec<String>) {
-    let mut rd = match fs::read_dir(workflows_dir).await {
-        Ok(rd) => rd,
-        Err(_) => return (Vec::new(), Vec::new()),
-    };
-
+) -> Result<(Vec<String>, Vec<String>)> {
+    let mut rd = fs::read_dir(workflows_dir)
+        .await
+        .with_context(|| format!("Cannot read {}", workflows_dir.display()))?;
     let mut matching_files = Vec::new();
     let mut matched_labels = Vec::new();
 
-    while let Ok(Some(entry)) = rd.next_entry().await {
+    while let Some(entry) = rd.next_entry().await? {
         let path = entry.path();
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         if ext != "yml" && ext != "yaml" {
             continue;
         }
-
-        if let Ok(content) = fs::read_to_string(&path).await {
-            let file_matches = crate::workflow::matching_runs_on_labels(&content, labels);
-            if !file_matches.is_empty() {
-                let rel = path
-                    .strip_prefix(repo_root)
+        let content = fs::read_to_string(&path)
+            .await
+            .with_context(|| format!("Cannot read {}", path.display()))?;
+        let file_matches = crate::workflow::matching_runs_on_labels(&content, labels)
+            .with_context(|| format!("Invalid workflow {}", path.display()))?;
+        if !file_matches.is_empty() {
+            matching_files.push(
+                path.strip_prefix(repo_root)
                     .unwrap_or(&path)
                     .to_string_lossy()
-                    .to_string();
-                matching_files.push(rel);
-                for label in file_matches {
-                    if !matched_labels.contains(&label) {
-                        matched_labels.push(label);
-                    }
+                    .to_string(),
+            );
+            for label in file_matches {
+                if !matched_labels.contains(&label) {
+                    matched_labels.push(label);
                 }
             }
         }
@@ -371,7 +338,7 @@ async fn check_workflows_dir(
 
     matching_files.sort();
     matched_labels.sort();
-    (matching_files, matched_labels)
+    Ok((matching_files, matched_labels))
 }
 
 /// Two-phase local scan with progress events and cancellation support.
@@ -420,9 +387,20 @@ where
             total,
         });
 
-        let (workflow_files, matched_labels) =
-            check_workflows_dir(&workflows_dir, &repo_root, labels).await;
         checked = index + 1;
+        let (workflow_files, matched_labels) =
+            match check_workflows_dir(&workflows_dir, &repo_root, labels).await {
+                Ok(matches) => matches,
+                Err(error) => {
+                    on_progress(ScanProgressEvent::Warning {
+                        scan_id: scan_id.to_string(),
+                        scan_type: scan_type.clone(),
+                        repo: Some(full_name),
+                        message: format!("{error:#}"),
+                    });
+                    continue;
+                }
+            };
 
         if !workflow_files.is_empty() {
             let repo = DiscoveredRepo {
@@ -663,6 +641,11 @@ mod tests {
     fn create_workflow(dir: &Path, filename: &str, content: &str) {
         let workflows_dir = dir.join(".github/workflows");
         std_fs::create_dir_all(&workflows_dir).unwrap();
+        let content = if content.starts_with("runs-on:") {
+            format!("jobs:\n  build:\n    {content}")
+        } else {
+            content.to_string()
+        };
         std_fs::write(workflows_dir.join(filename), content).unwrap();
     }
 

@@ -622,14 +622,9 @@ pub fn send_notification(
     app_handle: tauri::AppHandle,
     title: String,
     body: String,
-    icon_path: String,
 ) -> Result<(), String> {
     use tauri_plugin_notification::NotificationExt;
 
-    // The notification plugin provides the native backend on macOS and Windows.
-    // The icon path is retained in the command contract for backwards compatibility;
-    // platform notification centers use the packaged application icon.
-    let _ = icon_path;
     app_handle
         .notification()
         .builder()

@@ -81,11 +81,11 @@ export function Layout() {
           if (disposed) unlisten();
           else removeListener = unlisten;
         })
-        .catch(() => {
-          // Browser previews and unit tests do not provide a Tauri event bridge.
+        .catch((error) => {
+          if ("__TAURI_INTERNALS__" in window) console.warn("Navigation listener failed:", error);
         });
-    } catch {
-      // Treat a synchronously unavailable bridge like an unavailable stream.
+    } catch (error) {
+      if ("__TAURI_INTERNALS__" in window) console.warn("Navigation listener failed:", error);
     }
 
     return () => {

@@ -7,6 +7,8 @@ interface UseJobStepsResult {
   stepsDiscovered: number;
   jobName: string | null;
   loading: boolean;
+  error: string | null;
+  logError: string | null;
   expandedStep: number | null;
   stepLogs: Record<number, string[]>;
   toggleStep: (stepNumber: number) => void;
@@ -15,6 +17,8 @@ interface UseJobStepsResult {
 export function useJobSteps(runnerId: string | undefined, isBusy: boolean): UseJobStepsResult {
   const [stepsResponse, setStepsResponse] = useState<StepsResponse | null>(null);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [logError, setLogError] = useState<string | null>(null);
   const [expandedStep, setExpandedStep] = useState<number | null>(null);
   const [stepLogs, setStepLogs] = useState<Record<number, string[]>>({});
   const logCacheRef = useRef<Record<string, string[]>>({});
@@ -24,6 +28,8 @@ export function useJobSteps(runnerId: string | undefined, isBusy: boolean): UseJ
   useEffect(() => {
     const generation = ++stepsGeneration.current;
     if (!isBusy || !runnerId) {
+      setError(null);
+      setLogError(null);
       setStepsResponse(null);
       setExpandedStep(null);
       setStepLogs({});
@@ -37,15 +43,20 @@ export function useJobSteps(runnerId: string | undefined, isBusy: boolean): UseJ
     setLoading(true);
 
     const fetchSteps = async () => {
+      let delay = 1000;
       try {
         const data = await api.getRunnerSteps(runnerId);
-        if (!cancelled && generation === stepsGeneration.current) setStepsResponse(data);
-      } catch {
-        // Ignore polling errors while the runner/job transitions.
+        if (!cancelled && generation === stepsGeneration.current) {
+          setStepsResponse(data);
+          setError(null);
+        }
+      } catch (cause) {
+        delay = 5000;
+        if (!cancelled && generation === stepsGeneration.current) setError(String(cause));
       } finally {
         if (!cancelled && generation === stepsGeneration.current) {
           setLoading(false);
-          timer = window.setTimeout(() => void fetchSteps(), 1000);
+          timer = window.setTimeout(() => void fetchSteps(), delay);
         }
       }
     };
@@ -77,6 +88,7 @@ export function useJobSteps(runnerId: string | undefined, isBusy: boolean): UseJ
 
   useEffect(() => {
     const generation = ++logsGeneration.current;
+    setLogError(null);
     if (expandedStep === null || !runnerId) return;
 
     const isTerminal =
@@ -98,10 +110,13 @@ export function useJobSteps(runnerId: string | undefined, isBusy: boolean): UseJ
     let cancelled = false;
     let timer: number | undefined;
     const fetchLogs = async () => {
+      let succeeded = false;
       try {
         const data = await api.getStepLogs(runnerId, expandedStep);
         if (cancelled || generation !== logsGeneration.current) return;
         const lines = data.lines;
+        succeeded = true;
+        setLogError(null);
         // A null/pending status is not final. Caching at that point can freeze
         // an early partial response and prevent the completed log from ever
         // being fetched after the step transitions to a terminal state.
@@ -109,12 +124,10 @@ export function useJobSteps(runnerId: string | undefined, isBusy: boolean): UseJ
           logCacheRef.current[expandedStepCacheKey] = lines;
         }
         setStepLogs((previous) => ({ ...previous, [expandedStep]: lines }));
-      } catch {
-        if (!cancelled && generation === logsGeneration.current && cachedLines === undefined) {
-          setStepLogs((previous) => ({ ...previous, [expandedStep]: [] }));
-        }
+      } catch (cause) {
+        if (!cancelled && generation === logsGeneration.current) setLogError(String(cause));
       } finally {
-        if (!cancelled && generation === logsGeneration.current && !isTerminal) {
+        if (!cancelled && generation === logsGeneration.current && (!isTerminal || !succeeded)) {
           timer = window.setTimeout(() => void fetchLogs(), 5000);
         }
       }
@@ -137,6 +150,8 @@ export function useJobSteps(runnerId: string | undefined, isBusy: boolean): UseJ
     stepsDiscovered: stepsResponse?.steps_discovered ?? 0,
     jobName: stepsResponse?.job_name ?? null,
     loading,
+    error,
+    logError,
     expandedStep,
     stepLogs,
     toggleStep,

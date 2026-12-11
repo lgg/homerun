@@ -1,120 +1,52 @@
+use anyhow::Result;
+use serde_yaml_ng::Value;
 use std::collections::HashSet;
 
-/// Return configured runner labels referenced by `runs-on` declarations in a
-/// GitHub Actions workflow. The parser deliberately handles the documented
-/// scalar, quoted, flow-sequence, and block-sequence YAML forms without trying
-/// to evaluate expressions such as `${{ matrix.runner }}`.
-pub fn matching_runs_on_labels(content: &str, labels: &[String]) -> Vec<String> {
-    let mut wanted = Vec::new();
-    let mut seen_wanted = HashSet::new();
-    for label in labels {
-        let trimmed = label.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let normalized = trimmed.to_ascii_lowercase();
-        if seen_wanted.insert(normalized.clone()) {
-            wanted.push((normalized, trimmed.to_string()));
-        }
-    }
-    if wanted.is_empty() {
-        return Vec::new();
-    }
-
-    let lines: Vec<&str> = content.lines().collect();
-    let mut candidates = Vec::new();
-
-    for (index, raw_line) in lines.iter().enumerate() {
-        let line = strip_yaml_comment(raw_line);
-        let trimmed = line.trim_start();
-        let Some(value) = trimmed.strip_prefix("runs-on:") else {
-            continue;
-        };
-
-        let value = value.trim();
-        if !value.is_empty() {
-            candidates.extend(parse_inline_value(value));
-            continue;
-        }
-
-        let base_indent = indentation(line);
-        for following in lines.iter().skip(index + 1) {
-            let following = strip_yaml_comment(following);
-            if following.trim().is_empty() {
-                continue;
-            }
-            if indentation(following) <= base_indent {
-                break;
-            }
-            let nested = following.trim_start();
-            if let Some(item) = nested.strip_prefix("- ") {
-                candidates.push(normalize_scalar(item));
+/// Match literal runner labels in actual job declarations. Dynamic expressions
+/// are not evaluated because their runtime context is unavailable during discovery.
+pub fn matching_runs_on_labels(content: &str, labels: &[String]) -> Result<Vec<String>> {
+    let workflow: Value = serde_yaml_ng::from_str(content)?;
+    let mut candidates = HashSet::new();
+    if let Some(jobs) = workflow.get("jobs").and_then(Value::as_mapping) {
+        for job in jobs.values() {
+            if let Some(runs_on) = job.get("runs-on") {
+                let labels = if runs_on.is_mapping() {
+                    runs_on.get("labels")
+                } else {
+                    Some(runs_on)
+                };
+                if let Some(labels) = labels {
+                    collect_labels(labels, &mut candidates);
+                }
             }
         }
     }
 
-    let candidate_set: HashSet<String> = candidates
-        .into_iter()
-        .filter(|candidate| !candidate.is_empty())
-        .collect();
-    wanted
-        .into_iter()
-        .filter_map(|(normalized, original)| {
-            candidate_set.contains(&normalized).then_some(original)
+    let mut seen = HashSet::new();
+    Ok(labels
+        .iter()
+        .filter_map(|label| {
+            let trimmed = label.trim();
+            let normalized = trimmed.to_ascii_lowercase();
+            (candidates.contains(&normalized) && seen.insert(normalized))
+                .then(|| trimmed.to_string())
         })
-        .collect()
+        .collect())
 }
 
-fn parse_inline_value(value: &str) -> Vec<String> {
-    let trimmed = value.trim();
-    if trimmed.starts_with('[') && trimmed.ends_with(']') {
-        return trimmed[1..trimmed.len() - 1]
-            .split(',')
-            .map(normalize_scalar)
-            .filter(|value| !value.is_empty())
-            .collect();
-    }
-    vec![normalize_scalar(trimmed)]
-}
-
-fn normalize_scalar(value: &str) -> String {
-    let mut value = value.trim().trim_end_matches(',').trim();
-    loop {
-        let bytes = value.as_bytes();
-        if bytes.len() >= 2
-            && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
-                || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
-        {
-            value = value[1..value.len() - 1].trim();
-        } else {
-            break;
+fn collect_labels(value: &Value, candidates: &mut HashSet<String>) {
+    if let Some(label) = value.as_str() {
+        let label = label.trim();
+        if !label.is_empty() && !label.contains("${{") {
+            candidates.insert(label.to_ascii_lowercase());
+        }
+    } else if let Some(items) = value.as_sequence() {
+        for item in items {
+            if item.is_string() {
+                collect_labels(item, candidates);
+            }
         }
     }
-    value.to_ascii_lowercase()
-}
-
-fn strip_yaml_comment(line: &str) -> &str {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for (index, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_double => escaped = true,
-            '\'' if !in_double => in_single = !in_single,
-            '"' if !in_single => in_double = !in_double,
-            '#' if !in_single && !in_double => return &line[..index],
-            _ => {}
-        }
-    }
-    line
-}
-
-fn indentation(line: &str) -> usize {
-    line.chars().take_while(|ch| ch.is_whitespace()).count()
 }
 
 #[cfg(test)]
@@ -122,53 +54,63 @@ mod tests {
     use super::*;
 
     fn labels() -> Vec<String> {
-        vec![
-            "self-hosted".to_string(),
-            "Linux".to_string(),
-            "x64".to_string(),
-        ]
+        vec!["self-hosted".into(), "Linux".into(), "x64".into()]
     }
 
     #[test]
     fn matches_scalar_and_quoted_values() {
         assert_eq!(
-            matching_runs_on_labels("jobs:\n  build:\n    runs-on: self-hosted\n", &labels()),
+            matching_runs_on_labels("jobs:\n  build:\n    runs-on: self-hosted\n", &labels())
+                .unwrap(),
             vec!["self-hosted"]
         );
         assert_eq!(
-            matching_runs_on_labels("runs-on: \"SELF-HOSTED\"\n", &labels()),
+            matching_runs_on_labels("jobs: {build: {runs-on: 'SELF-HOSTED'}}", &labels())
+                .unwrap(),
             vec!["self-hosted"]
         );
     }
 
     #[test]
     fn matches_inline_and_block_sequences() {
+        let inline = "jobs:\n  build:\n    runs-on: [self-hosted, Linux, x64]\n";
+        let block = "jobs:\n  build:\n    runs-on:\n      - self-hosted\n      - 'Linux'\n      - x64 # architecture\n";
+        for workflow in [inline, block] {
+            assert_eq!(
+                matching_runs_on_labels(workflow, &labels()).unwrap(),
+                vec!["self-hosted", "Linux", "x64"]
+            );
+        }
+    }
+
+    #[test]
+    fn matches_group_labels_but_not_group_names() {
+        let workflow = "jobs: {build: {runs-on: {group: x64, labels: [self-hosted, Linux]}}}";
         assert_eq!(
-            matching_runs_on_labels("runs-on: [self-hosted, Linux, x64]\n", &labels()),
-            vec!["self-hosted", "Linux", "x64"]
-        );
-        assert_eq!(
-            matching_runs_on_labels(
-                "runs-on:\n  - self-hosted\n  - 'Linux'\n  - x64 # architecture\nsteps:\n  - run: echo ok\n",
-                &labels(),
-            ),
-            vec!["self-hosted", "Linux", "x64"]
+            matching_runs_on_labels(workflow, &labels()).unwrap(),
+            vec!["self-hosted", "Linux"]
         );
     }
 
     #[test]
-    fn ignores_comments_substrings_and_expressions() {
-        let workflow =
-            "# runs-on: self-hosted\nruns-on: custom-self-hosted-pool\nother: self-hosted\n";
-        assert!(matching_runs_on_labels(workflow, &labels()).is_empty());
-        assert!(matching_runs_on_labels("runs-on: ${{ matrix.runner }}\n", &labels()).is_empty());
+    fn ignores_shell_text_comments_substrings_and_expressions() {
+        let workflow = "jobs:\n  build:\n    runs-on: custom-self-hosted-pool\n    steps:\n      - run: |\n          runs-on: self-hosted\n  dynamic:\n    runs-on: ${{ matrix.runner }}\n";
+        assert!(matching_runs_on_labels(workflow, &labels())
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn invalid_yaml_is_an_error_not_an_empty_match() {
+        assert!(matching_runs_on_labels("jobs: [", &labels()).is_err());
     }
 
     #[test]
     fn deduplicates_configured_labels_case_insensitively() {
         let configured = vec!["self-hosted".into(), "SELF-HOSTED".into()];
         assert_eq!(
-            matching_runs_on_labels("runs-on: [self-hosted, self-hosted]\n", &configured),
+            matching_runs_on_labels("jobs: {build: {runs-on: [self-hosted, self-hosted]}}", &configured)
+                .unwrap(),
             vec!["self-hosted"]
         );
     }

@@ -2386,7 +2386,7 @@ impl RunnerManager {
                                     r.state = RunnerState::Busy;
                                     r.current_job = Some(job_name.clone());
                                     r.job_started_at = Some(chrono::Utc::now());
-                                        Some(r.config.work_dir.clone())
+                                    Some(r.config.work_dir.clone())
                                 } else {
                                     None
                                 }

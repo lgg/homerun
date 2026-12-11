@@ -5,14 +5,9 @@ import { makeRunner } from "../test/factories";
 import type { Preferences, RunnerInfo } from "../api/types";
 
 const mockInvoke = vi.fn();
-const mockResolveResource = vi.fn();
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => mockInvoke(...args),
-}));
-
-vi.mock("@tauri-apps/api/path", () => ({
-  resolveResource: (...args: unknown[]) => mockResolveResource(...args),
 }));
 
 function makePrefs(overrides?: Partial<Preferences>): Preferences {
@@ -53,9 +48,7 @@ function runnerWithJob(
 
 beforeEach(() => {
   mockInvoke.mockClear();
-  mockResolveResource.mockClear();
   mockInvoke.mockResolvedValue(undefined);
-  mockResolveResource.mockImplementation((path: string) => Promise.resolve(`/resolved/${path}`));
 });
 
 afterEach(() => {
@@ -94,7 +87,6 @@ describe("useNotifications", () => {
       expect(mockInvoke).toHaveBeenCalledWith("send_notification", {
         title: "Runner Online",
         body: "r1 is now online and ready for jobs",
-        icon_path: "/resolved/resources/notifications/active.png",
       });
     });
   });
@@ -113,7 +105,6 @@ describe("useNotifications", () => {
       expect(mockInvoke).toHaveBeenCalledWith("send_notification", {
         title: "Runner Offline",
         body: "r1 went offline",
-        icon_path: "/resolved/resources/notifications/offline.png",
       });
     });
   });
@@ -132,7 +123,6 @@ describe("useNotifications", () => {
       expect(mockInvoke).toHaveBeenCalledWith("send_notification", {
         title: "Runner Error",
         body: "r1 encountered an error",
-        icon_path: "/resolved/resources/notifications/error.png",
       });
     });
   });
@@ -180,7 +170,6 @@ describe("useNotifications", () => {
       expect(mockInvoke).toHaveBeenCalledWith("send_notification", {
         title: "Job Completed",
         body: "build on r1 passed in 1m 30s",
-        icon_path: "/resolved/resources/notifications/active.png",
       });
     });
   });
@@ -199,7 +188,6 @@ describe("useNotifications", () => {
       expect(mockInvoke).toHaveBeenCalledWith("send_notification", {
         title: "Job Failed",
         body: "deploy on r1 failed",
-        icon_path: "/resolved/resources/notifications/error.png",
       });
     });
   });
@@ -238,9 +226,29 @@ describe("useNotifications", () => {
       expect(mockInvoke).toHaveBeenCalledWith("send_notification", {
         title: "Job Completed",
         body: "test on r1 passed in 30s",
-        icon_path: "/resolved/resources/notifications/active.png",
       });
     });
+  });
+
+  it("reports all completions when a poll misses the job details", async () => {
+    const prefs = makePrefs();
+    const initial = [makeRunner({ name: "r1", state: "busy" })];
+    const { rerender } = renderHook(({ runners, prefs }) => useNotifications(runners, prefs), {
+      initialProps: { runners: initial, prefs },
+    });
+
+    rerender({
+      runners: [{ ...initial[0], jobs_completed: 2, jobs_failed: 1 }],
+      prefs,
+    });
+
+    await vi.waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("send_notification", {
+        title: "Jobs Finished",
+        body: "r1: 2 passed, 1 failed",
+      });
+    });
+    expect(mockInvoke).toHaveBeenCalledTimes(1);
   });
 
   it("does not double-notify when counter stays the same across polls", async () => {
@@ -259,7 +267,6 @@ describe("useNotifications", () => {
 
     // Same data on next poll — should NOT notify again
     mockInvoke.mockClear();
-    mockResolveResource.mockImplementation((path: string) => Promise.resolve(`/resolved/${path}`));
     rerender({ runners: [completed], prefs });
     await new Promise((r) => setTimeout(r, 50));
     expect(mockInvoke).not.toHaveBeenCalled();
@@ -283,7 +290,6 @@ describe("useNotifications", () => {
       expect(mockInvoke).toHaveBeenCalledWith("send_notification", {
         title: "Runner Deleted",
         body: "r2 was removed",
-        icon_path: "/resolved/resources/notifications/offline.png",
       });
     });
   });
@@ -301,7 +307,6 @@ describe("useNotifications", () => {
       expect(mockInvoke).toHaveBeenCalledWith("send_notification", {
         title: "Runner Deleted",
         body: "last-runner was removed",
-        icon_path: "/resolved/resources/notifications/offline.png",
       });
     });
   });
@@ -320,7 +325,7 @@ describe("useNotifications", () => {
   });
 
   it("handles notification send failure gracefully", async () => {
-    mockResolveResource.mockRejectedValue(new Error("resource not found"));
+    mockInvoke.mockRejectedValue(new Error("notification unavailable"));
     const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
     const prefs = makePrefs();
