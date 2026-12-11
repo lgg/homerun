@@ -4,7 +4,7 @@ use serde_json::json;
 use crate::server::AppState;
 
 pub async fn install_service(
-    State(state): State<AppState>,
+    State(_state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let daemon_path =
         std::env::current_exe().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -16,11 +16,7 @@ pub async fn install_service(
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let config = state.config.read().await;
-    tracing::info!(
-        config = ?*config,
-        "Daemon service installed"
-    );
+    tracing::info!("Daemon service installed");
 
     Ok(Json(json!({ "status": "installed" })))
 }
@@ -36,9 +32,13 @@ pub async fn uninstall_service(
     Ok(Json(json!({ "status": "uninstalled" })))
 }
 
-pub async fn service_status(State(_state): State<AppState>) -> Json<serde_json::Value> {
-    let installed = crate::platform::service::is_daemon_installed();
-    Json(json!({ "installed": installed }))
+pub async fn service_status(
+    State(_state): State<AppState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let installed = tokio::task::spawn_blocking(crate::platform::service::is_daemon_installed)
+        .await
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    Ok(Json(json!({ "installed": installed })))
 }
 
 #[cfg(test)]
