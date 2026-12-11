@@ -6,8 +6,14 @@ use crate::server::AppState;
 pub async fn shutdown_daemon(
     State(state): State<AppState>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
-    let installed = tokio::task::spawn_blocking(crate::platform::service::is_daemon_installed)
+    let installed = tokio::task::spawn_blocking(crate::platform::service::try_is_daemon_installed)
         .await
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Cannot inspect daemon service: {error}") })),
+            )
+        })?
         .map_err(|error| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -223,8 +229,9 @@ mod tests {
         use axum::{body::Body, http::Request};
         use tower::ServiceExt;
         let state = AppState::new_test();
-        let installed = tokio::task::spawn_blocking(crate::platform::service::is_daemon_installed)
+        let installed = tokio::task::spawn_blocking(crate::platform::service::try_is_daemon_installed)
             .await
+            .unwrap()
             .unwrap();
         let response = crate::server::create_router(state)
             .oneshot(
