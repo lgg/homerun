@@ -106,9 +106,6 @@ async fn fetch_and_cache(
     os: &str,
     arch: &str,
 ) -> Result<PathBuf> {
-    let run_script_path = runner_dir.join(runner_script_name(os, "run"));
-    let config_script_path = runner_dir.join(runner_script_name(os, "config"));
-
     // Fast path: use only a cache that was explicitly marked complete.
     if cache_is_ready(&runner_dir, os) {
         tracing::debug!("Runner binary already cached at {:?}", runner_dir);
@@ -116,13 +113,49 @@ async fn fetch_and_cache(
     }
 
     // Serialize concurrent downloads — only one caller extracts at a time.
-    let _guard = DOWNLOAD_LOCK.lock().await;
+    let guard = DOWNLOAD_LOCK.lock().await;
 
     // Re-check after acquiring lock (another caller may have finished).
     if cache_is_ready(&runner_dir, os) {
         tracing::debug!("Runner binary already cached at {:?}", runner_dir);
         return Ok(runner_dir);
     }
+
+    let version = version.to_owned();
+    let os = os.to_owned();
+    let arch = arch.to_owned();
+    // Filesystem work may outlive a cancelled caller, especially ZIP extraction
+    // on a blocking worker. Keep the lock in the task that owns the entire
+    // transaction, not in the caller awaiting its result.
+    spawn_cache_operation(guard, async move {
+        download_and_extract(runner_dir, &version, &os, &arch).await
+    })
+    .await
+    .context("Runner cache worker failed")?
+}
+
+fn spawn_cache_operation<T, F>(
+    guard: tokio::sync::MutexGuard<'static, ()>,
+    operation: F,
+) -> tokio::task::JoinHandle<Result<T>>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = Result<T>> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let _guard = guard;
+        operation.await
+    })
+}
+
+async fn download_and_extract(
+    runner_dir: PathBuf,
+    version: &str,
+    os: &str,
+    arch: &str,
+) -> Result<PathBuf> {
+    let run_script_path = runner_dir.join(runner_script_name(os, "run"));
+    let config_script_path = runner_dir.join(runner_script_name(os, "config"));
 
     // A previous download/extraction may have died after creating `run.sh`
     // but before the archive was complete. Never layer a new extraction over
@@ -242,6 +275,29 @@ async fn fetch_and_cache(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cache_transaction_keeps_lock_after_caller_disconnects() {
+        static LOCK: Mutex<()> = Mutex::const_new(());
+        let guard = LOCK.lock().await;
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+        let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
+        let worker = spawn_cache_operation(guard, async move {
+            started_tx.send(()).unwrap();
+            finish_rx.await.unwrap();
+            completed_tx.send(()).unwrap();
+            Ok(())
+        });
+        started_rx.await.unwrap();
+        drop(worker);
+        assert!(LOCK.try_lock().is_err());
+        finish_tx.send(()).unwrap();
+        completed_rx.await.unwrap();
+        let _guard = tokio::time::timeout(std::time::Duration::from_secs(2), LOCK.lock())
+            .await
+            .expect("cache worker must release the lock after completion");
+    }
 
     #[test]
     fn test_download_url_macos_arm64() {
