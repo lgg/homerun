@@ -202,6 +202,20 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_history_does_not_hide_other_runners() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        std::fs::write(path.join("broken.json"), "{bad json").unwrap();
+        std::fs::write(path.join("healthy.json"), "[]").unwrap();
+        let loaded = load_all(path).unwrap();
+        assert!(loaded.contains_key("healthy"));
+        assert!(!loaded.contains_key("broken"));
+        assert!(std::fs::read_dir(path).unwrap().any(|entry| {
+            entry.unwrap().file_name().to_string_lossy().starts_with("broken.corrupt-")
+        }));
+    }
+
+    #[test]
     fn test_load_empty_dir() {
         let tmp = TempDir::new().unwrap();
         let history_dir = tmp.path().join("history");

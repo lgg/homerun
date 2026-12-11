@@ -326,6 +326,29 @@ mod tests {
     use tower::ServiceExt;
 
     #[tokio::test]
+    async fn partial_scan_does_not_overwrite_previous_results() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("scan.json");
+        let original = ScanResults {
+            last_scan_at: chrono::Utc::now(),
+            local_results: Vec::new(),
+            remote_results: Vec::new(),
+            merged_results: Vec::new(),
+        };
+        persistence::save_scan_results(&path, &original).await.unwrap();
+        let before = tokio::fs::read(&path).await.unwrap();
+        let outcome = ScanOutcome {
+            results: Vec::new(),
+            checked: 1,
+            total: 1,
+            cancelled: false,
+            failed_repos: vec!["owner/repo".into()],
+        };
+        assert!(persist_scan_outcome(&ScanState::new(), &path, "local", &outcome).await.is_err());
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), before);
+    }
+
+    #[tokio::test]
     async fn test_scan_local_with_temp_dir_returns_ok() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_string_lossy().to_string();

@@ -287,7 +287,7 @@ homerun --no-tui daemon autostart disable
 | Desktop app        | Tauri 2.0 + React + TypeScript                                               |
 | Process management | `tokio::process` + `sysinfo`                                                 |
 | GitHub API         | `octocrab` crate                                                             |
-| Auth token storage | File-based (`~/.homerun/auth.json`)                                          |
+| Auth token storage | OS credential store (Keychain / Credential Manager / Secret Service)                                          |
 | Log streaming      | Server-Sent Events (SSE)                                                     |
 | Real-time updates  | WebSocket                                                                    |
 | Auto-start         | macOS launchd / Windows Registry Run; Linux manual                           |
@@ -345,7 +345,7 @@ homerund
 <details>
 <summary><strong>Authentication fails / "token expired"</strong></summary>
 
-Re-authenticate with Device Flow from the TUI or desktop app, or run `homerun --no-tui login`. For a PAT, grant only the repository and runner-administration permissions you need. HomeRun stores the token in `~/.homerun/auth.json` with owner-only permissions on Unix; `homerun --no-tui logout` removes it.
+Re-authenticate with Device Flow from the TUI or desktop app, or run `homerun --no-tui login`. For a PAT, grant only the repository and runner-administration permissions you need. HomeRun stores the token in the OS credential store. On Linux, install `libsecret-tools` and unlock a Secret Service keyring in the daemon's user session; headless sessions must configure an accessible Secret Service provider. Existing `~/.homerun/auth.json` credentials migrate only after secure storage succeeds. There is no plaintext fallback. `homerun --no-tui logout` removes the credential.
 
 </details>
 

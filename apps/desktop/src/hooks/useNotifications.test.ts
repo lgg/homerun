@@ -326,7 +326,7 @@ describe("useNotifications", () => {
 
   it("handles notification send failure gracefully", async () => {
     mockInvoke.mockRejectedValue(new Error("notification unavailable"));
-    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const consoleSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
 
     const prefs = makePrefs();
     const initial = [makeRunner({ name: "r1", state: "offline" })];

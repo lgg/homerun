@@ -97,7 +97,7 @@ impl AuthManager {
 
     /// Attempt to restore a previously saved token from the credential store on startup.
     pub async fn try_restore(&self) -> Result<()> {
-        let Some(token) = keychain::get_token(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)? else {
+        let Some(token) = keychain::get_token(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).await? else {
             return Ok(());
         };
         let generation = self.begin_auth_attempt();
@@ -111,7 +111,7 @@ impl AuthManager {
                 *self.state.write().await = Some(AuthState { token, user });
             }
             Err(error) => {
-                // Keep the credential file because this can be a transient network failure,
+                // Keep the stored credential because this can be a transient network failure,
                 // but do not let an older restore attempt erase a newer login.
                 let _commit = self.commit_lock.lock().await;
                 if self.is_current_attempt(generation) {
@@ -133,7 +133,7 @@ impl AuthManager {
         if !self.is_current_attempt(generation) {
             return Err(anyhow!("Authentication attempt was superseded"));
         }
-        keychain::store_token(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, token)?;
+        keychain::store_token(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, token).await?;
         *self.state.write().await = Some(AuthState {
             token: token.to_string(),
             user: user.clone(),
@@ -146,7 +146,7 @@ impl AuthManager {
         // Invalidate every in-flight PAT/device-flow attempt before touching state.
         self.begin_auth_attempt();
         let _commit = self.commit_lock.lock().await;
-        let delete_result = keychain::delete_token(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT);
+        let delete_result = keychain::delete_token(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).await;
         *self.state.write().await = None;
         delete_result
     }
@@ -238,7 +238,7 @@ impl AuthManager {
                 if !self.is_current_attempt(generation) {
                     return Err(anyhow!("Device flow was cancelled or superseded"));
                 }
-                keychain::store_token(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, &token)?;
+                keychain::store_token(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, &token).await?;
                 tracing::info!("Token stored in the HomeRun credential store");
                 *self.state.write().await = Some(AuthState {
                     token,
@@ -330,11 +330,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_logout_when_not_logged_in() {
-        // Logout should either succeed or fail due to keychain — not panic
         let manager = AuthManager::new();
-        let result = manager.logout().await;
-        // Accept both ok (no entry to delete) and err (keychain can vary)
-        let _ = result;
+        manager.logout().await.unwrap();
+        assert!(!manager.status().await.authenticated);
     }
 
     #[tokio::test]
@@ -431,15 +429,9 @@ mod tests {
     /// stored token in the keychain — it should be a no-op in that case.
     #[tokio::test]
     async fn test_try_restore_with_no_stored_token_returns_ok() {
-        // Use a fresh AuthManager; there is likely no token for the default service
-        // in the test environment, so try_restore should just return Ok(()).
         let manager = AuthManager::new();
-        // We can't easily control the keychain in tests, but try_restore must
-        // not panic and must return a Result.
-        let result = manager.try_restore().await;
-        // Accept both Ok (no token stored) and err (keychain unavailable).
-        // The key thing is it shouldn't panic.
-        let _ = result;
+        manager.try_restore().await.unwrap();
+        assert!(!manager.status().await.authenticated);
     }
 
     /// Test that `AuthStatus` correctly deserializes from JSON.

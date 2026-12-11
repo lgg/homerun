@@ -1,87 +1,285 @@
-use crate::persistence::atomic_write;
 use anyhow::Result;
-#[cfg(not(test))]
-use std::path::PathBuf;
 
-/// Returns the path to the auth token file: `~/.homerun/auth.json`
 #[cfg(not(test))]
-fn auth_file_path() -> PathBuf {
-    dirs::home_dir()
-        .expect("no home directory")
+use anyhow::Context;
+
+#[cfg(not(test))]
+fn legacy_path() -> Result<std::path::PathBuf> {
+    Ok(dirs::home_dir()
+        .context("No home directory for credential migration")?
         .join(".homerun")
-        .join("auth.json")
+        .join("auth.json"))
 }
 
 #[cfg(not(test))]
-pub fn store_token(_service: &str, _account: &str, token: &str) -> Result<()> {
-    store_token_at(&auth_file_path(), token)
+async fn remove_legacy() -> Result<()> {
+    match tokio::fs::remove_file(legacy_path()?).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("Cannot remove legacy plaintext credential"),
+    }
+}
+
+#[cfg(not(test))]
+pub async fn store_token(service: &str, account: &str, token: &str) -> Result<()> {
+    native_store(service, account, token).await?;
+    remove_legacy().await
 }
 
 #[cfg(test)]
-pub fn store_token(_service: &str, _account: &str, _token: &str) -> Result<()> {
+pub async fn store_token(_service: &str, _account: &str, _token: &str) -> Result<()> {
     Ok(())
 }
 
 #[cfg(not(test))]
-pub fn get_token(_service: &str, _account: &str) -> Result<Option<String>> {
-    get_token_at(&auth_file_path())
+pub async fn get_token(service: &str, account: &str) -> Result<Option<String>> {
+    if let Some(token) = native_get(service, account).await? {
+        remove_legacy().await?;
+        return Ok(Some(token));
+    }
+    let token = match tokio::fs::read_to_string(legacy_path()?).await {
+        Ok(token) => token.trim().to_owned(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("Cannot read legacy credential"),
+    };
+    if token.is_empty() {
+        remove_legacy().await?;
+        return Ok(None);
+    }
+    // Migration never removes the old credential before the native store accepts it.
+    store_token(service, account, &token).await?;
+    Ok(Some(token))
 }
 
 #[cfg(test)]
-pub fn get_token(_service: &str, _account: &str) -> Result<Option<String>> {
+pub async fn get_token(_service: &str, _account: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
 #[cfg(not(test))]
-pub fn delete_token(_service: &str, _account: &str) -> Result<()> {
-    delete_token_at(&auth_file_path())
+pub async fn delete_token(service: &str, account: &str) -> Result<()> {
+    remove_legacy().await?;
+    native_delete(service, account).await
 }
 
 #[cfg(test)]
-pub fn delete_token(_service: &str, _account: &str) -> Result<()> {
+pub async fn delete_token(_service: &str, _account: &str) -> Result<()> {
     Ok(())
 }
 
-fn store_token_at(path: &std::path::Path, token: &str) -> Result<()> {
-    atomic_write(path, token.as_bytes(), Some(0o600))
-}
+#[cfg(all(not(test), target_os = "macos"))]
+mod native {
+    use anyhow::Result;
+    use security_framework::passwords::{
+        delete_generic_password, generic_password, set_generic_password, PasswordOptions,
+    };
 
-fn get_token_at(path: &std::path::Path) -> Result<Option<String>> {
-    match std::fs::read_to_string(path) {
-        Ok(token) if !token.trim().is_empty() => Ok(Some(token.trim().to_string())),
-        Ok(_) => Ok(None),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+    // Security.framework errSecItemNotFound.
+    const ITEM_NOT_FOUND: i32 = -25300;
+
+    pub fn store(service: &str, account: &str, token: &str) -> Result<()> {
+        set_generic_password(service, account, token.as_bytes())?;
+        Ok(())
+    }
+
+    pub fn get(service: &str, account: &str) -> Result<Option<String>> {
+        match generic_password(PasswordOptions::new_generic_password(service, account)) {
+            Ok(bytes) => Ok(Some(String::from_utf8(bytes)?)),
+            Err(error) if error.code() == ITEM_NOT_FOUND => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn delete(service: &str, account: &str) -> Result<()> {
+        match delete_generic_password(service, account) {
+            Ok(()) => Ok(()),
+            Err(error) if error.code() == ITEM_NOT_FOUND => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 
-fn delete_token_at(path: &std::path::Path) -> Result<()> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.into()),
+#[cfg(all(not(test), windows))]
+mod native {
+    use anyhow::{Context, Result};
+    use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
+    use windows_sys::Win32::Security::Credentials::{
+        CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE,
+        CRED_TYPE_GENERIC,
+    };
+
+    fn wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
     }
+
+    fn target(service: &str, account: &str) -> Vec<u16> {
+        wide(&format!("{service}/{account}"))
+    }
+
+    fn missing(error: &std::io::Error) -> bool {
+        error.raw_os_error() == Some(ERROR_NOT_FOUND as i32)
+    }
+
+    pub fn store(service: &str, account: &str, token: &str) -> Result<()> {
+        let mut target = target(service, account);
+        let mut username = wide(account);
+        let mut bytes = token.as_bytes().to_vec();
+        let credential = CREDENTIALW {
+            Type: CRED_TYPE_GENERIC,
+            TargetName: target.as_mut_ptr(),
+            CredentialBlobSize: u32::try_from(bytes.len())?,
+            CredentialBlob: bytes.as_mut_ptr(),
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            UserName: username.as_mut_ptr(),
+            ..Default::default()
+        };
+        // All buffers outlive CredWriteW; the API copies the credential.
+        if unsafe { CredWriteW(&credential, 0) } == 0 {
+            return Err(std::io::Error::last_os_error()).context("Credential Manager write failed");
+        }
+        Ok(())
+    }
+
+    pub fn get(service: &str, account: &str) -> Result<Option<String>> {
+        let target = target(service, account);
+        let mut credential: *mut CREDENTIALW = std::ptr::null_mut();
+        if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) } == 0 {
+            let error = std::io::Error::last_os_error();
+            return if missing(&error) { Ok(None) } else { Err(error.into()) };
+        }
+        if credential.is_null() {
+            anyhow::bail!("Credential Manager returned a null credential");
+        }
+        // CredReadW owns one allocation; copy its blob before CredFree.
+        let bytes = unsafe {
+            let value = &*credential;
+            let bytes = if value.CredentialBlobSize == 0 {
+                Vec::new()
+            } else if value.CredentialBlob.is_null() {
+                CredFree(credential.cast());
+                anyhow::bail!("Credential Manager returned a null password");
+            } else {
+                std::slice::from_raw_parts(value.CredentialBlob, value.CredentialBlobSize as usize).to_vec()
+            };
+            CredFree(credential.cast());
+            bytes
+        };
+        Ok(Some(String::from_utf8(bytes)?))
+    }
+
+    pub fn delete(service: &str, account: &str) -> Result<()> {
+        let target = target(service, account);
+        if unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
+            let error = std::io::Error::last_os_error();
+            if !missing(&error) {
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(not(test), any(windows, target_os = "macos")))]
+async fn native_store(service: &str, account: &str, token: &str) -> Result<()> {
+    let (service, account, token) = (service.to_owned(), account.to_owned(), token.to_owned());
+    tokio::task::spawn_blocking(move || native::store(&service, &account, &token))
+        .await
+        .context("Credential write task failed")?
+}
+
+#[cfg(all(not(test), any(windows, target_os = "macos")))]
+async fn native_get(service: &str, account: &str) -> Result<Option<String>> {
+    let (service, account) = (service.to_owned(), account.to_owned());
+    tokio::task::spawn_blocking(move || native::get(&service, &account))
+        .await
+        .context("Credential read task failed")?
+}
+
+#[cfg(all(not(test), any(windows, target_os = "macos")))]
+async fn native_delete(service: &str, account: &str) -> Result<()> {
+    let (service, account) = (service.to_owned(), account.to_owned());
+    tokio::task::spawn_blocking(move || native::delete(&service, &account))
+        .await
+        .context("Credential deletion task failed")?
+}
+
+#[cfg(all(not(test), not(any(windows, target_os = "macos"))))]
+async fn secret_tool(
+    operation: &str,
+    service: &str,
+    account: &str,
+    token: Option<&str>,
+) -> Result<std::process::Output> {
+    use tokio::io::AsyncWriteExt;
+    let mut command = tokio::process::Command::new("secret-tool");
+    command.arg(operation);
+    if token.is_some() {
+        command.arg("--label=HomeRun GitHub token");
+    }
+    command
+        .args(["service", service, "account", account])
+        .stdin(if token.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn().context("Secret Service requires secret-tool (libsecret-tools) and an unlocked user keyring")?;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async move {
+        if let Some(token) = token {
+            let mut input = child.stdin.take().context("Secret Service input unavailable")?;
+            input.write_all(token.as_bytes()).await?;
+            input.shutdown().await?;
+        }
+        Ok(child.wait_with_output().await?)
+    })
+    .await
+    .context("Secret Service request timed out")?
+}
+
+#[cfg(all(not(test), not(any(windows, target_os = "macos"))))]
+async fn native_store(service: &str, account: &str, token: &str) -> Result<()> {
+    let result = secret_tool("store", service, account, Some(token)).await?;
+    if !result.status.success() {
+        anyhow::bail!("Secret Service could not save the token ({})", result.status);
+    }
+    Ok(())
+}
+
+#[cfg(all(not(test), not(any(windows, target_os = "macos"))))]
+async fn native_get(service: &str, account: &str) -> Result<Option<String>> {
+    let result = secret_tool("lookup", service, account, None).await?;
+    if result.status.success() {
+        let token = String::from_utf8(result.stdout)?.trim_end_matches(['\r', '\n']).to_owned();
+        if token.is_empty() {
+            anyhow::bail!("Secret Service returned an empty credential");
+        }
+        return Ok(Some(token));
+    }
+    if result.status.code() == Some(1) && result.stderr.is_empty() && result.stdout.is_empty() {
+        return Ok(None);
+    }
+    anyhow::bail!("Secret Service lookup failed ({})", result.status)
+}
+
+#[cfg(all(not(test), not(any(windows, target_os = "macos"))))]
+async fn native_delete(service: &str, account: &str) -> Result<()> {
+    let result = secret_tool("clear", service, account, None).await?;
+    if !result.status.success() && !(result.status.code() == Some(1) && result.stderr.is_empty()) {
+        anyhow::bail!("Secret Service deletion failed ({})", result.status);
+    }
+    if native_get(service, account).await?.is_some() {
+        anyhow::bail!("Secret Service credential remains after deletion");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_store_and_retrieve_token() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("auth.json");
-        let token = "ghp_test_token_12345";
-
-        store_token_at(&path, token).unwrap();
-        let retrieved = get_token_at(&path).unwrap();
-        assert_eq!(retrieved, Some(token.to_string()));
-
-        std::fs::write(&path, format!("  {token}\n")).unwrap();
-        assert_eq!(get_token_at(&path).unwrap(), Some(token.to_string()));
-
-        delete_token_at(&path).unwrap();
-        let deleted = get_token_at(&path).unwrap();
-        assert_eq!(deleted, None);
+    #[tokio::test]
+    async fn test_isolated_test_backend_does_not_touch_real_credentials() {
+        store_token("test", "account", "token").await.unwrap();
+        assert_eq!(get_token("test", "account").await.unwrap(), None);
+        delete_token("test", "account").await.unwrap();
     }
 }

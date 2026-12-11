@@ -36,3 +36,11 @@ These rules apply to every change, including AI-generated code, tests, scripts, 
 - Report actual validation results and unresolved blockers; never claim an unverified release or exhaustive audit.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and the pull request checklist.
+
+## Cross-path reliability review
+
+- Audit every equivalent path (native, reattached and container runners; startup, shutdown and recovery; local and remote scans), not just the line cited in a finding.
+- Keep confirmed absence, failed inspection, partial data and successful completion separate. Never replace a complete saved snapshot with a partial one or a failed load with empty defaults.
+- Bound event queues and coalesce refresh signals; background reads must not block input processing.
+- Store credentials in a platform credential store. Migrate legacy secrets only after secure storage succeeds; never silently fall back to plaintext.
+- Add negative-path tests for each affected variant. During a multi-pass audit, keep CI and releases deferred until the maintainer explicitly authorizes final validation.

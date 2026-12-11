@@ -4137,6 +4137,18 @@ name"
     }
 
     #[tokio::test]
+    async fn invalid_runner_state_is_not_treated_as_empty() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = Config::with_base_dir(directory.path().join(".homerun"));
+        config.ensure_dirs().unwrap();
+        let path = config.runners_json_path();
+        tokio::fs::write(&path, b"invalid json").await.unwrap();
+        let manager = RunnerManager::new(config);
+        assert!(manager.load_from_disk().await.is_err());
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"invalid json");
+    }
+
+    #[tokio::test]
     async fn test_load_from_disk_no_file() {
         let dir = tempfile::tempdir().unwrap();
         let config = Config::with_base_dir(dir.path().join(".homerun"));

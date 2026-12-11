@@ -980,6 +980,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_workspace_is_an_error_not_an_empty_scan() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("missing");
+        assert!(scan_local(&path, &["self-hosted".into()]).await.is_err());
+        assert!(discover_local_repos(&path).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn invalid_workflow_marks_scan_partial() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("project");
+        std_fs::create_dir_all(&repo).unwrap();
+        init_git_remote(&repo, "https://github.com/test/project.git");
+        create_workflow(&repo, "broken.yml", "jobs: [");
+        let outcome = scan_local_with_progress(
+            tmp.path(),
+            &["self-hosted".into()],
+            "partial-test",
+            CancellationToken::new(),
+            |_| {},
+        ).await.unwrap();
+        assert_eq!(outcome.failed_repos, vec!["test/project"]);
+        assert!(outcome.results.is_empty());
+    }
+
+    #[tokio::test]
     async fn test_scan_local_with_progress_emits_events() {
         use std::sync::{Arc, Mutex};
 
