@@ -53,7 +53,7 @@ describe("Settings", () => {
     vi.clearAllMocks();
     mocks.invoke.mockResolvedValue(false);
     mocks.getPreferences.mockResolvedValue(preferences);
-    mocks.updatePreferences.mockImplementation(async (value: Preferences) => value);
+    mocks.updatePreferences.mockImplementation(async (value: Partial<Preferences>) => ({ ...preferences, ...value }));
   });
 
   it("serializes rapid preference changes without losing either update", async () => {
@@ -64,7 +64,7 @@ describe("Settings", () => {
           resolveFirst = resolve;
         }),
       )
-      .mockImplementation(async (value: Preferences) => value);
+      .mockImplementation(async (value: Partial<Preferences>) => ({ ...preferences, ...value }));
 
     render(<Settings />);
     const restore = await screen.findByRole("switch", { name: "Restore runners on launch" });
@@ -84,10 +84,7 @@ describe("Settings", () => {
 
     await waitFor(() => expect(mocks.updatePreferences).toHaveBeenCalledTimes(2));
     expect(mocks.updatePreferences).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        start_runners_on_launch: true,
-        notify_job_completions: false,
-      }),
+      { notify_job_completions: false },
     );
   });
 
@@ -99,7 +96,7 @@ describe("Settings", () => {
           resolveFirst = resolve;
         }),
       )
-      .mockImplementation(async (value: Preferences) => value);
+      .mockImplementation(async (value: Partial<Preferences>) => ({ ...preferences, ...value }));
 
     const view = render(<Settings />);
     const restore = await screen.findByRole("switch", { name: "Restore runners on launch" });
@@ -120,10 +117,7 @@ describe("Settings", () => {
 
     await waitFor(() => expect(mocks.updatePreferences).toHaveBeenCalledTimes(2));
     expect(mocks.updatePreferences).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        start_runners_on_launch: true,
-        notify_job_completions: false,
-      }),
+      { notify_job_completions: false },
     );
   });
 
@@ -175,6 +169,25 @@ describe("Settings", () => {
     const repository = await screen.findByRole("link", { name: "Repository" });
     fireEvent.click(repository);
     expect(mocks.openExternal).toHaveBeenCalledWith("https://github.com/lgg/homerun");
+  });
+
+  it("does not write defaults after a failed read and retries with the saved snapshot", async () => {
+    mocks.getPreferences
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce({ ...preferences, workspace_path: "/saved", scan_labels: ["custom"] });
+    render(<Settings />);
+    const toggle = screen.getByRole("switch", { name: "Restore runners on launch" });
+    const retry = await screen.findByRole("button", { name: "Retry loading preferences" });
+    expect(toggle).toBeDisabled();
+    fireEvent.click(toggle);
+    expect(mocks.updatePreferences).not.toHaveBeenCalled();
+    fireEvent.click(retry);
+    await waitFor(() => expect(toggle).not.toBeDisabled());
+    expect(screen.getByRole("textbox", { name: "Workspace path" })).toHaveValue("/saved");
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(mocks.updatePreferences).toHaveBeenCalledWith({ start_runners_on_launch: true }),
+    );
   });
 
   it("keeps preference controls disabled until saved preferences are loaded", async () => {

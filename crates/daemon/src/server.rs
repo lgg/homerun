@@ -228,7 +228,9 @@ pub fn create_router(state: AppState) -> Router {
         .route("/system/docker-status", get(api::system::docker_status))
         .route(
             "/preferences",
-            get(api::preferences::get_preferences).put(api::preferences::update_preferences),
+            get(api::preferences::get_preferences)
+                .put(api::preferences::update_preferences)
+                .patch(api::preferences::patch_preferences),
         )
         .route("/daemon/shutdown", post(api::shutdown::shutdown_daemon))
         .layer(axum::middleware::from_fn_with_state(

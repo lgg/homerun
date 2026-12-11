@@ -911,9 +911,12 @@ impl DaemonClient {
         serde_json::from_str(&body).map_err(|e| e.to_string())
     }
 
-    pub async fn update_preferences(&self, prefs: &Preferences) -> Result<Preferences, String> {
+    pub async fn update_preferences(
+        &self,
+        prefs: &serde_json::Value,
+    ) -> Result<Preferences, String> {
         let body = serde_json::to_string(prefs).map_err(|e| e.to_string())?;
-        let text = self.request("PUT", "/preferences", Some(body)).await?;
+        let text = self.request("PATCH", "/preferences", Some(body)).await?;
         serde_json::from_str(&text).map_err(|e| e.to_string())
     }
 

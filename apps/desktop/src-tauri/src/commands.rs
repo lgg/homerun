@@ -387,7 +387,7 @@ pub async fn get_preferences(state: State<'_, AppState>) -> Result<Preferences, 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn update_preferences(
     state: State<'_, AppState>,
-    prefs: Preferences,
+    prefs: serde_json::Value,
 ) -> Result<Preferences, String> {
     let client = state.client.lock().await.clone_connection();
     client.update_preferences(&prefs).await

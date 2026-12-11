@@ -12,7 +12,38 @@ pub async fn update_preferences(
     State(state): State<AppState>,
     Json(prefs): Json<Preferences>,
 ) -> Result<Json<Preferences>, (StatusCode, String)> {
+    mutate_preferences(state, |_| Ok(prefs)).await
+}
+
+pub async fn patch_preferences(
+    State(state): State<AppState>,
+    Json(patch): Json<serde_json::Value>,
+) -> Result<Json<Preferences>, (StatusCode, String)> {
+    mutate_preferences(state, |current| {
+        let changes = patch.as_object().ok_or((
+            StatusCode::BAD_REQUEST,
+            "Preferences patch must be an object".to_string(),
+        ))?;
+        let mut merged = serde_json::to_value(current)
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        for (key, value) in changes {
+            let field = merged.get_mut(key).ok_or_else(|| {
+                (StatusCode::BAD_REQUEST, format!("Unknown preference: {key}"))
+            })?;
+            *field = value.clone();
+        }
+        serde_json::from_value(merged)
+            .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))
+    })
+    .await
+}
+
+async fn mutate_preferences(
+    state: AppState,
+    change: impl FnOnce(&Preferences) -> Result<Preferences, (StatusCode, String)>,
+) -> Result<Json<Preferences>, (StatusCode, String)> {
     let mut config = state.config.write().await;
+    let prefs = change(&config.preferences)?;
     let mut updated = config.clone();
     updated.preferences = prefs.clone();
 
@@ -95,6 +126,37 @@ mod tests {
         let saved = crate::config::Config::load(&config.config_path()).unwrap();
         assert_eq!(saved.preferences, config.preferences);
         assert_eq!(serde_json::to_value(&saved.preferences).unwrap(), json);
+    }
+
+    #[tokio::test]
+    async fn patches_preserve_other_fields_and_reject_unknown_keys() {
+        let state = AppState::new_test();
+        let first = super::patch_preferences(
+            axum::extract::State(state.clone()),
+            axum::Json(serde_json::json!({"workspace_path": "/saved", "scan_labels": ["custom"]})),
+        );
+        let second = super::patch_preferences(
+            axum::extract::State(state.clone()),
+            axum::Json(serde_json::json!({"notify_job_completions": false})),
+        );
+        let (first, second) = tokio::join!(first, second);
+        assert!(first.is_ok());
+        assert!(second.is_ok());
+        let config = state.config.read().await.clone();
+        assert_eq!(config.preferences.workspace_path.as_deref(), Some("/saved"));
+        assert_eq!(config.preferences.scan_labels, vec!["custom".to_string()]);
+        assert!(!config.preferences.notify_job_completions);
+        assert_eq!(
+            crate::config::Config::load(&config.config_path()).unwrap(),
+            config
+        );
+        let invalid = super::patch_preferences(
+            axum::extract::State(state.clone()),
+            axum::Json(serde_json::json!({"unknown": true})),
+        )
+        .await;
+        assert_eq!(invalid.unwrap_err().0, StatusCode::BAD_REQUEST);
+        assert_eq!(*state.config.read().await, config);
     }
 
     #[tokio::test]
