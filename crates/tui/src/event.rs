@@ -19,7 +19,11 @@ pub enum AppEvent {
 
 pub fn start_event_loop(
     tick_rate: Duration,
-) -> Result<(mpsc::Sender<AppEvent>, mpsc::Receiver<AppEvent>, Arc<Notify>)> {
+) -> Result<(
+    mpsc::Sender<AppEvent>,
+    mpsc::Receiver<AppEvent>,
+    Arc<Notify>,
+)> {
     let (tx, rx) = mpsc::channel(64);
     let refresh = Arc::new(Notify::new());
 
@@ -97,8 +101,10 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(50), refresh.notified())
             .await
             .unwrap();
-        assert!(tokio::time::timeout(Duration::from_millis(10), refresh.notified())
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), refresh.notified())
+                .await
+                .is_err()
+        );
     }
 }

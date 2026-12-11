@@ -153,7 +153,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_cached_version(dir.path(), "2.321.0").unwrap();
         assert!(write_cached_version(dir.path(), "invalid").is_err());
-        assert_eq!(try_read_cached_version(dir.path()).unwrap().as_deref(), Some("2.321.0"));
+        assert_eq!(
+            try_read_cached_version(dir.path()).unwrap().as_deref(),
+            Some("2.321.0")
+        );
     }
 
     #[test]

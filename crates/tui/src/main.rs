@@ -304,40 +304,55 @@ async fn run_tui() -> Result<()> {
                         if include_metrics {
                             last_metrics = std::time::Instant::now();
                         }
-                        let include_repos = if let Some(homerun::app::LoginState::Success { ref username }) = app.login_state {
-                            app.status_message = Some(format!("Logged in as {username}"));
-                            app.login_state = None;
-                            true
-                        } else {
-                            false
-                        };
-                        let selected = app.selected_runner().map(|runner| (runner.config.id.clone(), runner.state == "busy"));
+                        let include_repos =
+                            if let Some(homerun::app::LoginState::Success { ref username }) =
+                                app.login_state
+                            {
+                                app.status_message = Some(format!("Logged in as {username}"));
+                                app.login_state = None;
+                                true
+                            } else {
+                                false
+                            };
+                        let selected = app
+                            .selected_runner()
+                            .map(|runner| (runner.config.id.clone(), runner.state == "busy"));
                         let log_filter = (app.active_tab == homerun::app::Tab::Daemon)
                             .then(|| (app.daemon_log_level.clone(), app.daemon_search.clone()));
                         let client = client.clone();
                         poll_task = Some(tokio::spawn(async move {
-                            PollSnapshot::fetch(client, selected, log_filter, include_metrics, include_repos).await
+                            PollSnapshot::fetch(
+                                client,
+                                selected,
+                                log_filter,
+                                include_metrics,
+                                include_repos,
+                            )
+                            .await
                         }));
                     }
                 }
-                AppEvent::LoginCompleted { device_code, result } => {
+                AppEvent::LoginCompleted {
+                    device_code,
+                    result,
+                } => {
                     let current = matches!(&app.login_state, Some(homerun::app::LoginState::Polling { device_code: current, .. }) if current == &device_code);
                     if !current {
                         continue;
                     }
                     match result {
-                    Ok(auth) => {
-                        let username = auth
-                            .user
-                            .as_ref()
-                            .map(|user| user.login.clone())
-                            .unwrap_or_else(|| "unknown".to_string());
-                        app.auth_status = Some(auth);
-                        app.login_state = Some(homerun::app::LoginState::Success { username });
-                    }
-                    Err(message) => {
-                        app.login_state = Some(homerun::app::LoginState::Error { message });
-                    }
+                        Ok(auth) => {
+                            let username = auth
+                                .user
+                                .as_ref()
+                                .map(|user| user.login.clone())
+                                .unwrap_or_else(|| "unknown".to_string());
+                            app.auth_status = Some(auth);
+                            app.login_state = Some(homerun::app::LoginState::Success { username });
+                        }
+                        Err(message) => {
+                            app.login_state = Some(homerun::app::LoginState::Error { message });
+                        }
                     }
                 }
             }
@@ -403,23 +418,43 @@ impl PollSnapshot {
                 }
             },
             async {
-                if include_metrics { Some(bounded_poll(client.get_metrics()).await) } else { None }
+                if include_metrics {
+                    Some(bounded_poll(client.get_metrics()).await)
+                } else {
+                    None
+                }
             },
             async {
-                if include_repos { Some(bounded_poll(client.list_repos()).await) } else { None }
+                if include_repos {
+                    Some(bounded_poll(client.list_repos()).await)
+                } else {
+                    None
+                }
             },
             async {
                 match log_filter.as_ref() {
-                    Some((level, search)) => Some(bounded_poll(client.get_daemon_logs_recent(
-                        Some(level.as_str()),
-                        Some(500),
-                        (!search.is_empty()).then_some(search.as_str()),
-                    )).await),
+                    Some((level, search)) => Some(
+                        bounded_poll(client.get_daemon_logs_recent(
+                            Some(level.as_str()),
+                            Some(500),
+                            (!search.is_empty()).then_some(search.as_str()),
+                        ))
+                        .await,
+                    ),
                     None => None,
                 }
             }
         );
-        Self { runners, selected: selected.map(|(id, _)| id), steps, history, metrics, repos, log_filter, logs }
+        Self {
+            runners,
+            selected: selected.map(|(id, _)| id),
+            steps,
+            history,
+            metrics,
+            repos,
+            log_filter,
+            logs,
+        }
     }
 
     fn apply(self, app: &mut App) {
@@ -427,7 +462,9 @@ impl PollSnapshot {
             Ok(runners) => {
                 app.daemon_connected = true;
                 app.runners = runners;
-                app.selected_runner_index = app.selected_runner_index.min(app.runners.len().saturating_sub(1));
+                app.selected_runner_index = app
+                    .selected_runner_index
+                    .min(app.runners.len().saturating_sub(1));
                 app.rebuild_display_items();
             }
             Err(error) => {
@@ -435,16 +472,22 @@ impl PollSnapshot {
                 app.status_message = Some(format!("Refresh failed: {error}"));
             }
         }
-        let current = app.selected_runner().map(|runner| runner.config.id.as_str());
+        let current = app
+            .selected_runner()
+            .map(|runner| runner.config.id.as_str());
         if current == self.selected.as_deref() {
             match self.steps {
                 Some(Ok(steps)) => app.selected_runner_steps = Some(steps),
-                Some(Err(error)) => app.status_message = Some(format!("Steps unavailable: {error}")),
+                Some(Err(error)) => {
+                    app.status_message = Some(format!("Steps unavailable: {error}"))
+                }
                 None => app.selected_runner_steps = None,
             }
             match self.history {
                 Some(Ok(history)) => app.selected_runner_history = history,
-                Some(Err(error)) => app.status_message = Some(format!("History unavailable: {error}")),
+                Some(Err(error)) => {
+                    app.status_message = Some(format!("History unavailable: {error}"))
+                }
                 None => app.selected_runner_history.clear(),
             }
         }
@@ -457,11 +500,15 @@ impl PollSnapshot {
         if let Some(result) = self.repos {
             match result {
                 Ok(repos) => app.repos = repos,
-                Err(error) => app.status_message = Some(format!("Repositories unavailable: {error}")),
+                Err(error) => {
+                    app.status_message = Some(format!("Repositories unavailable: {error}"))
+                }
             }
         }
         if app.active_tab == homerun::app::Tab::Daemon
-            && self.log_filter.as_ref().is_some_and(|(level, search)| level == &app.daemon_log_level && search == &app.daemon_search)
+            && self.log_filter.as_ref().is_some_and(|(level, search)| {
+                level == &app.daemon_log_level && search == &app.daemon_search
+            })
         {
             if let Some(result) = self.logs {
                 match result {
@@ -486,14 +533,21 @@ fn start_login_polling(
     tokio::spawn(async move {
         let request = async {
             let client = DaemonClient::default_socket()?;
-            client.poll_device_flow(&device_code, interval).await?
+            client
+                .poll_device_flow(&device_code, interval)
+                .await?
                 .ok_or_else(|| anyhow::anyhow!("Device flow ended without an authorization result"))
         };
         let result = tokio::select! {
             result = request => result.map_err(|error| error.to_string()),
             _ = event_tx.closed() => return,
         };
-        let _ = event_tx.send(AppEvent::LoginCompleted { device_code, result }).await;
+        let _ = event_tx
+            .send(AppEvent::LoginCompleted {
+                device_code,
+                result,
+            })
+            .await;
     });
 }
 
@@ -506,7 +560,9 @@ struct ActionContext {
 impl ActionContext {
     fn capture(app: &App, action: &Action) -> Self {
         let group_size = match action {
-            Action::ScaleUp(id) | Action::ScaleDown(id) => app.runners.iter()
+            Action::ScaleUp(id) | Action::ScaleDown(id) => app
+                .runners
+                .iter()
                 .filter(|runner| runner.config.group_id.as_deref() == Some(id.as_str()))
                 .count(),
             _ => 0,
@@ -524,15 +580,31 @@ enum ActionEffect {
     Runners(Vec<homerun::client::RunnerInfo>),
     Repos(Vec<homerun::client::RepoInfo>),
     Metrics(homerun::client::MetricsResponse),
-    DaemonLogs { level: String, search: String, logs: Vec<homerun::client::DaemonLogEntry> },
-    RunnerLogs { id: String, logs: Vec<homerun::client::LogEntry> },
+    DaemonLogs {
+        level: String,
+        search: String,
+        logs: Vec<homerun::client::DaemonLogEntry>,
+    },
+    RunnerLogs {
+        id: String,
+        logs: Vec<homerun::client::LogEntry>,
+    },
     DaemonConnected(bool),
     Login(homerun::client::DeviceFlowResponse),
 }
 
 fn check_group_response(response: homerun::client::GroupActionResponse) -> Result<ActionEffect> {
-    let failures = response.results.into_iter().filter(|result| !result.success)
-        .map(|result| format!("{}: {}", result.runner_id, result.error.as_deref().unwrap_or("operation failed")))
+    let failures = response
+        .results
+        .into_iter()
+        .filter(|result| !result.success)
+        .map(|result| {
+            format!(
+                "{}: {}",
+                result.runner_id,
+                result.error.as_deref().unwrap_or("operation failed")
+            )
+        })
         .collect::<Vec<_>>();
     if !failures.is_empty() {
         anyhow::bail!("Group operation partially failed: {}", failures.join("; "));
@@ -542,19 +614,39 @@ fn check_group_response(response: homerun::client::GroupActionResponse) -> Resul
 
 fn check_scale_response(response: homerun::client::ScaleGroupResponse) -> Result<ActionEffect> {
     if response.actual_count != response.target_count {
-        anyhow::bail!("Group scaling incomplete: {} of {} runners; {} busy runners skipped",
-            response.actual_count, response.target_count, response.skipped_busy.len());
+        anyhow::bail!(
+            "Group scaling incomplete: {} of {} runners; {} busy runners skipped",
+            response.actual_count,
+            response.target_count,
+            response.skipped_busy.len()
+        );
     }
     Ok(ActionEffect::None)
 }
 
-async fn execute_action(client: &DaemonClient, action: &Action, context: ActionContext) -> Result<ActionEffect> {
+async fn execute_action(
+    client: &DaemonClient,
+    action: &Action,
+    context: ActionContext,
+) -> Result<ActionEffect> {
     match action {
-        Action::AddRunner(repo) => client.create_runner(&homerun::client::CreateRunnerRequest {
-            repo_full_name: repo.clone(), name: None, labels: None, mode: None,
-        }).await.map(|_| ActionEffect::None),
-        Action::LoadRunnerLogs(id) => bounded_poll(client.get_runner_logs(id)).await
-            .map(|logs| ActionEffect::RunnerLogs { id: id.clone(), logs }),
+        Action::AddRunner(repo) => client
+            .create_runner(&homerun::client::CreateRunnerRequest {
+                repo_full_name: repo.clone(),
+                name: None,
+                labels: None,
+                mode: None,
+            })
+            .await
+            .map(|_| ActionEffect::None),
+        Action::LoadRunnerLogs(id) => {
+            bounded_poll(client.get_runner_logs(id))
+                .await
+                .map(|logs| ActionEffect::RunnerLogs {
+                    id: id.clone(),
+                    logs,
+                })
+        }
         Action::StartRunner(id) => client.start_runner(id).await.map(|_| ActionEffect::None),
         Action::StopRunner(id) => client.stop_runner(id).await.map(|_| ActionEffect::None),
         Action::RestartRunner(id) => client.restart_runner(id).await.map(|_| ActionEffect::None),
@@ -563,22 +655,50 @@ async fn execute_action(client: &DaemonClient, action: &Action, context: ActionC
         Action::StopGroup(id) => check_group_response(client.stop_group(id).await?),
         Action::RestartGroup(id) => check_group_response(client.restart_group(id).await?),
         Action::DeleteGroup(id) => check_group_response(client.delete_group(id).await?),
-        Action::ScaleUp(id) => check_scale_response(client.scale_group(id, (context.group_size + 1).min(10) as u8).await?),
-        Action::ScaleDown(id) => check_scale_response(client.scale_group(id, context.group_size.saturating_sub(1).max(1) as u8).await?),
-        Action::RefreshRunners => bounded_poll(client.list_runners()).await.map(ActionEffect::Runners),
-        Action::RefreshRepos => bounded_poll(client.list_repos()).await.map(ActionEffect::Repos),
-        Action::RefreshMetrics => bounded_poll(client.get_metrics()).await.map(ActionEffect::Metrics),
+        Action::ScaleUp(id) => check_scale_response(
+            client
+                .scale_group(id, (context.group_size + 1).min(10) as u8)
+                .await?,
+        ),
+        Action::ScaleDown(id) => check_scale_response(
+            client
+                .scale_group(id, context.group_size.saturating_sub(1).max(1) as u8)
+                .await?,
+        ),
+        Action::RefreshRunners => bounded_poll(client.list_runners())
+            .await
+            .map(ActionEffect::Runners),
+        Action::RefreshRepos => bounded_poll(client.list_repos())
+            .await
+            .map(ActionEffect::Repos),
+        Action::RefreshMetrics => bounded_poll(client.get_metrics())
+            .await
+            .map(ActionEffect::Metrics),
         Action::RefreshDaemonLogs => {
             let logs = bounded_poll(client.get_daemon_logs_recent(
-                Some(&context.log_level), Some(500),
+                Some(&context.log_level),
+                Some(500),
                 (!context.log_search.is_empty()).then_some(context.log_search.as_str()),
-            )).await?;
-            Ok(ActionEffect::DaemonLogs { level: context.log_level, search: context.log_search, logs })
+            ))
+            .await?;
+            Ok(ActionEffect::DaemonLogs {
+                level: context.log_level,
+                search: context.log_search,
+                logs,
+            })
         }
-        Action::StartDaemon => homerun::daemon_lifecycle::start_daemon().await.map(|_| ActionEffect::DaemonConnected(true)),
-        Action::StopDaemon => homerun::daemon_lifecycle::stop_daemon().await.map(|_| ActionEffect::DaemonConnected(false)),
-        Action::RestartDaemon => homerun::daemon_lifecycle::restart_daemon().await.map(|_| ActionEffect::DaemonConnected(true)),
-        Action::StartLogin => bounded_poll(client.start_device_flow()).await.map(ActionEffect::Login),
+        Action::StartDaemon => homerun::daemon_lifecycle::start_daemon()
+            .await
+            .map(|_| ActionEffect::DaemonConnected(true)),
+        Action::StopDaemon => homerun::daemon_lifecycle::stop_daemon()
+            .await
+            .map(|_| ActionEffect::DaemonConnected(false)),
+        Action::RestartDaemon => homerun::daemon_lifecycle::restart_daemon()
+            .await
+            .map(|_| ActionEffect::DaemonConnected(true)),
+        Action::StartLogin => bounded_poll(client.start_device_flow())
+            .await
+            .map(ActionEffect::Login),
     }
 }
 
@@ -593,7 +713,9 @@ fn apply_action_result(
         Err(error) => {
             let message = error.to_string();
             if *action == Action::StartLogin {
-                app.login_state = Some(homerun::app::LoginState::Error { message: message.clone() });
+                app.login_state = Some(homerun::app::LoginState::Error {
+                    message: message.clone(),
+                });
             }
             app.status_message = Some(format!("Error: {message}"));
             return;
@@ -607,7 +729,11 @@ fn apply_action_result(
         }
         ActionEffect::Repos(repos) => app.repos = repos,
         ActionEffect::Metrics(metrics) => app.metrics = Some(metrics),
-        ActionEffect::DaemonLogs { level, search, logs } => {
+        ActionEffect::DaemonLogs {
+            level,
+            search,
+            logs,
+        } => {
             if level == app.daemon_log_level && search == app.daemon_search {
                 app.daemon_logs = logs;
                 if app.daemon_follow {
@@ -616,7 +742,10 @@ fn apply_action_result(
             }
         }
         ActionEffect::RunnerLogs { id, logs } => {
-            if app.selected_runner().is_some_and(|runner| runner.config.id == id) {
+            if app
+                .selected_runner()
+                .is_some_and(|runner| runner.config.id == id)
+            {
                 app.runner_logs = logs;
                 app.show_runner_logs = true;
             }
@@ -626,8 +755,10 @@ fn apply_action_result(
             let device_code = flow.device_code.clone();
             let interval = flow.interval;
             app.login_state = Some(homerun::app::LoginState::Polling {
-                device_code: flow.device_code, user_code: flow.user_code,
-                verification_uri: flow.verification_uri, interval,
+                device_code: flow.device_code,
+                user_code: flow.user_code,
+                verification_uri: flow.verification_uri,
+                interval,
             });
             start_login_polling(event_tx, device_code, interval);
         }
@@ -645,8 +776,16 @@ mod action_tests {
         let response = GroupActionResponse {
             group_id: "group".into(),
             results: vec![
-                GroupActionResult { runner_id: "one".into(), success: true, error: None },
-                GroupActionResult { runner_id: "two".into(), success: false, error: Some("offline".into()) },
+                GroupActionResult {
+                    runner_id: "one".into(),
+                    success: true,
+                    error: None,
+                },
+                GroupActionResult {
+                    runner_id: "two".into(),
+                    success: false,
+                    error: Some("offline".into()),
+                },
             ],
         };
         assert!(check_group_response(response).is_err());

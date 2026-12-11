@@ -502,7 +502,9 @@ impl DaemonClient {
         let (status_code, text) = tokio::time::timeout(
             std::time::Duration::from_secs(timeout),
             self.send_request(method, path, body),
-        ).await.context("Daemon request timed out; operation result is unknown")??;
+        )
+        .await
+        .context("Daemon request timed out; operation result is unknown")??;
         let status = hyper::StatusCode::from_u16(status_code)
             .unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
 
@@ -532,7 +534,9 @@ impl DaemonClient {
     pub async fn shutdown(&self) -> Result<usize> {
         let body = self.request("POST", "/daemon/shutdown", None).await?;
         let json: serde_json::Value = serde_json::from_str(&body)?;
-        let count = json["active_runners"].as_u64().context("Shutdown response is missing active_runners")?;
+        let count = json["active_runners"]
+            .as_u64()
+            .context("Shutdown response is missing active_runners")?;
         Ok(usize::try_from(count)?)
     }
 
@@ -569,7 +573,9 @@ impl DaemonClient {
         let (status, text) = tokio::time::timeout(
             std::time::Duration::from_secs(360),
             self.raw_request("POST", "/auth/device/poll", Some(payload.to_string())),
-        ).await.context("Device authorization request timed out")??;
+        )
+        .await
+        .context("Device authorization request timed out")??;
         if (200..300).contains(&status) {
             let auth: AuthStatus = serde_json::from_str(&text)?;
             Ok(Some(auth))

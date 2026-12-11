@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use crate::api::{service as api_service, updates as api_updates};
 use anyhow::Result;
@@ -102,10 +102,15 @@ async fn complete_mutation(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    use axum::{http::{Method, StatusCode}, response::IntoResponse};
+    use axum::{
+        http::{Method, StatusCode},
+        response::IntoResponse,
+    };
     let path = request.uri().path();
-    let mutation = matches!(*request.method(), Method::POST | Method::PATCH | Method::PUT | Method::DELETE)
-        && !path.starts_with("/scan/")
+    let mutation = matches!(
+        *request.method(),
+        Method::POST | Method::PATCH | Method::PUT | Method::DELETE
+    ) && !path.starts_with("/scan/")
         && !path.ends_with("/run-status");
     if !mutation {
         return next.run(request).await;
@@ -114,7 +119,11 @@ async fn complete_mutation(
         return (StatusCode::SERVICE_UNAVAILABLE, "Daemon is shutting down").into_response();
     }
     let Ok(permit) = state.mutation_slots.clone().try_acquire_owned() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "Too many active operations").into_response();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many active operations",
+        )
+            .into_response();
     };
     match tokio::spawn(async move {
         let _permit = permit;
@@ -122,11 +131,17 @@ async fn complete_mutation(
             return (StatusCode::SERVICE_UNAVAILABLE, "Daemon is shutting down").into_response();
         }
         next.run(request).await
-    }).await {
+    })
+    .await
+    {
         Ok(response) => response,
         Err(error) => {
             tracing::error!(%error, "State-changing request task failed");
-            (StatusCode::INTERNAL_SERVER_ERROR, "Operation result is unknown").into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Operation result is unknown",
+            )
+                .into_response()
         }
     }
 }
@@ -216,7 +231,10 @@ pub fn create_router(state: AppState) -> Router {
             get(api::preferences::get_preferences).put(api::preferences::update_preferences),
         )
         .route("/daemon/shutdown", post(api::shutdown::shutdown_daemon))
-        .layer(axum::middleware::from_fn_with_state(state.clone(), complete_mutation))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            complete_mutation,
+        ))
         .with_state(state)
 }
 
@@ -242,11 +260,17 @@ pub fn acquire_instance_lock(config: &Config) -> Result<DaemonInstanceLock> {
         .read(true)
         .write(true)
         .open(lock_path)?;
-    daemon_lock.try_lock().map_err(|error| anyhow::anyhow!("Cannot acquire daemon instance lock: {error}"))?;
+    daemon_lock
+        .try_lock()
+        .map_err(|error| anyhow::anyhow!("Cannot acquire daemon instance lock: {error}"))?;
     Ok(DaemonInstanceLock { _file: daemon_lock })
 }
 
-pub async fn serve(config: Config, daemon_logs: DaemonLogState, _instance: &DaemonInstanceLock) -> Result<()> {
+pub async fn serve(
+    config: Config,
+    daemon_logs: DaemonLogState,
+    _instance: &DaemonInstanceLock,
+) -> Result<()> {
     // --- Platform-specific: extract IPC address & check for running daemon ---
 
     #[cfg(unix)]
@@ -291,7 +315,9 @@ pub async fn serve(config: Config, daemon_logs: DaemonLogState, _instance: &Daem
     let listener = {
         use std::os::unix::fs::PermissionsExt;
         let listener = UnixListener::bind(&socket_path)?;
-        if let Err(error) = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)) {
+        if let Err(error) =
+            std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
+        {
             if let Err(cleanup) = std::fs::remove_file(&socket_path) {
                 tracing::warn!(%cleanup, "Cannot remove unsecured IPC socket");
             }
@@ -311,7 +337,7 @@ pub async fn serve(config: Config, daemon_logs: DaemonLogState, _instance: &Daem
         tracing::warn!("Failed to restore auth from the credential store: {}", e);
     }
 
-     // Load persisted runner configs from disk.
+    // Load persisted runner configs from disk.
     // Returns IDs of runners that were previously running but whose process is dead.
     // Runners whose process is still alive are reattached automatically.
     let need_restart = state.runner_manager.load_from_disk().await?;
@@ -494,13 +520,34 @@ mod tests {
         state.close_mutation_admission();
         let invoked = Arc::new(AtomicBool::new(false));
         let handler_invoked = invoked.clone();
-        let app = Router::new().route("/mutation", post(move || {
-            let handler_invoked = handler_invoked.clone();
-            async move { handler_invoked.store(true, Ordering::SeqCst); }
-        })).layer(axum::middleware::from_fn_with_state(state, complete_mutation));
-        let response = app.oneshot(Request::builder().method("POST")
-            .uri("/mutation").body(Body::empty()).unwrap()).await.unwrap();
-        assert_eq!(response.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        let app = Router::new()
+            .route(
+                "/mutation",
+                post(move || {
+                    let handler_invoked = handler_invoked.clone();
+                    async move {
+                        handler_invoked.store(true, Ordering::SeqCst);
+                    }
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state,
+                complete_mutation,
+            ));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mutation")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
         assert!(!invoked.load(Ordering::SeqCst));
     }
 
@@ -527,14 +574,24 @@ mod tests {
                 }
             }
         };
-        let app = Router::new().route("/mutation", post(handler))
-            .layer(axum::middleware::from_fn_with_state(state, complete_mutation));
-        let request = tokio::spawn(app.oneshot(Request::builder()
-            .method("POST").uri("/mutation").body(Body::empty()).unwrap()));
+        let app = Router::new().route("/mutation", post(handler)).layer(
+            axum::middleware::from_fn_with_state(state, complete_mutation),
+        );
+        let request = tokio::spawn(
+            app.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mutation")
+                    .body(Body::empty())
+                    .unwrap(),
+            ),
+        );
         entered.notified().await;
         request.abort();
         release.notify_one();
-        tokio::time::timeout(std::time::Duration::from_secs(2), completed.notified()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), completed.notified())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
