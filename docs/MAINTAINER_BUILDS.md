@@ -5,12 +5,10 @@ All application CI, coverage and release builds use standard GitHub-hosted
 runners. The self-hosted runner management features of HomeRun itself are
 unchanged.
 
-| Job | Runner | Packages |
-| --- | --- | --- |
-| Windows x64 | `windows-2022` | MSI, NSIS, portable desktop ZIP, CLI ZIP |
-| Ubuntu x64 | `ubuntu-24.04` | DEB, AppImage, CLI tarball |
-| macOS ARM64 | `macos-15` | DMG, CLI tarball |
-| macOS Intel | `macos-15-intel` | DMG, CLI tarball |
+- Windows x64: `windows-2022` — MSI, NSIS, portable desktop ZIP, CLI ZIP.
+- Ubuntu x64: `ubuntu-24.04` — DEB, AppImage, CLI tarball.
+- macOS ARM64: `macos-26` — DMG, CLI tarball.
+- macOS Intel: `macos-15-intel` — DMG, CLI tarball.
 
 No personal build machine, local runner label or macOS readiness variable
 is required. Standard hosted runner minutes are free for public repositories
@@ -23,7 +21,7 @@ under GitHub's current Actions billing rules. No larger runners are selected.
   installed on the hosted machines; Linux also installs native Tauri dependencies.
 - Coverage can be measured independently using the manual **Coverage** workflow.
 - **Release Please** can be run manually, or a master commit starting with
-  `release: publish ` that changes the release manifest can request a release.
+  `release: publish` that changes the release manifest can request a release.
   All build manifest and lockfile versions must match the requested tag.
 - Release Build verifies the tag is in master history, builds all four native
   targets, and publishes only when every required quality and package job succeeds.

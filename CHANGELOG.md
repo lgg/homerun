@@ -9,6 +9,13 @@ This file is auto-generated from [Conventional Commits](https://www.conventional
 
 ---
 
+## [0.12.5](https://github.com/lgg/homerun/compare/v0.12.4...v0.12.5) (2026-12-11)
+
+### Build and distribution
+
+* Fix maintainer documentation formatting rejected by repository quality checks.
+* Retry Apple Silicon CI and release packaging on the standard macOS 26 hosted image after macOS 15 ARM64 jobs were cancelled before producing logs.
+
 ## [0.12.4](https://github.com/lgg/homerun/compare/v0.12.3...v0.12.4) (2026-12-11)
 
 ### Build and distribution

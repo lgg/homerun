@@ -34,7 +34,7 @@ jobs:
           - platform: Windows x64
             runner: windows-2022
           - platform: macOS ARM64
-            runner: macos-15
+            runner: macos-26
           - platform: macOS Intel
             runner: macos-15-intel
     steps:
