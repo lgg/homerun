@@ -840,7 +840,13 @@ mod tests {
     #[test]
     fn log_parser_preserves_unicode_without_timestamp_and_indentation() {
         let sections = parse_job_log_sections("##[group]Build\nабвгдежзийклмнопрстуфхцчшщ\n2026-03-23T07:54:51.000Z   indented\n##[endgroup]");
-        assert_eq!(sections, vec![("Build".into(), "абвгдежзийклмнопрстуфхцчшщ\n  indented".into())]);
+        assert_eq!(
+            sections,
+            vec![(
+                "Build".into(),
+                "абвгдежзийклмнопрстуфхцчшщ\n  indented".into()
+            )]
+        );
     }
 
     #[test]
