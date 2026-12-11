@@ -200,7 +200,7 @@ async fn run_tui() -> Result<()> {
 
     // Auto-start device flow if not authenticated
     let auto_login =
-        !app.auth_status.as_ref().is_some_and(|a| a.authenticated) && app.daemon_connected;
+        app.auth_status.as_ref().is_some_and(|a| !a.authenticated) && app.daemon_connected;
 
     // Set up terminal
     enable_raw_mode()?;
@@ -214,10 +214,7 @@ async fn run_tui() -> Result<()> {
     let tick_rate = Duration::from_millis(2000);
     let (event_tx, mut events, refresh) = start_event_loop(tick_rate)?;
 
-    // Try to connect WebSocket for real-time updates
-    if let Ok(ws_read) = bounded_poll(client.connect_events()).await {
-        start_ws_forwarding(event_tx.clone(), refresh.clone(), ws_read);
-    }
+    start_ws_forwarding(event_tx.clone(), refresh.clone(), client.clone());
 
     if auto_login {
         if let Ok(flow) = bounded_poll(client.start_device_flow()).await {
@@ -340,6 +337,10 @@ async fn run_tui() -> Result<()> {
                     if !current {
                         continue;
                     }
+                    if let Some(task) = poll_task.take() {
+                        task.abort();
+                    }
+                    refresh.notify_one();
                     match result {
                         Ok(auth) => {
                             let username = auth
@@ -381,6 +382,7 @@ async fn run_tui() -> Result<()> {
 }
 
 struct PollSnapshot {
+    auth: Result<homerun::client::AuthStatus>,
     runners: Result<Vec<homerun::client::RunnerInfo>>,
     selected: Option<String>,
     steps: Option<Result<homerun::client::StepsResponse>>,
@@ -403,7 +405,8 @@ impl PollSnapshot {
         include_metrics: bool,
         include_repos: bool,
     ) -> Self {
-        let (runners, steps, history, metrics, repos, logs) = tokio::join!(
+        let (auth, runners, steps, history, metrics, repos, logs) = tokio::join!(
+            bounded_poll(client.auth_status()),
             bounded_poll(client.list_runners()),
             async {
                 match selected.as_ref() {
@@ -446,6 +449,7 @@ impl PollSnapshot {
             }
         );
         Self {
+            auth,
             runners,
             selected: selected.map(|(id, _)| id),
             steps,
@@ -458,6 +462,7 @@ impl PollSnapshot {
     }
 
     fn apply(self, app: &mut App) {
+        app.auth_status = self.auth.ok();
         match self.runners {
             Ok(runners) => {
                 app.daemon_connected = true;

@@ -67,30 +67,58 @@ pub fn start_event_loop(
 }
 
 /// Refresh notifications coalesce into one permit rather than queueing snapshots.
-pub fn start_ws_forwarding<S>(
+pub fn start_ws_forwarding(
     tx: mpsc::Sender<AppEvent>,
     refresh: Arc<Notify>,
-    mut ws_read: futures::stream::SplitStream<tokio_tungstenite::WebSocketStream<S>>,
-) where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
+    client: crate::client::DaemonClient,
+) {
     tokio::spawn(async move {
+        let mut backoff = Duration::from_secs(1);
         loop {
-            tokio::select! {
-                _ = tx.closed() => break,
-                message = ws_read.next() => match message {
-                    Some(Ok(WsMessage::Text(_))) => refresh.notify_one(),
-                    Some(Ok(_)) => {}
-                    _ => break,
+            let connection = tokio::select! {
+                _ = tx.closed() => return,
+                result = tokio::time::timeout(Duration::from_secs(8), client.connect_events()) => result,
+            };
+            if let Ok(Ok(mut ws_read)) = connection {
+                refresh.notify_one();
+                let connected_at = tokio::time::Instant::now();
+                loop {
+                    tokio::select! {
+                        _ = tx.closed() => return,
+                        message = ws_read.next() => match message {
+                            Some(Ok(WsMessage::Text(_))) => refresh.notify_one(),
+                            Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
+                            Some(Ok(_)) => {}
+                        }
+                    }
+                }
+                if connected_at.elapsed() >= Duration::from_secs(30) {
+                    backoff = Duration::from_secs(1);
                 }
             }
+            tokio::select! {
+                _ = tx.closed() => return,
+                _ = tokio::time::sleep(backoff) => {}
+            }
+            backoff = next_backoff(backoff);
         }
     });
+}
+
+fn next_backoff(current: Duration) -> Duration {
+    (current * 2).min(Duration::from_secs(30))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_backoff_is_bounded() {
+        assert_eq!(next_backoff(Duration::from_secs(1)), Duration::from_secs(2));
+        assert_eq!(next_backoff(Duration::from_secs(16)), Duration::from_secs(30));
+        assert_eq!(next_backoff(Duration::from_secs(30)), Duration::from_secs(30));
+    }
 
     #[tokio::test]
     async fn repeated_refresh_signals_coalesce() {

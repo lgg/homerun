@@ -116,13 +116,15 @@ impl DaemonLogState {
 
 fn open_log(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = OpenOptions::new();
-    options.create(true).read(true).append(true);
+    options.create(true).read(true).write(true).truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(path)
+    let mut file = options.open(path)?;
+    file.seek(SeekFrom::End(0))?;
+    Ok(file)
 }
 
 fn append_to_file(path: &Path, entry: &DaemonLogEntry) -> anyhow::Result<()> {
@@ -165,6 +167,7 @@ fn repair_log_tail(file: &mut std::fs::File) -> std::io::Result<u64> {
         .rposition(|byte| *byte == b'\n')
         .map_or(0, |index| index as u64 + 1);
     file.set_len(end)?;
+    file.seek(SeekFrom::Start(end))?;
     Ok(end)
 }
 
