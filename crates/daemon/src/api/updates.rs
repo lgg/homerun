@@ -14,7 +14,10 @@ pub async fn check_updates(
     State(state): State<AppState>,
 ) -> Result<Json<UpdateCheckResponse>, (StatusCode, String)> {
     let cache_dir = state.config.read().await.cache_dir();
-    let current = updater::read_cached_version(&cache_dir);
+    let current = tokio::task::spawn_blocking(move || updater::try_read_cached_version(&cache_dir))
+        .await
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
 
     let latest = updater::fetch_latest_version()
         .await
@@ -72,11 +75,35 @@ mod tests {
             )
             .await
             .unwrap();
+        let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        // Should always be valid JSON (either the response or an error string)
-        assert!(!bytes.is_empty());
+        if status == StatusCode::OK {
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(value["update_available"].is_boolean());
+            assert!(value["latest"].as_str().is_some_and(|version| !version.is_empty()));
+        } else {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!bytes.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_cache_is_reported_before_network_lookup() {
+        let state = AppState::new_test();
+        let cache_dir = state.config.read().await.cache_dir();
+        std::fs::write(cache_dir.join("cached_runner_version.txt"), "invalid").unwrap();
+        let response = create_router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/updates/check")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[test]
