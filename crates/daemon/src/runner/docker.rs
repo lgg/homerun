@@ -306,28 +306,27 @@ pub async fn container_stats(docker: &Docker, container_id: &str) -> Result<Cont
         .memory_stats
         .as_ref()
         .and_then(|m| m.usage)
-        .unwrap_or(0);
-
-    let cpu_percent = response
-        .cpu_stats
-        .as_ref()
-        .zip(response.precpu_stats.as_ref())
-        .map(|(cpu, precpu)| {
-            let total = |s: &bollard::models::ContainerCpuStats| {
-                s.cpu_usage
-                    .as_ref()
-                    .and_then(|u| u.total_usage)
-                    .unwrap_or(0)
-            };
-            compute_cpu_percent(
-                total(cpu),
-                total(precpu),
-                cpu.system_cpu_usage.unwrap_or(0),
-                precpu.system_cpu_usage.unwrap_or(0),
-                cpu.online_cpus.unwrap_or(1),
-            )
-        })
-        .unwrap_or(0.0);
+        .context("Container stats missing memory usage")?;
+    let cpu = response.cpu_stats.as_ref().context("Missing CPU stats")?;
+    let precpu = response.precpu_stats.as_ref().context("Missing previous CPU stats")?;
+    let total = |s: &bollard::models::ContainerCpuStats| {
+        s.cpu_usage.as_ref().and_then(|u| u.total_usage)
+            .context("Missing container CPU usage")
+    };
+    let cpu_percent = compute_cpu_percent(
+        total(cpu)?,
+        total(precpu)?,
+        cpu.system_cpu_usage.context("Missing system CPU usage")?,
+        precpu.system_cpu_usage.context("Missing previous system CPU usage")?,
+        cpu.online_cpus.filter(|count| *count > 0)
+            .or_else(|| {
+                cpu.cpu_usage.as_ref()
+                    .and_then(|usage| usage.percpu_usage.as_ref())
+                    .and_then(|usage| u32::try_from(usage.len()).ok())
+                    .filter(|count| *count > 0)
+            })
+            .context("Missing online CPU count")?,
+    );
 
     Ok(ContainerStats {
         cpu_percent,
@@ -360,8 +359,12 @@ pub async fn wait_container(docker: &Docker, container_id: &str) -> Result<Optio
 async fn pull_image(docker: &Docker, image: &str) -> Result<()> {
     // Skip the pull if the image already exists locally (covers locally
     // built/tagged custom images that don't exist in any registry).
-    if docker.inspect_image(image).await.is_ok() {
-        return Ok(());
+    match docker.inspect_image(image).await {
+        Ok(_) => return Ok(()),
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        }) => {}
+        Err(error) => return Err(error).context("Cannot inspect Docker image"),
     }
 
     let options = CreateImageOptionsBuilder::new().from_image(image).build();
@@ -369,6 +372,10 @@ async fn pull_image(docker: &Docker, image: &str) -> Result<()> {
     while let Some(next) = stream.next().await {
         next.with_context(|| format!("Failed to pull image '{image}'"))?;
     }
+    docker
+        .inspect_image(image)
+        .await
+        .with_context(|| format!("Cannot confirm image '{image}' after pull"))?;
     Ok(())
 }
 
@@ -435,6 +442,14 @@ mod tests {
             bollard::API_DEFAULT_VERSION,
         )
         .expect("constructing the client itself should succeed")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pull_image_does_not_treat_inspection_failure_as_missing_image() {
+        let docker = broken_docker_client();
+        let error = pull_image(&docker, "test-image:latest").await.unwrap_err();
+        assert!(format!("{error:#}").contains("Cannot inspect Docker image"));
     }
 
     #[cfg(unix)]
