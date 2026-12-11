@@ -236,12 +236,27 @@ async fn run_tui() -> Result<()> {
     // Main loop
     let mut last_metrics = std::time::Instant::now();
     let mut poll_task: Option<tokio::task::JoinHandle<PollSnapshot>> = None;
+    let mut action_task: Option<tokio::task::JoinHandle<(Action, Result<ActionEffect>)>> = None;
     loop {
         terminal.draw(|f| ui::draw(f, &app))?;
 
         let event = tokio::select! {
             event = events.recv() => event,
-            _ = refresh.notified(), if poll_task.is_none() => Some(AppEvent::Tick),
+            _ = refresh.notified(), if poll_task.is_none() && action_task.is_none() => Some(AppEvent::Tick),
+            result = async {
+                match action_task.as_mut() {
+                    Some(task) => task.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                action_task = None;
+                match result {
+                    Ok((action, result)) => apply_action_result(&mut app, &action, result, event_tx.clone()),
+                    Err(error) => app.status_message = Some(format!("Operation task failed: {error}")),
+                }
+                refresh.notify_one();
+                continue;
+            }
             result = async {
                 match poll_task.as_mut() {
                     Some(task) => task.await,
@@ -263,11 +278,20 @@ async fn run_tui() -> Result<()> {
                         continue;
                     }
                     if let Some(action) = app.handle_key(key.code, key.modifiers) {
-                        if let Some(task) = poll_task.take() {
-                            task.abort();
+                        if action_task.is_some() {
+                            app.status_message = Some("Another operation is in progress".into());
+                        } else {
+                            if let Some(task) = poll_task.take() {
+                                task.abort();
+                            }
+                            let context = ActionContext::capture(&app, &action);
+                            let client = client.clone();
+                            app.status_message = Some(format!("Running {action:?}"));
+                            action_task = Some(tokio::spawn(async move {
+                                let result = execute_action(&client, &action, context).await;
+                                (action, result)
+                            }));
                         }
-                        handle_action(&client, &mut app, action, event_tx.clone()).await;
-                        refresh.notify_one();
                     }
                 }
                 AppEvent::InputError(message) => return Err(anyhow::anyhow!(message)),
@@ -293,7 +317,12 @@ async fn run_tui() -> Result<()> {
                         }));
                     }
                 }
-                AppEvent::LoginCompleted(result) => match result {
+                AppEvent::LoginCompleted { device_code, result } => {
+                    let current = matches!(&app.login_state, Some(homerun::app::LoginState::Polling { device_code: current, .. }) if current == &device_code);
+                    if !current {
+                        continue;
+                    }
+                    match result {
                     Ok(auth) => {
                         let username = auth
                             .user
@@ -306,7 +335,8 @@ async fn run_tui() -> Result<()> {
                     Err(message) => {
                         app.login_state = Some(homerun::app::LoginState::Error { message });
                     }
-                },
+                    }
+                }
             }
         }
 
@@ -319,6 +349,9 @@ async fn run_tui() -> Result<()> {
     if let Some(task) = poll_task {
         task.abort();
         let _ = task.await;
+    }
+    if let Some(task) = action_task {
+        task.abort();
     }
     drop(events);
 
@@ -448,141 +481,153 @@ fn start_login_polling(
     interval: u64,
 ) {
     tokio::spawn(async move {
-        let client = match DaemonClient::default_socket() {
-            Ok(client) => client,
-            Err(error) => {
-                let _ = event_tx.send(AppEvent::LoginCompleted(Err(error.to_string()))).await;
-                return;
-            }
+        let request = async {
+            let client = DaemonClient::default_socket()?;
+            client.poll_device_flow(&device_code, interval).await?
+                .ok_or_else(|| anyhow::anyhow!("Device flow ended without an authorization result"))
         };
-        loop {
-            match client.poll_device_flow(&device_code, interval).await {
-                Ok(Some(auth)) => {
-                    let _ = event_tx.send(AppEvent::LoginCompleted(Ok(auth))).await;
-                    break;
-                }
-                Ok(None) => continue,
-                Err(error) => {
-                    let _ = event_tx.send(AppEvent::LoginCompleted(Err(error.to_string()))).await;
-                    break;
-                }
-            }
-        }
+        let result = tokio::select! {
+            result = request => result.map_err(|error| error.to_string()),
+            _ = event_tx.closed() => return,
+        };
+        let _ = event_tx.send(AppEvent::LoginCompleted { device_code, result }).await;
     });
 }
 
-async fn handle_action(
-    client: &DaemonClient,
-    app: &mut App,
-    action: Action,
-    event_tx: tokio::sync::mpsc::Sender<AppEvent>,
-) {
-    let result: anyhow::Result<()> = match &action {
-        Action::AddRunner(repo) => client
-            .create_runner(&homerun::client::CreateRunnerRequest {
-                repo_full_name: repo.clone(),
-                name: None,
-                labels: None,
-                mode: None,
-            })
-            .await
-            .map(|_| ()),
-        Action::LoadRunnerLogs(id) => client.get_runner_logs(id).await.map(|logs| {
-            app.runner_logs = logs;
-            app.show_runner_logs = true;
-        }),
-        Action::StartRunner(id) => client.start_runner(id).await,
-        Action::StopRunner(id) => client.stop_runner(id).await,
-        Action::RestartRunner(id) => client.restart_runner(id).await,
-        Action::DeleteRunner(id) => client.delete_runner(id).await,
-        Action::StartGroup(gid) => client.start_group(gid).await.map(|_| ()),
-        Action::StopGroup(gid) => client.stop_group(gid).await.map(|_| ()),
-        Action::RestartGroup(gid) => client.restart_group(gid).await.map(|_| ()),
-        Action::DeleteGroup(gid) => client.delete_group(gid).await.map(|_| ()),
-        Action::ScaleUp(gid) => {
-            let runners = app
-                .runners
-                .iter()
-                .filter(|r| r.config.group_id.as_deref() == Some(gid))
-                .count();
-            let target = (runners + 1).min(10) as u8;
-            client.scale_group(gid, target).await.map(|_| ())
-        }
-        Action::ScaleDown(gid) => {
-            let runners = app
-                .runners
-                .iter()
-                .filter(|r| r.config.group_id.as_deref() == Some(gid))
-                .count();
-            let target = runners.saturating_sub(1).max(1) as u8;
-            client.scale_group(gid, target).await.map(|_| ())
-        }
-        Action::RefreshRunners => bounded_poll(client.list_runners()).await.map(|data| {
-                app.runners = data;
-                app.rebuild_display_items();
-            }),
-        Action::RefreshRepos => bounded_poll(client.list_repos()).await.map(|data| {
-                app.repos = data;
-            }),
-        Action::RefreshMetrics => bounded_poll(client.get_metrics()).await.map(|data| {
-                app.metrics = Some(data);
-            }),
-        Action::RefreshDaemonLogs => refresh_daemon_logs(client, app).await,
-        Action::StartDaemon => homerun::daemon_lifecycle::start_daemon().await.map(|_| {
-            app.daemon_connected = true;
-        }),
-        Action::StopDaemon => homerun::daemon_lifecycle::stop_daemon().await.map(|_| {
-            app.daemon_connected = false;
-        }),
-        Action::RestartDaemon => homerun::daemon_lifecycle::restart_daemon().await.map(|_| {
-            app.daemon_connected = true;
-        }),
-        Action::StartLogin => {
-            match client.start_device_flow().await {
-                Ok(flow) => {
-                    let device_code = flow.device_code.clone();
-                    let interval = flow.interval;
-                    app.login_state = Some(homerun::app::LoginState::Polling {
-                        device_code: flow.device_code,
-                        user_code: flow.user_code,
-                        verification_uri: flow.verification_uri,
-                        interval,
-                    });
-                    start_login_polling(event_tx, device_code, interval);
-                }
-                Err(e) => {
-                    app.login_state = Some(homerun::app::LoginState::Error {
-                        message: e.to_string(),
-                    });
-                    return;
-                }
-            }
-            Ok(())
-        }
-    };
+struct ActionContext {
+    group_size: usize,
+    log_level: String,
+    log_search: String,
+}
 
-    match result {
-        Ok(_) => {
-            app.status_message = Some(format!("{:?} succeeded", action));
-
-        }
-        Err(e) => {
-            app.status_message = Some(format!("Error: {e}"));
+impl ActionContext {
+    fn capture(app: &App, action: &Action) -> Self {
+        let group_size = match action {
+            Action::ScaleUp(id) | Action::ScaleDown(id) => app.runners.iter()
+                .filter(|runner| runner.config.group_id.as_deref() == Some(id.as_str()))
+                .count(),
+            _ => 0,
+        };
+        Self {
+            group_size,
+            log_level: app.daemon_log_level.clone(),
+            log_search: app.daemon_search.clone(),
         }
     }
 }
 
-async fn refresh_daemon_logs(client: &DaemonClient, app: &mut App) -> Result<()> {
-    let level = Some(app.daemon_log_level.as_str());
-    let search = if app.daemon_search.is_empty() {
-        None
-    } else {
-        Some(app.daemon_search.as_str())
-    };
-    let logs = bounded_poll(client.get_daemon_logs_recent(level, Some(500), search)).await?;
-    app.daemon_logs = logs;
-    if app.daemon_follow {
-        app.daemon_log_scroll = app.daemon_logs.len().saturating_sub(1);
+enum ActionEffect {
+    None,
+    Runners(Vec<homerun::client::RunnerInfo>),
+    Repos(Vec<homerun::client::RepoInfo>),
+    Metrics(homerun::client::MetricsResponse),
+    DaemonLogs { level: String, search: String, logs: Vec<homerun::client::DaemonLogEntry> },
+    RunnerLogs { id: String, logs: Vec<homerun::client::LogEntry> },
+    DaemonConnected(bool),
+    Login(homerun::client::DeviceFlowResponse),
+}
+
+fn check_group_response(response: homerun::client::GroupActionResponse) -> Result<ActionEffect> {
+    let failures = response.results.into_iter().filter(|result| !result.success)
+        .map(|result| format!("{}: {}", result.runner_id, result.error.as_deref().unwrap_or("operation failed")))
+        .collect::<Vec<_>>();
+    if !failures.is_empty() {
+        anyhow::bail!("Group operation partially failed: {}", failures.join("; "));
     }
-    Ok(())
+    Ok(ActionEffect::None)
+}
+
+fn check_scale_response(response: homerun::client::ScaleGroupResponse) -> Result<ActionEffect> {
+    if response.actual_count != response.target_count {
+        anyhow::bail!("Group scaling incomplete: {} of {} runners; {} busy runners skipped",
+            response.actual_count, response.target_count, response.skipped_busy.len());
+    }
+    Ok(ActionEffect::None)
+}
+
+async fn execute_action(client: &DaemonClient, action: &Action, context: ActionContext) -> Result<ActionEffect> {
+    match action {
+        Action::AddRunner(repo) => client.create_runner(&homerun::client::CreateRunnerRequest {
+            repo_full_name: repo.clone(), name: None, labels: None, mode: None,
+        }).await.map(|_| ActionEffect::None),
+        Action::LoadRunnerLogs(id) => bounded_poll(client.get_runner_logs(id)).await
+            .map(|logs| ActionEffect::RunnerLogs { id: id.clone(), logs }),
+        Action::StartRunner(id) => client.start_runner(id).await.map(|_| ActionEffect::None),
+        Action::StopRunner(id) => client.stop_runner(id).await.map(|_| ActionEffect::None),
+        Action::RestartRunner(id) => client.restart_runner(id).await.map(|_| ActionEffect::None),
+        Action::DeleteRunner(id) => client.delete_runner(id).await.map(|_| ActionEffect::None),
+        Action::StartGroup(id) => check_group_response(client.start_group(id).await?),
+        Action::StopGroup(id) => check_group_response(client.stop_group(id).await?),
+        Action::RestartGroup(id) => check_group_response(client.restart_group(id).await?),
+        Action::DeleteGroup(id) => client.delete_group(id).await.map(|_| ActionEffect::None),
+        Action::ScaleUp(id) => check_scale_response(client.scale_group(id, (context.group_size + 1).min(10) as u8).await?),
+        Action::ScaleDown(id) => check_scale_response(client.scale_group(id, context.group_size.saturating_sub(1).max(1) as u8).await?),
+        Action::RefreshRunners => bounded_poll(client.list_runners()).await.map(ActionEffect::Runners),
+        Action::RefreshRepos => bounded_poll(client.list_repos()).await.map(ActionEffect::Repos),
+        Action::RefreshMetrics => bounded_poll(client.get_metrics()).await.map(ActionEffect::Metrics),
+        Action::RefreshDaemonLogs => {
+            let logs = bounded_poll(client.get_daemon_logs_recent(
+                Some(&context.log_level), Some(500),
+                (!context.log_search.is_empty()).then_some(context.log_search.as_str()),
+            )).await?;
+            Ok(ActionEffect::DaemonLogs { level: context.log_level, search: context.log_search, logs })
+        }
+        Action::StartDaemon => homerun::daemon_lifecycle::start_daemon().await.map(|_| ActionEffect::DaemonConnected(true)),
+        Action::StopDaemon => homerun::daemon_lifecycle::stop_daemon().await.map(|_| ActionEffect::DaemonConnected(false)),
+        Action::RestartDaemon => homerun::daemon_lifecycle::restart_daemon().await.map(|_| ActionEffect::DaemonConnected(true)),
+        Action::StartLogin => bounded_poll(client.start_device_flow()).await.map(ActionEffect::Login),
+    }
+}
+
+fn apply_action_result(
+    app: &mut App,
+    action: &Action,
+    result: Result<ActionEffect>,
+    event_tx: tokio::sync::mpsc::Sender<AppEvent>,
+) {
+    let effect = match result {
+        Ok(effect) => effect,
+        Err(error) => {
+            let message = error.to_string();
+            if *action == Action::StartLogin {
+                app.login_state = Some(homerun::app::LoginState::Error { message: message.clone() });
+            }
+            app.status_message = Some(format!("Error: {message}"));
+            return;
+        }
+    };
+    match effect {
+        ActionEffect::None => {}
+        ActionEffect::Runners(runners) => {
+            app.runners = runners;
+            app.rebuild_display_items();
+        }
+        ActionEffect::Repos(repos) => app.repos = repos,
+        ActionEffect::Metrics(metrics) => app.metrics = Some(metrics),
+        ActionEffect::DaemonLogs { level, search, logs } => {
+            if level == app.daemon_log_level && search == app.daemon_search {
+                app.daemon_logs = logs;
+                if app.daemon_follow {
+                    app.daemon_log_scroll = app.daemon_logs.len().saturating_sub(1);
+                }
+            }
+        }
+        ActionEffect::RunnerLogs { id, logs } => {
+            if app.selected_runner().is_some_and(|runner| runner.config.id == id) {
+                app.runner_logs = logs;
+                app.show_runner_logs = true;
+            }
+        }
+        ActionEffect::DaemonConnected(connected) => app.daemon_connected = connected,
+        ActionEffect::Login(flow) => {
+            let device_code = flow.device_code.clone();
+            let interval = flow.interval;
+            app.login_state = Some(homerun::app::LoginState::Polling {
+                device_code: flow.device_code, user_code: flow.user_code,
+                verification_uri: flow.verification_uri, interval,
+            });
+            start_login_polling(event_tx, device_code, interval);
+        }
+    }
+    app.status_message = Some(format!("{action:?} completed"));
 }

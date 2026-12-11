@@ -11,7 +11,10 @@ pub enum AppEvent {
     Key(KeyEvent),
     InputError(String),
     Tick,
-    LoginCompleted(Result<crate::client::AuthStatus, String>),
+    LoginCompleted {
+        device_code: String,
+        result: Result<crate::client::AuthStatus, String>,
+    },
 }
 
 pub fn start_event_loop(

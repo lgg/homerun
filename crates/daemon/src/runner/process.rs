@@ -18,7 +18,8 @@ pub async fn configure_runner(
     // Newer GitHub Actions runner versions may leave `.runner_migrated`
     // instead of `.runner`. Keep all stale-config cleanup in one helper so
     // every configure path handles the same complete set of files.
-    clean_runner_config(runner_dir);
+    let work_dir = runner_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || clean_runner_config(&work_dir)).await?;
 
     let labels_str = labels.join(",");
     let dir_str = runner_dir.to_string_lossy().to_string();
@@ -30,6 +31,7 @@ pub async fn configure_runner(
     if let Some(ref path) = *SHELL_PATH {
         config_cmd.env("PATH", path);
     }
+    config_cmd.kill_on_drop(true);
     let output = config_cmd
         .args([
             "--url",

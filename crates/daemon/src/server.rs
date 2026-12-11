@@ -172,6 +172,17 @@ async fn health() -> Json<serde_json::Value> {
 }
 
 pub async fn serve(config: Config, daemon_logs: DaemonLogState) -> Result<()> {
+    // Hold an exclusive file lock before any restoration or stale-process cleanup.
+    // The persistent lock file is never unlinked, so contenders lock the same inode.
+    let lock_path = config.config_path().with_extension("daemon.lock");
+    let daemon_lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)?;
+    daemon_lock.try_lock().map_err(|error| anyhow::anyhow!("Cannot acquire daemon instance lock: {error}"))?;
+
     // --- Platform-specific: extract IPC address & check for running daemon ---
 
     #[cfg(unix)]
@@ -179,7 +190,7 @@ pub async fn serve(config: Config, daemon_logs: DaemonLogState) -> Result<()> {
 
     #[cfg(unix)]
     {
-        if socket_path.exists() {
+        if socket_path.try_exists()? {
             match tokio::net::UnixStream::connect(&socket_path).await {
                 Ok(_) => {
                     anyhow::bail!(
@@ -211,6 +222,11 @@ pub async fn serve(config: Config, daemon_logs: DaemonLogState) -> Result<()> {
             );
         }
     }
+
+    #[cfg(unix)]
+    let listener = UnixListener::bind(&socket_path)?;
+    #[cfg(windows)]
+    let listener = crate::platform::ipc::named_pipe::NamedPipeListener::bind(&pipe_name)?;
 
     // --- Shared business logic: state, auth, runner restoration ---
 
@@ -316,7 +332,6 @@ pub async fn serve(config: Config, daemon_logs: DaemonLogState) -> Result<()> {
 
     #[cfg(unix)]
     {
-        let listener = UnixListener::bind(&socket_path)?;
         tracing::info!("Listening on Unix socket: {}", socket_path.display());
 
         let server = axum::serve(listener, app);
@@ -350,7 +365,6 @@ pub async fn serve(config: Config, daemon_logs: DaemonLogState) -> Result<()> {
 
     #[cfg(windows)]
     {
-        let listener = crate::platform::ipc::named_pipe::NamedPipeListener::bind(&pipe_name)?;
         tracing::info!("Listening on named pipe: {}", pipe_name);
 
         let server = axum::serve(listener, app);

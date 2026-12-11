@@ -598,11 +598,30 @@ impl RunnerManager {
         let persisted: Vec<PersistedRunner> = serde_json::from_str(&json)?;
         let mut need_restart = Vec::new();
         let mut desired_running = HashSet::new();
-        let mut runners = self.runners.write().await;
+        let mut restored_runners = HashMap::new();
         for entry in persisted {
             let id = entry.config.id.clone();
             let is_service = entry.config.mode == RunnerMode::Service;
-            let (state, pid) = if is_service {
+            let mut restore_error = None;
+            let (state, pid) = if entry.config.mode == RunnerMode::Container {
+                if entry.was_running {
+                    need_restart.push(id.clone());
+                    let result = match docker::connect() {
+                        Ok(client) => docker::stop_existing_runner(
+                            &client, &entry.config.name, &entry.config.work_dir
+                        ).await,
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = result {
+                        restore_error = Some(format!("Previous container status unconfirmed: {error:#}"));
+                        (RunnerState::Error, None)
+                    } else {
+                        (RunnerState::Offline, None)
+                    }
+                } else {
+                    (RunnerState::Offline, None)
+                }
+            } else if is_service {
                 // Service runners survive daemon restart — always check if process is alive
                 match find_runner_pid(&entry.config.work_dir).await? {
                     Some(pid) => (RunnerState::Online, Some(pid)),
@@ -625,7 +644,7 @@ impl RunnerManager {
             if entry.was_running || (is_service && state == RunnerState::Online) {
                 desired_running.insert(id.clone());
             }
-            runners.insert(
+            restored_runners.insert(
                 id,
                 RunnerInfo {
                     config: entry.config,
@@ -638,14 +657,14 @@ impl RunnerManager {
                     jobs_failed: 0,
                     current_job: None,
                     job_context: None,
-                    error_message: None,
+                    error_message: restore_error,
                     job_started_at: None,
                     last_completed_job: None,
                     estimated_job_duration_secs: None,
                 },
             );
         }
-        drop(runners);
+        *self.runners.write().await = restored_runners;
         *self.desired_running.write().await = desired_running;
 
         // Load job history from disk
@@ -745,14 +764,24 @@ impl RunnerManager {
             }
 
             let mut stopping = false;
-            loop {
+            let identity = loop {
+                let Some(directory) = work_dir.as_ref() else { break None };
+                match crate::platform::process::runner_process_identity(directory, pid).await {
+                    Ok(identity) => break identity,
+                    Err(error) => {
+                        tracing::warn!(runner_id = %rid, %error, "Cannot identify reattached process");
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    }
+                }
+            };
+            while let Some(identity) = identity {
                 if stopping {
-                    match crate::platform::process::stop_orphan(pid).await {
+                    match crate::platform::process::stop_orphan(identity).await {
                         Ok(()) => break,
                         Err(error) => tracing::warn!(runner_id = %rid, %error, "Orphan termination unconfirmed"),
                     }
                 } else {
-                    match crate::platform::process::process_is_alive(pid).await {
+                    match identity.is_current().await {
                         Ok(false) => break,
                         Ok(true) => {}
                         Err(error) => tracing::warn!(runner_id = %rid, %error, "Orphan status unavailable"),
@@ -2212,7 +2241,9 @@ impl RunnerManager {
         // Container runners connect to Docker once up front; native runners
         // never touch it.
         let docker_client = if config.mode == RunnerMode::Container {
-            Some(docker::connect()?)
+            let client = docker::connect()?;
+            docker::stop_existing_runner(&client, &config.name, &config.work_dir).await?;
+            Some(client)
         } else {
             None
         };
@@ -3125,7 +3156,14 @@ impl RunnerManager {
             self.emit_state_event(id, "offline");
             self.save_to_disk().await?;
         } else {
-            // No tracked process exists. Complete the state transition locally.
+            // A missing monitor is not proof that a process is absent.
+            let config = self.get(id).await.context("Runner not found")?.config;
+            if config.mode == RunnerMode::Container {
+                let client = docker::connect()?;
+                docker::stop_existing_runner(&client, &config.name, &config.work_dir).await?;
+            } else {
+                kill_orphaned_processes(&config.work_dir).await?;
+            }
             let mut runners = self.runners.write().await;
             if let Some(runner) = runners.get_mut(id) {
                 runner.state = RunnerState::Offline;

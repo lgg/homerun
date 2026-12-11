@@ -117,6 +117,27 @@ pub async fn configure_and_start_container(
     })
 }
 
+async fn stop_named_container(docker: &Docker, name: &str, work_dir: &Path) -> Result<()> {
+    let container = match docker.inspect_container(name, None).await {
+        Ok(container) => container,
+        Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => return Ok(()),
+        Err(error) => return Err(error).context("Cannot inspect previous container"),
+    };
+    let expected = format!("{}:{}", work_dir.to_string_lossy(), WORKSPACE);
+    let belongs_to_runner = container.host_config.as_ref()
+        .and_then(|config| config.binds.as_ref())
+        .is_some_and(|binds| binds.iter().any(|bind| bind == &expected));
+    if !belongs_to_runner {
+        anyhow::bail!("Container name {name} is occupied by a container not owned by this runner");
+    }
+    let id = container.id.context("Existing container has no ID")?;
+    stop_container(docker, &id, Duration::from_secs(10)).await
+}
+
+pub async fn stop_existing_runner(docker: &Docker, name: &str, work_dir: &Path) -> Result<()> {
+    stop_named_container(docker, &format!("homerun-runner-{name}"), work_dir).await
+}
+
 /// Stops the container (Docker sends SIGTERM, waits up to `timeout`, then
 /// SIGKILLs — the same graceful-then-force semantics the native path
 /// implements manually) and removes it.
@@ -191,8 +212,8 @@ async fn create_and_start(
 ) -> Result<String> {
     pull_image(docker, image).await?;
 
-    // Require removal of a stale container before reusing its deterministic name.
-    remove_container(docker, container_name).await?;
+    // Never remove an unrelated container solely because its name matches.
+    stop_named_container(docker, container_name, work_dir).await?;
 
     let bind = format!("{}:{}", work_dir.to_string_lossy(), WORKSPACE);
     let body = ContainerCreateBody {
@@ -217,10 +238,12 @@ async fn create_and_start(
         .await
         .with_context(|| format!("Failed to create container '{container_name}'"))?;
 
-    docker
-        .start_container(&created.id, None)
-        .await
-        .with_context(|| format!("Failed to start container '{container_name}'"))?;
+    if let Err(error) = docker.start_container(&created.id, None).await {
+        if let Err(cleanup) = remove_container(docker, &created.id).await {
+            tracing::error!(container_id = %created.id, %cleanup, "Cannot remove failed container");
+        }
+        return Err(error).with_context(|| format!("Failed to start container '{container_name}'"));
+    }
 
     Ok(created.id)
 }

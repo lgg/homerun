@@ -67,7 +67,21 @@ fn matches_runner_script(arg: &std::ffi::OsStr, script: &Path) -> bool {
     }
 }
 
-async fn discover_runner_processes(runner_dir: &Path) -> Result<Vec<(u32, bool)>> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    started_at: u64,
+    root_script: bool,
+}
+
+fn is_shell(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "sh" | "bash" | "dash" | "zsh" | "ksh" | "cmd.exe"
+    )
+}
+
+async fn discover_runner_processes(runner_dir: &Path) -> Result<Vec<ProcessIdentity>> {
     let runner_dir = runner_dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
         use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -78,25 +92,33 @@ async fn discover_runner_processes(runner_dir: &Path) -> Result<Vec<(u32, bool)>
             true,
             ProcessRefreshKind::nothing()
                 .with_cmd(UpdateKind::Always)
-                .with_exe(UpdateKind::Always),
+                .with_exe(UpdateKind::Always)
+                .with_cwd(UpdateKind::Always),
         );
         let mut matches = Vec::new();
         for (pid, process) in system.processes() {
             if pid.as_u32() == std::process::id() {
                 continue;
             }
-            let is_script = process.cmd().iter().any(|arg| matches_runner_script(arg, &script));
+            let is_script = process.exe().and_then(Path::file_name)
+                .and_then(|name| name.to_str()).is_some_and(is_shell)
+                && process.cwd().is_some_and(|cwd| same_path(cwd, &runner_dir))
+                && process.cmd().iter().any(|arg| matches_runner_script(arg, &script));
             let is_runner = process.exe().is_some_and(|exe| {
                 exe.parent().is_some_and(|parent| {
                     same_path(parent, &runner_dir) || same_path(parent, &runner_dir.join("bin"))
                 }) && exe.file_name().and_then(|name| name.to_str()).is_some_and(runner_binary_name)
             });
             if is_script || is_runner {
-                matches.push((pid.as_u32(), is_script));
+                matches.push(ProcessIdentity {
+                    pid: pid.as_u32(),
+                    started_at: process.start_time(),
+                    root_script: is_script,
+                });
             }
         }
         // Prefer the root script to a worker when reattaching.
-        matches.sort_unstable_by_key(|(pid, script)| (!script, *pid));
+        matches.sort_unstable_by_key(|identity| (!identity.root_script, identity.pid));
         matches
     })
     .await
@@ -107,7 +129,7 @@ pub async fn find_runner_pids(dir_str: &str) -> Result<Vec<u32>> {
     Ok(discover_runner_processes(Path::new(dir_str))
         .await?
         .into_iter()
-        .map(|(pid, _)| pid)
+        .map(|identity| identity.pid)
         .collect())
 }
 
@@ -115,7 +137,32 @@ pub async fn find_runner_pid(runner_dir: &Path) -> Result<Option<u32>> {
     Ok(discover_runner_processes(runner_dir)
         .await?
         .first()
-        .map(|(pid, _)| *pid))
+        .map(|identity| identity.pid))
+}
+
+pub async fn runner_process_identity(runner_dir: &Path, pid: u32) -> Result<Option<ProcessIdentity>> {
+    Ok(discover_runner_processes(runner_dir).await?.into_iter().find(|identity| identity.pid == pid))
+}
+
+impl ProcessIdentity {
+    pub async fn is_current(self) -> Result<bool> {
+        let start = tokio::task::spawn_blocking(move || {
+            use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
+            let pid = Pid::from_u32(self.pid);
+            let mut system = System::new();
+            system.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&[pid]),
+                true,
+                ProcessRefreshKind::nothing(),
+            );
+            system.process(pid).map(|process| (process.start_time(), process.status() == ProcessStatus::Zombie))
+        }).await.context("Process identity inspection failed")?;
+        match start {
+            Some((started_at, zombie)) => Ok(!zombie && started_at == self.started_at),
+            None if process_is_alive(self.pid).await? => anyhow::bail!("Cannot verify identity of live process {}", self.pid),
+            None => Ok(false),
+        }
+    }
 }
 
 // ── Confirmed process termination ──────────────────────────────────
@@ -211,23 +258,29 @@ pub async fn terminate_process_tree(pid: u32) -> Result<()> {
     Ok(())
 }
 
-pub async fn stop_orphan(pid: u32) -> Result<()> {
+pub async fn stop_orphan(identity: ProcessIdentity) -> Result<()> {
+    let pid = identity.pid;
+    if !identity.is_current().await? {
+        return Ok(());
+    }
     #[cfg(unix)]
     {
         signal_process_group(pid, libc::SIGTERM)?;
         for _ in 0..10 {
-            if !process_is_alive(pid).await? {
+            if !identity.is_current().await? {
                 return Ok(());
             }
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
-        signal_process_group(pid, libc::SIGKILL)?;
+        if identity.is_current().await? {
+            signal_process_group(pid, libc::SIGKILL)?;
+        }
     }
     #[cfg(windows)]
     terminate_process_tree(pid).await?;
 
     for _ in 0..10 {
-        if !process_is_alive(pid).await? {
+        if !identity.is_current().await? {
             return Ok(());
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -236,15 +289,10 @@ pub async fn stop_orphan(pid: u32) -> Result<()> {
 }
 
 pub async fn kill_orphaned_processes(runner_dir: &Path) -> Result<()> {
-    let dir = runner_dir.to_string_lossy();
-    for pid in find_runner_pids(&dir).await? {
-        // The root may already have stopped its workers. Rediscover before
-        // signalling a PID so stale candidates are not targeted.
-        if find_runner_pids(&dir).await?.contains(&pid) {
-            stop_orphan(pid).await?;
-        }
+    for identity in discover_runner_processes(runner_dir).await? {
+        stop_orphan(identity).await?;
     }
-    if !find_runner_pids(&dir).await?.is_empty() {
+    if !discover_runner_processes(runner_dir).await?.is_empty() {
         anyhow::bail!("Runner processes remain in {}", runner_dir.display());
     }
     Ok(())

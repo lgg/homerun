@@ -185,7 +185,9 @@ impl AuthManager {
         // A newly requested code supersedes any older poll immediately, even
         // while GitHub is still returning this new code.
         self.begin_auth_attempt();
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()?;
         let response = client
             .post(DEVICE_CODE_URL)
             .header("Accept", "application/json")
@@ -281,7 +283,10 @@ impl AuthManager {
         let octocrab = octocrab::Octocrab::builder()
             .personal_token(token.to_string())
             .build()?;
-        let user = octocrab.current().user().await?;
+        let user = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            octocrab.current().user(),
+        ).await??;
         Ok(GitHubUser {
             login: user.login,
             avatar_url: user.avatar_url.to_string(),

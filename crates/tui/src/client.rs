@@ -498,7 +498,11 @@ impl DaemonClient {
     }
 
     async fn request(&self, method: &str, path: &str, body: Option<String>) -> Result<String> {
-        let (status_code, text) = self.send_request(method, path, body).await?;
+        let timeout = if method == "GET" { 15 } else { 120 };
+        let (status_code, text) = tokio::time::timeout(
+            std::time::Duration::from_secs(timeout),
+            self.send_request(method, path, body),
+        ).await.context("Daemon request timed out; operation result is unknown")??;
         let status = hyper::StatusCode::from_u16(status_code)
             .unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
 
