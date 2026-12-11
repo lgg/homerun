@@ -55,3 +55,6 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and the pull request checklist.
 
 - Authentication is a single authoritative state: never cache or republish a stale token after logout, and bind device polling to the issued code and generation. A delayed 401 must not invalidate a newer credential.
 - Check filesystem metadata errors explicitly; a missing file is not the same as denied access. Reject incomplete scans before persisting a snapshot.
+
+- Once a durable state-changing operation is admitted, its ownership must survive a disconnected HTTP client; release reservations on all terminal paths. Bound concurrent mutations.
+- API shutdown and OS signals must share the same lifecycle admission barrier. Cancellation and durable commit must have an explicit linearization point.

@@ -7,7 +7,7 @@ const MAX_HISTORY_PER_RUNNER: usize = 100;
 
 /// Load all job history from disk. Reads each `{runner_id}.json` file in the history directory.
 pub fn load_all(history_dir: &Path) -> Result<HashMap<String, Vec<JobHistoryEntry>>> {
-    if !history_dir.exists() {
+    if !history_dir.try_exists()? {
         return Ok(HashMap::new());
     }
 

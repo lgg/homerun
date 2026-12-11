@@ -211,7 +211,7 @@ async fn process_workflows_dir(
     }
 
     // Determine the repo full name from the git remote URL
-    let full_name = git_remote_full_name(repo_root).await.unwrap_or_else(|| {
+    let full_name = git_remote_full_name(repo_root).await?.unwrap_or_else(|| {
         repo_root
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -280,7 +280,7 @@ async fn discover_repos_recursive(
                     if !repo_root.join(".git").try_exists()? {
                         continue;
                     }
-                    let full_name = git_remote_full_name(repo_root).await.unwrap_or_else(|| {
+                    let full_name = git_remote_full_name(repo_root).await?.unwrap_or_else(|| {
                         repo_root
                             .file_name()
                             .map(|n| n.to_string_lossy().to_string())
@@ -449,22 +449,23 @@ where
 
 /// Run `git config --get remote.origin.url` in `repo_root` and extract
 /// `owner/repo` from the result.
-async fn git_remote_full_name(repo_root: &Path) -> Option<String> {
+async fn git_remote_full_name(repo_root: &Path) -> Result<Option<String>> {
     let output = Command::new("git")
         .args(["config", "--get", "remote.origin.url"])
         .current_dir(repo_root)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
-        .output()
-        .await
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
+        .kill_on_drop(true)
+        .output();
+    let output = output.await.with_context(|| format!("Cannot inspect git remote in {}", repo_root.display()))?;
+    if output.status.code() == Some(1) && output.stderr.is_empty() {
+        return Ok(None);
     }
-
-    let url = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    parse_github_full_name(&url)
+    if !output.status.success() {
+        anyhow::bail!("git config failed in {}: {}", repo_root.display(), output.status);
+    }
+    let url = String::from_utf8(output.stdout)?;
+    Ok(parse_github_full_name(url.trim()))
 }
 
 /// Parse `owner/repo` out of various GitHub URL formats:

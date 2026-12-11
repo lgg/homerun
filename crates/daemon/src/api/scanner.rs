@@ -22,9 +22,21 @@ use crate::scanner::{
 };
 use crate::server::AppState;
 
+struct ActiveScan {
+    kind: String,
+    cancel: CancellationToken,
+    committing: bool,
+}
+
+#[derive(Default)]
+struct ScanRegistry {
+    closed: bool,
+    active: HashMap<String, ActiveScan>,
+}
+
 #[derive(Clone, Default)]
 pub struct ScanState {
-    active_scans: Arc<Mutex<HashMap<String, (String, CancellationToken)>>>,
+    active_scans: Arc<Mutex<ScanRegistry>>,
     persistence_lock: Arc<Mutex<()>>,
 }
 
@@ -39,36 +51,59 @@ impl ScanState {
         scan_type: &str,
         cancel: CancellationToken,
     ) -> Result<(), (StatusCode, String)> {
-        let mut active = self.active_scans.lock().await;
-        if active.contains_key(&scan_id) || active.values().any(|(kind, _)| kind == scan_type) {
+        let mut registry = self.active_scans.lock().await;
+        if registry.closed {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "Scanner is shutting down".into()));
+        }
+        if registry.active.contains_key(&scan_id) || registry.active.values().any(|scan| scan.kind == scan_type) {
             return Err((StatusCode::CONFLICT, "A scan of this type or ID is already active".into()));
         }
-        active.insert(scan_id, (scan_type.to_owned(), cancel));
+        registry.active.insert(scan_id, ActiveScan { kind: scan_type.to_owned(), cancel, committing: false });
         Ok(())
     }
 
     pub async fn cancel(&self, scan_id: &str) -> bool {
-        if let Some((_, token)) = self.active_scans.lock().await.get(scan_id).cloned() {
-            token.cancel();
-            true
-        } else {
-            false
+        let registry = self.active_scans.lock().await;
+        match registry.active.get(scan_id) {
+            Some(scan) if !scan.committing => {
+                scan.cancel.cancel();
+                true
+            }
+            _ => false,
         }
     }
 
     pub async fn cancel_all(&self) {
-        for (_, token) in self.active_scans.lock().await.values() {
-            token.cancel();
+        let mut registry = self.active_scans.lock().await;
+        registry.closed = true;
+        for scan in registry.active.values() {
+            if !scan.committing {
+                scan.cancel.cancel();
+            }
+        }
+    }
+
+    async fn begin_commit(&self, scan_id: &str) -> bool {
+        let mut registry = self.active_scans.lock().await;
+        if registry.closed {
+            return false;
+        }
+        match registry.active.get_mut(scan_id) {
+            Some(scan) if !scan.cancel.is_cancelled() && !scan.committing => {
+                scan.committing = true;
+                true
+            }
+            _ => false,
         }
     }
 
     pub async fn remove(&self, scan_id: &str) {
-        self.active_scans.lock().await.remove(scan_id);
+        self.active_scans.lock().await.active.remove(scan_id);
     }
 
     #[cfg(test)]
     async fn contains(&self, scan_id: &str) -> bool {
-        self.active_scans.lock().await.contains_key(scan_id)
+        self.active_scans.lock().await.active.contains_key(scan_id)
     }
 }
 
@@ -133,8 +168,9 @@ async fn persist_scan_outcome(
     state: &ScanState,
     path: &std::path::Path,
     scan_type: &str,
+    scan_id: &str,
     outcome: &ScanOutcome,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     if outcome.cancelled || outcome.checked != outcome.total {
         anyhow::bail!("Incomplete scan; previous results preserved");
     }
@@ -157,6 +193,11 @@ async fn persist_scan_outcome(
         (existing.local_results, outcome.results.clone())
     };
     let merged_results = merge_results(local_results.clone(), remote_results.clone());
+    // Cancellation and commit admission share the registry lock. Once admitted,
+    // a commit is durable work, and cancellation no longer reports success.
+    if !state.begin_commit(scan_id).await {
+        return Ok(false);
+    }
     persistence::save_scan_results(
         path,
         &ScanResults {
@@ -166,7 +207,8 @@ async fn persist_scan_outcome(
             merged_results,
         },
     )
-    .await
+    .await?;
+    Ok(true)
 }
 
 async fn send_scan_progress(
@@ -195,8 +237,14 @@ async fn finish_scan(
             checked: outcome.checked,
             total: outcome.total,
         },
-        Ok(outcome) => match persist_scan_outcome(state, path, scan_type, &outcome).await {
-            Ok(()) => ScanProgressEvent::Done {
+        Ok(outcome) => match persist_scan_outcome(state, path, scan_type, scan_id, &outcome).await {
+            Ok(false) => ScanProgressEvent::Cancelled {
+                scan_id: scan_id.to_owned(),
+                scan_type: scan_type.to_owned(),
+                checked: outcome.checked,
+                total: outcome.total,
+            },
+            Ok(true) => ScanProgressEvent::Done {
                 scan_id: scan_id.to_owned(),
                 scan_type: scan_type.to_owned(),
                 total_found: outcome.results.len(),
@@ -357,8 +405,24 @@ mod tests {
             cancelled: false,
             failed_repos: vec!["owner/repo".into()],
         };
-        assert!(persist_scan_outcome(&ScanState::new(), &path, "local", &outcome).await.is_err());
+        assert!(persist_scan_outcome(&ScanState::new(), &path, "local", "partial", &outcome).await.is_err());
         assert_eq!(tokio::fs::read(&path).await.unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn cancelled_scan_cannot_commit_and_committing_scan_cannot_be_cancelled() {
+        let state = ScanState::new();
+        let token = tokio_util::sync::CancellationToken::new();
+        state.register("first".into(), "local", token).await.unwrap();
+        assert!(state.cancel("first").await);
+        assert!(!state.begin_commit("first").await);
+        state.remove("first").await;
+        let token = tokio_util::sync::CancellationToken::new();
+        state.register("second".into(), "local", token).await.unwrap();
+        assert!(state.begin_commit("second").await);
+        assert!(!state.cancel("second").await);
+        state.cancel_all().await;
+        assert!(state.register("third".into(), "remote", tokio_util::sync::CancellationToken::new()).await.is_err());
     }
 
     #[tokio::test]

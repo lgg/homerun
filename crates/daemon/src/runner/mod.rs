@@ -591,9 +591,9 @@ impl RunnerManager {
     pub async fn load_from_disk(&self) -> Result<Vec<String>> {
         let path = self.config.runners_json_path();
         #[cfg(windows)]
-        if !path.exists() {
+        if !path.try_exists()? {
             let backup_path = path.with_extension("json.bak");
-            if backup_path.exists() {
+            if backup_path.try_exists()? {
                 tracing::warn!(
                     "Recovering runner state from interrupted Windows swap: {}",
                     backup_path.display()
@@ -1979,8 +1979,8 @@ impl RunnerManager {
             .get(id)
             .await
             .ok_or_else(|| anyhow::anyhow!("Runner not found"))?;
-        if runner.config.work_dir.join(".runner").exists()
-            || runner.config.work_dir.join(".runner_migrated").exists()
+        if runner.config.work_dir.join(".runner").try_exists()?
+            || runner.config.work_dir.join(".runner_migrated").try_exists()?
         {
             bail!("Authentication required to deregister configured runner before deletion");
         }
@@ -2203,8 +2203,8 @@ impl RunnerManager {
 
         // Check both .runner and .runner_migrated (newer runner versions rename
         // the config file during a migration).
-        let already_configured = config.work_dir.join(".runner").exists()
-            || config.work_dir.join(".runner_migrated").exists();
+        let already_configured = config.work_dir.join(".runner").try_exists()?
+            || config.work_dir.join(".runner_migrated").try_exists()?;
 
         if !already_configured {
             // First-time setup: download binary and copy to work_dir. Container
@@ -3228,8 +3228,8 @@ impl RunnerManager {
         // dedicated removal token and propagate failures so local deletion never
         // silently leaves a stale remote runner behind.
         let config = &runner.config;
-        let configured = config.work_dir.join(".runner").exists()
-            || config.work_dir.join(".runner_migrated").exists();
+        let configured = config.work_dir.join(".runner").try_exists()?
+            || config.work_dir.join(".runner_migrated").try_exists()?;
         if configured {
             let gh = GitHubClient::new(Some(auth_token.to_string()))?;
             let removal = gh

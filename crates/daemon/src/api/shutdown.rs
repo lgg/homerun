@@ -55,72 +55,79 @@ pub async fn shutdown_daemon(
     let active_count = observed_active.max(admitted_starts);
 
     tokio::spawn(async move {
-        // Wait for every lifecycle mutation that crossed the barrier first. Once
-        // this drains, no user/API/recovery operation can race the final process
-        // enumeration or begin a new start while shutdown is in progress.
-        state
-            .runner_manager
-            .wait_for_lifecycle_operations_to_finish()
-            .await;
-
-        let runners = state.runner_manager.list().await;
-        let mut stop_futures = Vec::new();
-        for runner in &runners {
-            let active = runner.state == crate::runner::state::RunnerState::Online
-                || runner.state == crate::runner::state::RunnerState::Busy
-                || state
-                    .runner_manager
-                    .has_active_process(&runner.config.id)
-                    .await;
-            if active {
-                tracing::info!("Stopping runner {} for shutdown", runner.config.name);
-                let manager = state.runner_manager.clone();
-                let id = runner.config.id.clone();
-                stop_futures.push(async move {
-                    // The shutdown barrier has drained prior reservations and blocks
-                    // new ones, so shutdown owns this final transition directly.
-                    let result = manager.stop_process_internal(&id, false).await;
-                    (id, result)
-                });
-            }
+        if let Err(error) = drain_and_shutdown(&state, false).await {
+            tracing::error!(%error, "Daemon shutdown aborted");
         }
-
-        let stop_results = futures::future::join_all(stop_futures).await;
-        let mut stopped_ids = Vec::with_capacity(stop_results.len());
-        let mut stop_failed = false;
-        for (id, result) in stop_results {
-            match result {
-                Ok(()) => stopped_ids.push(id),
-                Err(error) => {
-                    stop_failed = true;
-                    tracing::warn!("Failed to stop runner {} for shutdown: {}", id, error);
-                }
-            }
-        }
-
-        if stop_failed {
-            // Do not exit while any runner may still be alive. Re-open lifecycle
-            // admission and restore only runners whose stop was confirmed; a runner
-            // whose stop failed remains supervised by its existing process monitor.
-            // The CLI will observe that the daemon is still healthy and report the
-            // shutdown timeout instead of claiming success.
-            tracing::error!("Daemon shutdown aborted because one or more runners did not stop");
-            state.runner_manager.cancel_shutdown_operation().await;
-            for id in stopped_ids {
-                state.runner_manager.schedule_recovery(id);
-            }
-            return;
-        }
-
-        state.scan_state.cancel_all().await;
-        tracing::info!("Daemon shutting down");
-        state.shutdown.cancel();
     });
 
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({ "active_runners": active_count })),
     ))
+}
+
+async fn drain_and_shutdown(state: &AppState, preserve_services: bool) -> anyhow::Result<()> {
+    // All operations admitted before the barrier must finish before enumeration.
+    state.runner_manager.wait_for_lifecycle_operations_to_finish().await;
+    let runners = state.runner_manager.list().await;
+    let mut stop_futures = Vec::new();
+    for runner in runners {
+        use crate::runner::{state::RunnerState, types::RunnerMode};
+        if preserve_services && runner.config.mode == RunnerMode::Service {
+            continue;
+        }
+        let active = matches!(runner.state, RunnerState::Online | RunnerState::Busy | RunnerState::Stopping | RunnerState::Error)
+            || state.runner_manager.has_active_process(&runner.config.id).await;
+        if active {
+            let manager = state.runner_manager.clone();
+            let id = runner.config.id;
+            stop_futures.push(async move {
+                let result = manager.stop_process_internal(&id, false).await;
+                (id, result)
+            });
+        }
+    }
+    let mut stopped = Vec::new();
+    let mut failures = Vec::new();
+    // Bound the number of simultaneous stop operations rather than waking an
+    // unbounded number of process inspectors at once.
+    use futures::StreamExt;
+    let mut results = futures::stream::iter(stop_futures).buffer_unordered(8);
+    while let Some((id, result)) = results.next().await {
+        match result {
+            Ok(()) => stopped.push(id),
+            Err(error) => failures.push(format!("{id}: {error:#}")),
+        }
+    }
+    if !failures.is_empty() {
+        state.runner_manager.cancel_shutdown_operation().await;
+        for id in stopped {
+            state.runner_manager.schedule_recovery(id);
+        }
+        anyhow::bail!("Cannot confirm runner termination: {}", failures.join("; "));
+    }
+    state.scan_state.cancel_all().await;
+    state.shutdown.cancel();
+    Ok(())
+}
+
+/// OS signals and API shutdown share the admission barrier. Service-mode
+/// runners survive an OS-managed daemon restart, unlike app/container runners.
+pub(crate) async fn shutdown_from_signal(state: &AppState) -> bool {
+    if state.shutdown.is_cancelled() {
+        return true;
+    }
+    if let Err(error) = state.runner_manager.begin_shutdown_operation().await {
+        tracing::warn!(%error, "Shutdown is already in progress");
+        return false;
+    }
+    match drain_and_shutdown(state, true).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::error!(%error, "Signal-driven shutdown aborted");
+            false
+        }
+    }
 }
 
 #[cfg(test)]

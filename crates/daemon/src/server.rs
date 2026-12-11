@@ -33,6 +33,7 @@ pub struct AppState {
     pub daemon_start_time: std::time::Instant,
     pub daemon_pid: u32,
     pub shutdown: tokio_util::sync::CancellationToken,
+    mutation_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -56,6 +57,7 @@ impl AppState {
             daemon_start_time: std::time::Instant::now(),
             daemon_pid: std::process::id(),
             shutdown: tokio_util::sync::CancellationToken::new(),
+            mutation_slots: Arc::new(tokio::sync::Semaphore::new(32)),
         }
     }
 
@@ -74,6 +76,40 @@ impl AppState {
         state.auth = AuthManager::new_test_authenticated();
         state.runner_manager.set_auth_manager(state.auth.clone());
         state
+    }
+}
+
+/// Once admitted, state-changing HTTP operations own their work independently
+/// of the connection. A client timeout cannot drop a persistence transaction
+/// or strand a lifecycle reservation. Streaming scans retain their own cancellation.
+async fn complete_mutation(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::{http::{Method, StatusCode}, response::IntoResponse};
+    let path = request.uri().path();
+    let mutation = matches!(*request.method(), Method::POST | Method::PATCH | Method::PUT | Method::DELETE)
+        && !path.starts_with("/scan/")
+        && !path.ends_with("/run-status");
+    if !mutation {
+        return next.run(request).await;
+    }
+    if state.shutdown.is_cancelled() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "Daemon is shutting down").into_response();
+    }
+    let Ok(permit) = state.mutation_slots.clone().try_acquire_owned() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "Too many active operations").into_response();
+    };
+    match tokio::spawn(async move {
+        let _permit = permit;
+        next.run(request).await
+    }).await {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::error!(%error, "State-changing request task failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Operation result is unknown").into_response()
+        }
     }
 }
 
@@ -162,6 +198,7 @@ pub fn create_router(state: AppState) -> Router {
             get(api::preferences::get_preferences).put(api::preferences::update_preferences),
         )
         .route("/daemon/shutdown", post(api::shutdown::shutdown_daemon))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), complete_mutation))
         .with_state(state)
 }
 
@@ -323,8 +360,7 @@ pub async fn serve(config: Config, daemon_logs: DaemonLogState) -> Result<()> {
     // Start background poller for job context (branch/PR info)
     state.runner_manager.start_job_context_poller();
 
-    let shutdown = state.shutdown.clone();
-    let scans = state.scan_state.clone();
+    let shutdown_state = state.clone();
     let app = create_router(state);
 
     // --- Serve and drain connections ---
@@ -338,23 +374,28 @@ pub async fn serve(config: Config, daemon_logs: DaemonLogState) -> Result<()> {
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let shutdown_signal = async move {
-            let sigint = tokio::signal::ctrl_c();
-            tokio::select! {
-                _ = shutdown.cancelled() => {}
-                signal = sigterm.recv() => {
-                    if signal.is_some() {
-                        tracing::info!("Received SIGTERM");
-                    } else {
-                        tracing::warn!("SIGTERM handler closed; shutting down");
+            loop {
+                tokio::select! {
+                    _ = shutdown_state.shutdown.cancelled() => break,
+                    signal = sigterm.recv() => {
+                        if signal.is_none() {
+                            tracing::warn!("SIGTERM handler closed");
+                            shutdown_state.shutdown.cancelled().await;
+                            break;
+                        }
+                    }
+                    signal = tokio::signal::ctrl_c() => {
+                        if let Err(error) = signal {
+                            tracing::error!(%error, "Ctrl-C handler failed");
+                            shutdown_state.shutdown.cancelled().await;
+                            break;
+                        }
                     }
                 }
-                signal = sigint => match signal {
-                    Ok(()) => tracing::info!("Received SIGINT"),
-                    Err(error) => tracing::error!(%error, "Ctrl-C handler failed; shutting down"),
-                },
+                if api::shutdown::shutdown_from_signal(&shutdown_state).await {
+                    break;
+                }
             }
-            scans.cancel_all().await;
-            shutdown.cancel();
         };
 
         server.with_graceful_shutdown(shutdown_signal).await?;
@@ -373,15 +414,21 @@ pub async fn serve(config: Config, daemon_logs: DaemonLogState) -> Result<()> {
         let server = axum::serve(listener, app);
 
         let shutdown_signal = async move {
-            tokio::select! {
-                _ = shutdown.cancelled() => {}
-                signal = tokio::signal::ctrl_c() => match signal {
-                    Ok(()) => tracing::info!("Received Ctrl-C"),
-                    Err(error) => tracing::error!(%error, "Ctrl-C handler failed; shutting down"),
-                },
+            loop {
+                tokio::select! {
+                    _ = shutdown_state.shutdown.cancelled() => break,
+                    signal = tokio::signal::ctrl_c() => {
+                        if let Err(error) = signal {
+                            tracing::error!(%error, "Ctrl-C handler failed");
+                            shutdown_state.shutdown.cancelled().await;
+                            break;
+                        }
+                    }
+                }
+                if api::shutdown::shutdown_from_signal(&shutdown_state).await {
+                    break;
+                }
             }
-            scans.cancel_all().await;
-            shutdown.cancel();
         };
 
         server.with_graceful_shutdown(shutdown_signal).await?;
@@ -399,6 +446,39 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn disconnected_mutation_keeps_its_owned_task() {
+        use axum::{body::Body, http::Request, routing::post};
+        use tower::ServiceExt;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let completed = Arc::new(tokio::sync::Notify::new());
+        let state = AppState::new_test();
+        let handler = {
+            let entered = entered.clone();
+            let release = release.clone();
+            let completed = completed.clone();
+            move || {
+                let entered = entered.clone();
+                let release = release.clone();
+                let completed = completed.clone();
+                async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    completed.notify_one();
+                }
+            }
+        };
+        let app = Router::new().route("/mutation", post(handler))
+            .layer(axum::middleware::from_fn_with_state(state, complete_mutation));
+        let request = tokio::spawn(app.oneshot(Request::builder()
+            .method("POST").uri("/mutation").body(Body::empty()).unwrap()));
+        entered.notified().await;
+        request.abort();
+        release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(2), completed.notified()).await.unwrap();
+    }
 
     #[tokio::test]
     async fn test_health_endpoint() {

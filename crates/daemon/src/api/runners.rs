@@ -239,9 +239,13 @@ pub async fn stop_runner(
         .await
         .ok_or_else(|| (StatusCode::NOT_FOUND, format!("Runner '{id}' not found")))?;
 
-    if runner.state != crate::runner::state::RunnerState::Online
-        && runner.state != crate::runner::state::RunnerState::Busy
-        && !state.runner_manager.has_active_process(&id).await
+    if !matches!(
+        runner.state,
+        crate::runner::state::RunnerState::Online
+            | crate::runner::state::RunnerState::Busy
+            | crate::runner::state::RunnerState::Stopping
+            | crate::runner::state::RunnerState::Error
+    ) && !state.runner_manager.has_active_process(&id).await
     {
         return Err((
             StatusCode::CONFLICT,

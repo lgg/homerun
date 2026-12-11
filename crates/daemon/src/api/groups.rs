@@ -191,8 +191,7 @@ pub async fn stop_group(
     let mut results = Vec::new();
     for runner in &runners {
         let id = runner.config.id.clone();
-        if runner.state == RunnerState::Online
-            || runner.state == RunnerState::Busy
+        if matches!(runner.state, RunnerState::Online | RunnerState::Busy | RunnerState::Stopping | RunnerState::Error)
             || state.runner_manager.has_active_process(&id).await
         {
             match state.runner_manager.stop_process(&id).await {
