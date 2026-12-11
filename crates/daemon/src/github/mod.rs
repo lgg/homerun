@@ -31,7 +31,11 @@ impl GitHubClient {
             .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(30))
             .build()?;
-        Ok(Self { octocrab, token, http })
+        Ok(Self {
+            octocrab,
+            token,
+            http,
+        })
     }
 
     pub(crate) fn credential_fingerprint(&self) -> [u8; 32] {
@@ -100,16 +104,29 @@ impl GitHubClient {
             Err(octocrab::Error::GitHub { source, .. }) if source.status_code.as_u16() == 404 => {
                 // Metadata access does not prove Contents permission. Verify
                 // the parent directories before accepting a missing folder.
-                let root: Vec<ContentItem> = self.octocrab
+                let root: Vec<ContentItem> = self
+                    .octocrab
                     .get(format!("/repos/{owner}/{repo}/contents"), None::<&()>)
-                    .await.context("Cannot verify repository contents access")?;
-                if !root.iter().any(|item| item.name == ".github" && item.item_type == "dir") {
+                    .await
+                    .context("Cannot verify repository contents access")?;
+                if !root
+                    .iter()
+                    .any(|item| item.name == ".github" && item.item_type == "dir")
+                {
                     return Ok((Vec::new(), Vec::new()));
                 }
-                let parent: Vec<ContentItem> = self.octocrab
-                    .get(format!("/repos/{owner}/{repo}/contents/.github"), None::<&()>)
-                    .await.context("Cannot verify .github directory access")?;
-                if parent.iter().any(|item| item.name == "workflows" && item.item_type == "dir") {
+                let parent: Vec<ContentItem> = self
+                    .octocrab
+                    .get(
+                        format!("/repos/{owner}/{repo}/contents/.github"),
+                        None::<&()>,
+                    )
+                    .await
+                    .context("Cannot verify .github directory access")?;
+                if parent
+                    .iter()
+                    .any(|item| item.name == "workflows" && item.item_type == "dir")
+                {
                     bail!("Workflow directory exists but cannot be read");
                 }
                 return Ok((Vec::new(), Vec::new()));
@@ -140,14 +157,24 @@ impl GitHubClient {
             if item.sha.len() != 40 || !item.sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 bail!("Invalid workflow blob identifier");
             }
-            let blob: Blob = self.octocrab
-                .get(format!("/repos/{owner}/{repo}/git/blobs/{}", item.sha), None::<&()>)
-                .await.with_context(|| format!("Cannot read workflow {}", item.name))?;
+            let blob: Blob = self
+                .octocrab
+                .get(
+                    format!("/repos/{owner}/{repo}/git/blobs/{}", item.sha),
+                    None::<&()>,
+                )
+                .await
+                .with_context(|| format!("Cannot read workflow {}", item.name))?;
             if blob.encoding != "base64" {
                 bail!("Unsupported workflow encoding: {}", blob.encoding);
             }
-            let encoded: String = blob.content.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-            let content = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(encoded)?)?;
+            let encoded: String = blob
+                .content
+                .chars()
+                .filter(|c| !c.is_ascii_whitespace())
+                .collect();
+            let content =
+                String::from_utf8(base64::engine::general_purpose::STANDARD.decode(encoded)?)?;
 
             let file_matches = crate::workflow::matching_runs_on_labels(&content, labels)
                 .with_context(|| format!("Invalid workflow {}", item.name))?;
@@ -250,15 +277,21 @@ impl GitHubClient {
         }
 
         let route = format!("/repos/{owner}/{repo}/actions/runs?status=in_progress");
-        let runs: RunsResponse = self.octocrab.get(&route, None::<&()>).await
+        let runs: RunsResponse = self
+            .octocrab
+            .get(&route, None::<&()>)
+            .await
             .context("Cannot list workflow runs")?;
 
         for run in runs.workflow_runs {
             let jobs_route = format!("/repos/{owner}/{repo}/actions/runs/{}/jobs", run.id);
-            let jobs: JobsResponse = self.octocrab.get(&jobs_route, None::<&()>).await
+            let jobs: JobsResponse = self
+                .octocrab
+                .get(&jobs_route, None::<&()>)
+                .await
                 .context("Cannot list workflow jobs")?;
 
-             let matched_job = jobs.jobs.iter().find(|job| {
+            let matched_job = jobs.jobs.iter().find(|job| {
                 job.runner_name.as_deref() == Some(runner_name) && job.name == job_name
             });
 
@@ -329,12 +362,18 @@ impl GitHubClient {
 
         // Query recent runs (no status filter) to catch just-completed runs
         let route = format!("/repos/{owner}/{repo}/actions/runs?per_page=5");
-        let runs: RunsResponse = self.octocrab.get(&route, None::<&()>).await
+        let runs: RunsResponse = self
+            .octocrab
+            .get(&route, None::<&()>)
+            .await
             .context("Cannot list workflow runs")?;
 
         for run in runs.workflow_runs {
             let jobs_route = format!("/repos/{owner}/{repo}/actions/runs/{}/jobs", run.id);
-            let jobs: JobsResponse = self.octocrab.get(&jobs_route, None::<&()>).await
+            let jobs: JobsResponse = self
+                .octocrab
+                .get(&jobs_route, None::<&()>)
+                .await
                 .context("Cannot list workflow jobs")?;
 
             let matched_job = jobs.jobs.iter().find(|job| {
@@ -429,7 +468,10 @@ impl GitHubClient {
         }
 
         const MAX_LOG_BYTES: usize = 8 * 1024 * 1024;
-        if response.content_length().is_some_and(|size| size > MAX_LOG_BYTES as u64) {
+        if response
+            .content_length()
+            .is_some_and(|size| size > MAX_LOG_BYTES as u64)
+        {
             bail!("Job log exceeds the 8 MiB retrieval limit");
         }
         let mut response = response;
@@ -478,11 +520,16 @@ impl GitHubClient {
         let mut job_id = None;
         for run in runs.workflow_runs {
             let jobs_route = format!("/repos/{owner}/{repo}/actions/runs/{}/jobs", run.id);
-            let jobs: JobsResponse = self.octocrab.get(&jobs_route, None::<&()>).await
+            let jobs: JobsResponse = self
+                .octocrab
+                .get(&jobs_route, None::<&()>)
+                .await
                 .context("Cannot list jobs for failure annotations")?;
-            if let Some(job) = jobs.jobs.iter().find(|job| {
-                job.runner_name.as_deref() == Some(runner_name) && job.name == job_name
-            }) {
+            if let Some(job) = jobs
+                .jobs
+                .iter()
+                .find(|job| job.runner_name.as_deref() == Some(runner_name) && job.name == job_name)
+            {
                 job_id = Some(job.id);
                 break;
             }
@@ -533,7 +580,8 @@ fn extract_annotation_message(json: &str) -> Result<Option<String>> {
     }
 
     let annotations: Vec<Annotation> = serde_json::from_str(json)?;
-    Ok(annotations.into_iter()
+    Ok(annotations
+        .into_iter()
         .filter(|annotation| annotation.annotation_level.as_deref() == Some("failure"))
         .find_map(|annotation| annotation.message))
 }
@@ -550,7 +598,8 @@ pub fn parse_job_log_sections(raw_log: &str) -> Vec<(String, String)> {
     let mut current_lines: Vec<String> = Vec::new();
 
     for line in raw_log.lines() {
-        let content = line.split_once(' ')
+        let content = line
+            .split_once(' ')
             .filter(|(prefix, _)| chrono::DateTime::parse_from_rfc3339(prefix).is_ok())
             .map_or(line, |(_, content)| content);
 

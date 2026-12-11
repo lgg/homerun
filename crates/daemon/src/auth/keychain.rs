@@ -152,7 +152,11 @@ mod native {
         let mut credential: *mut CREDENTIALW = std::ptr::null_mut();
         if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) } == 0 {
             let error = std::io::Error::last_os_error();
-            return if missing(&error) { Ok(None) } else { Err(error.into()) };
+            return if missing(&error) {
+                Ok(None)
+            } else {
+                Err(error.into())
+            };
         }
         if credential.is_null() {
             anyhow::bail!("Credential Manager returned a null credential");
@@ -166,7 +170,8 @@ mod native {
                 CredFree(credential.cast());
                 anyhow::bail!("Credential Manager returned a null password");
             } else {
-                std::slice::from_raw_parts(value.CredentialBlob, value.CredentialBlobSize as usize).to_vec()
+                std::slice::from_raw_parts(value.CredentialBlob, value.CredentialBlobSize as usize)
+                    .to_vec()
             };
             CredFree(credential.cast());
             bytes
@@ -227,14 +232,23 @@ async fn secret_tool(
     }
     command
         .args(["service", service, "account", account])
-        .stdin(if token.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() })
+        .stdin(if token.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let mut child = command.spawn().context("Secret Service requires secret-tool (libsecret-tools) and an unlocked user keyring")?;
+    let mut child = command.spawn().context(
+        "Secret Service requires secret-tool (libsecret-tools) and an unlocked user keyring",
+    )?;
     tokio::time::timeout(std::time::Duration::from_secs(30), async move {
         if let Some(token) = token {
-            let mut input = child.stdin.take().context("Secret Service input unavailable")?;
+            let mut input = child
+                .stdin
+                .take()
+                .context("Secret Service input unavailable")?;
             input.write_all(token.as_bytes()).await?;
             input.shutdown().await?;
         }
@@ -248,7 +262,10 @@ async fn secret_tool(
 async fn native_store(service: &str, account: &str, token: &str) -> Result<()> {
     let result = secret_tool("store", service, account, Some(token)).await?;
     if !result.status.success() {
-        anyhow::bail!("Secret Service could not save the token ({})", result.status);
+        anyhow::bail!(
+            "Secret Service could not save the token ({})",
+            result.status
+        );
     }
     Ok(())
 }
@@ -257,7 +274,9 @@ async fn native_store(service: &str, account: &str, token: &str) -> Result<()> {
 async fn native_get(service: &str, account: &str) -> Result<Option<String>> {
     let result = secret_tool("lookup", service, account, None).await?;
     if result.status.success() {
-        let token = String::from_utf8(result.stdout)?.trim_end_matches(['\r', '\n']).to_owned();
+        let token = String::from_utf8(result.stdout)?
+            .trim_end_matches(['\r', '\n'])
+            .to_owned();
         if token.is_empty() {
             anyhow::bail!("Secret Service returned an empty credential");
         }
@@ -273,7 +292,9 @@ async fn native_get(service: &str, account: &str) -> Result<Option<String>> {
         if search.status.success() && !search.stdout.is_empty() {
             let retry = secret_tool("lookup", service, account, None).await?;
             if retry.status.success() {
-                let token = String::from_utf8(retry.stdout)?.trim_end_matches(['\r', '\n']).to_owned();
+                let token = String::from_utf8(retry.stdout)?
+                    .trim_end_matches(['\r', '\n'])
+                    .to_owned();
                 if !token.is_empty() {
                     return Ok(Some(token));
                 }

@@ -45,7 +45,9 @@ fn write_via_temporary(
     #[cfg(windows)]
     let _ = unix_mode;
     #[cfg(unix)]
-    let parent = path.parent().context("Persistence path has no parent directory")?;
+    let parent = path
+        .parent()
+        .context("Persistence path has no parent directory")?;
     let mut created = false;
     let result = (|| -> Result<()> {
         let mut options = OpenOptions::new();

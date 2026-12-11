@@ -259,7 +259,9 @@ impl AuthManager {
     async fn claim_device_flow(&self, device_code: &str) -> Result<PendingDeviceFlow> {
         let _commit = self.commit_lock.lock().await;
         let mut pending = self.pending_device_flow.lock().await;
-        let flow = pending.as_ref().ok_or_else(|| anyhow!("No pending device flow; start again"))?;
+        let flow = pending
+            .as_ref()
+            .ok_or_else(|| anyhow!("No pending device flow; start again"))?;
         if flow.code != device_code || !self.is_current_attempt(flow.generation) {
             return Err(anyhow!("Device flow was cancelled or superseded"));
         }
@@ -267,7 +269,9 @@ impl AuthManager {
             *pending = None;
             return Err(anyhow!("Device flow code expired"));
         }
-        pending.take().ok_or_else(|| anyhow!("Device flow already claimed"))
+        pending
+            .take()
+            .ok_or_else(|| anyhow!("Device flow already claimed"))
     }
 
     pub async fn poll_device_flow(&self, device_code: &str, _interval: u64) -> Result<GitHubUser> {
@@ -330,7 +334,10 @@ impl AuthManager {
             match poll.error.as_deref() {
                 Some("authorization_pending") => {}
                 Some("slow_down") => {
-                    poll_interval = poll.interval.unwrap_or(0).max(poll_interval.saturating_add(5));
+                    poll_interval = poll
+                        .interval
+                        .unwrap_or(0)
+                        .max(poll_interval.saturating_add(5));
                 }
                 Some("expired_token") => {
                     return Err(anyhow!("Device flow code expired. Please start again."));
@@ -351,7 +358,8 @@ impl AuthManager {
         let user = tokio::time::timeout(
             std::time::Duration::from_secs(20),
             octocrab.current().user(),
-        ).await??;
+        )
+        .await??;
         Ok(GitHubUser {
             login: user.login,
             avatar_url: user.avatar_url.to_string(),
@@ -599,9 +607,15 @@ mod tests {
     #[tokio::test]
     async fn delayed_bad_credentials_does_not_invalidate_replacement() {
         let manager = authenticated_manager("current");
-        assert!(!manager.invalidate_token_if_current("old-token").await.unwrap());
+        assert!(!manager
+            .invalidate_token_if_current("old-token")
+            .await
+            .unwrap());
         assert!(manager.status().await.authenticated);
-        assert!(manager.invalidate_token_if_current("ghp_fake_test_token").await.unwrap());
+        assert!(manager
+            .invalidate_token_if_current("ghp_fake_test_token")
+            .await
+            .unwrap());
         assert!(!manager.status().await.authenticated);
     }
 

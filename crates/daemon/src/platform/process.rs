@@ -26,7 +26,8 @@ pub fn config_script() -> String {
 fn same_path(left: &Path, right: &Path) -> bool {
     #[cfg(windows)]
     {
-        left.to_string_lossy().eq_ignore_ascii_case(&right.to_string_lossy())
+        left.to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy())
     }
     #[cfg(not(windows))]
     {
@@ -100,14 +101,23 @@ async fn discover_runner_processes(runner_dir: &Path) -> Result<Vec<ProcessIdent
             if pid.as_u32() == std::process::id() || process.status() == ProcessStatus::Zombie {
                 continue;
             }
-            let is_script = process.exe().and_then(Path::file_name)
-                .and_then(|name| name.to_str()).is_some_and(is_shell)
+            let is_script = process
+                .exe()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+                .is_some_and(is_shell)
                 && process.cwd().is_some_and(|cwd| same_path(cwd, &runner_dir))
-                && process.cmd().iter().any(|arg| matches_runner_script(arg, &script));
+                && process
+                    .cmd()
+                    .iter()
+                    .any(|arg| matches_runner_script(arg, &script));
             let is_runner = process.exe().is_some_and(|exe| {
                 exe.parent().is_some_and(|parent| {
                     same_path(parent, &runner_dir) || same_path(parent, &runner_dir.join("bin"))
-                }) && exe.file_name().and_then(|name| name.to_str()).is_some_and(runner_binary_name)
+                }) && exe
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(runner_binary_name)
             });
             if is_script || is_runner {
                 matches.push(ProcessIdentity {
@@ -140,8 +150,14 @@ pub async fn find_runner_pid(runner_dir: &Path) -> Result<Option<u32>> {
         .map(|identity| identity.pid))
 }
 
-pub async fn runner_process_identity(runner_dir: &Path, pid: u32) -> Result<Option<ProcessIdentity>> {
-    Ok(discover_runner_processes(runner_dir).await?.into_iter().find(|identity| identity.pid == pid))
+pub async fn runner_process_identity(
+    runner_dir: &Path,
+    pid: u32,
+) -> Result<Option<ProcessIdentity>> {
+    Ok(discover_runner_processes(runner_dir)
+        .await?
+        .into_iter()
+        .find(|identity| identity.pid == pid))
 }
 
 impl ProcessIdentity {
@@ -155,11 +171,20 @@ impl ProcessIdentity {
                 true,
                 ProcessRefreshKind::nothing(),
             );
-            system.process(pid).map(|process| (process.start_time(), process.status() == ProcessStatus::Zombie))
-        }).await.context("Process identity inspection failed")?;
+            system.process(pid).map(|process| {
+                (
+                    process.start_time(),
+                    process.status() == ProcessStatus::Zombie,
+                )
+            })
+        })
+        .await
+        .context("Process identity inspection failed")?;
         match start {
             Some((started_at, zombie)) => Ok(!zombie && started_at == self.started_at),
-            None if process_is_alive(self.pid).await? => anyhow::bail!("Cannot verify identity of live process {}", self.pid),
+            None if process_is_alive(self.pid).await? => {
+                anyhow::bail!("Cannot verify identity of live process {}", self.pid)
+            }
             None => Ok(false),
         }
     }
@@ -341,12 +366,28 @@ mod tests {
             use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
             let pid = Pid::from_u32(pid);
             let mut system = System::new();
-            system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::nothing());
+            system.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&[pid]),
+                true,
+                ProcessRefreshKind::nothing(),
+            );
             system.process(pid).unwrap().start_time()
-        }).await.unwrap();
-        let identity = ProcessIdentity { pid, started_at, root_script: false };
+        })
+        .await
+        .unwrap();
+        let identity = ProcessIdentity {
+            pid,
+            started_at,
+            root_script: false,
+        };
         assert!(identity.is_current().await.unwrap());
-        assert!(!ProcessIdentity { started_at: started_at.saturating_add(1), ..identity }.is_current().await.unwrap());
+        assert!(!ProcessIdentity {
+            started_at: started_at.saturating_add(1),
+            ..identity
+        }
+        .is_current()
+        .await
+        .unwrap());
     }
 
     #[tokio::test]

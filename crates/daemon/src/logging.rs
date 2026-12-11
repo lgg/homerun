@@ -4,8 +4,8 @@ use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
 use tracing::field::{Field, Visit};
 use tracing::Subscriber;
@@ -164,7 +164,9 @@ impl DaemonLogDrain {
     pub async fn flush(self) -> anyhow::Result<()> {
         let (ack, done) = oneshot::channel();
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            self.tx.send(LogCommand::Flush(ack)).await
+            self.tx
+                .send(LogCommand::Flush(ack))
+                .await
                 .map_err(|_| anyhow::anyhow!("Log writer stopped"))?;
             done.await
                 .map_err(|_| anyhow::anyhow!("Log writer did not acknowledge flush"))?
@@ -193,7 +195,9 @@ impl DaemonLogLayer {
                             timestamp: Utc::now(),
                             level: "WARN".into(),
                             target: "homerund::logging".into(),
-                            message: format!("{count} log events dropped because the log queue was full"),
+                            message: format!(
+                                "{count} log events dropped because the log queue was full"
+                            ),
                         })
                         .await;
                     if let Err(error) = result {
@@ -220,7 +224,13 @@ impl DaemonLogLayer {
                 }
             }
         });
-        (Self { tx: tx.clone(), dropped }, DaemonLogDrain { tx })
+        (
+            Self {
+                tx: tx.clone(),
+                dropped,
+            },
+            DaemonLogDrain { tx },
+        )
     }
 }
 
@@ -233,7 +243,8 @@ struct MessageVisitor {
 fn sensitive_field(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     ["token", "password", "secret", "authorization", "credential"]
-        .iter().any(|needle| name.contains(*needle))
+        .iter()
+        .any(|needle| name.contains(*needle))
 }
 
 fn limit_message(mut message: String) -> String {
@@ -314,7 +325,12 @@ mod tests {
         let (layer, drain) = DaemonLogLayer::new(state.clone(), tokio::runtime::Handle::current());
         let subscriber = tracing_subscriber::registry().with(layer);
         tracing::subscriber::with_default(subscriber, || {
-            tracing::warn!(runner_id = "abc", error = "offline", token = "private", "Operation failed");
+            tracing::warn!(
+                runner_id = "abc",
+                error = "offline",
+                token = "private",
+                "Operation failed"
+            );
         });
         drain.flush().await.unwrap();
         let recent = state.get_recent(None, 1, None).await;
