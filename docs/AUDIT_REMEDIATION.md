@@ -163,3 +163,7 @@ Added generation-bound macOS signalling with runtime libproc symbol resolution (
 ### Targeted identity review
 
 Reattached listener monitoring now compares raw Linux start ticks or Darwin kernel unique ID (rather than a seconds-resolution start timestamp) and rechecks the persisted scope throughout monitoring; PID reuse no longer counts as the same listener. Added Linux stat-parser regression and kept the existing stale-identity fixture. Darwin scope enumeration refuses an empty snapshot that does not contain the daemon itself. The native tests and formatting still require a real Rust toolchain. Remaining 54.3 limitations are not waived.
+
+## Continuation from de6d149
+
+Added independent Windows service-mode Job guardian, account-scoped named Job with protected DACL, durable post-assignment record, membership-checked reattachment, and named-Job cleanup without PID-only termination. App mode keeps kill-on-close and no guardian. Added native named-Job independent-handle and membership regression; actual guardian executable handshake, nested Job/Windows service shutdown and abrupt daemon death require native acceptance. An interruption between suspended process creation and assignment remains fail-closed via the uncommitted record; no claim that unassigned processes can be recovered automatically. This is uncompiled/unexecuted source work. 54.3 remains partial pending Unix untagged descendant containment and legacy migration review. No CI, merge, or release requested.

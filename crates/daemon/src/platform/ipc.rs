@@ -10,6 +10,11 @@ pub fn pipe_name() -> std::io::Result<String> {
     ipc_identity::pipe_name()
 }
 
+#[cfg(windows)]
+pub(crate) fn current_user_sid() -> std::io::Result<String> {
+    ipc_identity::current_user_sid()
+}
+
 /// Check whether a daemon is already reachable on the platform IPC endpoint.
 #[cfg(windows)]
 pub async fn is_daemon_reachable(pipe_name: &str) -> bool {

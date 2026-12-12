@@ -249,3 +249,7 @@ HomeRun handles the entire runner lifecycle so you don't have to run shell scrip
 - [GitHub Docs: Adding self-hosted runners](https://docs.github.com/en/actions/hosting-your-own-runners/managing-self-hosted-runners/adding-self-hosted-runners)
 - [GitHub Actions Runner source code](https://github.com/actions/runner)
 - [HomeRun Architecture](ARCHITECTURE.md)
+
+### Windows service Job ownership
+
+New native Windows runtimes use a randomly named, current-user-SID-scoped Job with a protected DACL and kill-on-last-handle-close. Service mode launches a separate guardian from the same daemon binary. The root is assigned while suspended; only after the committed scope is saved does the guardian open the Job, confirm root membership, resume it and acknowledge readiness. The guardian keeps its handle independently of the daemon and terminates any remaining Job members when the root exits. A new daemon opens the exact persisted Job and verifies Listener membership before reattaching; cleanup terminates that Job, not arbitrary PIDs. App mode does not start a guardian. Interrupted pre-assignment records and legacy plain-UUID records are not treated as proof of cleanup. The global named Job is scoped to the current account and no other account is granted access by its DACL. This is native process containment, not protection against hostile code running as the same user. The native Windows integration and shutdown/guardian crash scenarios must be verified before release.

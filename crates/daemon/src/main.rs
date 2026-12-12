@@ -19,6 +19,9 @@ struct Cli {
     #[cfg(target_os = "macos")]
     #[arg(long)]
     uninstall_service: bool,
+    #[cfg(windows)]
+    #[arg(long, hide = true, num_args = 2, value_names = ["SCOPE", "PID"])]
+    native_job_guardian: Option<Vec<String>>,
 }
 
 #[tokio::main]
@@ -28,6 +31,12 @@ async fn main() -> Result<()> {
     #[cfg(target_os = "macos")]
     if _cli.uninstall_service {
         return homerund::platform::service::uninstall_daemon_service();
+    }
+
+    #[cfg(windows)]
+    if let Some(args) = _cli.native_job_guardian.as_ref() {
+        let pid = args[1].parse::<u32>()?;
+        return homerund::platform::process::run_native_job_guardian(&args[0], pid).await;
     }
 
     if let Some(directory) = _cli.package_smoke {

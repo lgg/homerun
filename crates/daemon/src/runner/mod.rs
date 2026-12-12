@@ -2429,7 +2429,7 @@ impl RunnerManager {
             }
 
             // Spawn the runner script (run.sh/run.cmd)
-            let mut child = start_runner(&config.work_dir)
+            let mut child = start_runner(&config.work_dir, config.mode == RunnerMode::Service)
                 .await
                 .context("Failed to start runner process")?;
 

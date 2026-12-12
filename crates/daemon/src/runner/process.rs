@@ -251,7 +251,7 @@ where F: FnMut() -> Fut,
     tokio::time::timeout(timeout, wait).await.context("Timed out waiting for native runner readiness")?
 }
 
-pub async fn start_runner(runner_dir: &Path) -> Result<OwnedChild> {
+pub async fn start_runner(runner_dir: &Path, preserve: bool) -> Result<OwnedChild> {
     ensure_native_script_clear(runner_dir)?;
     let dir_str = runner_dir.to_string_lossy().to_string();
     let mut cmd = Command::new(runner_dir.join(run_script()));
@@ -266,7 +266,7 @@ pub async fn start_runner(runner_dir: &Path) -> Result<OwnedChild> {
         cmd.env("PATH", path);
     }
 
-    spawn_owned_runtime(&mut cmd, runner_dir)
+    spawn_owned_runtime(&mut cmd, runner_dir, preserve).await
 }
 
 /// Remove stale configuration files left by a previous config script run.
@@ -353,7 +353,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let _guard = NativeScriptGuard::begin(dir.path()).unwrap();
         assert!(kill_orphaned_processes(dir.path()).await.is_err());
-        assert!(start_runner(dir.path()).await.is_err());
+        assert!(start_runner(dir.path(), false).await.is_err());
     }
 
     #[cfg(unix)]
@@ -483,7 +483,7 @@ mod tests {
     #[tokio::test]
     async fn test_start_runner_fails_without_run_script() {
         let dir = tempfile::tempdir().unwrap();
-        let result = start_runner(dir.path()).await;
+        let result = start_runner(dir.path(), false).await;
         // On Unix, spawn fails because the script doesn't exist.
         // On Windows, cmd.exe may spawn but the script won't be found.
         // Either way, the result should indicate failure.

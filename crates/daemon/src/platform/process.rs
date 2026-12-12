@@ -190,8 +190,18 @@ pub async fn find_runner_pid(runner_dir: &Path) -> Result<Option<u32>> {
     }
     #[cfg(windows)]
     {
-        let _ = scope;
-        anyhow::bail!("Native runner reattachment cannot confirm process-tree ownership on this platform; stop it and its jobs externally before retrying");
+        let job = windows_job::Job::open_committed(&scope)?
+            .context("Persisted Windows Job has no live ownership handle")?;
+        let mut listener = None;
+        for identity in identities {
+            if !identity.is_current().await? { continue; }
+            anyhow::ensure!(job.contains(identity.pid)?, "Recognised runner is outside its persisted Windows Job");
+            if identity.listener && identity.is_current().await? {
+                anyhow::ensure!(listener.is_none(), "Multiple Windows listeners in one runner scope");
+                listener = Some(identity.pid);
+            }
+        }
+        Ok(listener)
     }
 }
 
@@ -203,7 +213,7 @@ pub fn supports_live_native_reattachment() -> bool {
     #[cfg(target_os = "macos")]
     { macos_identity::signal_api().is_some() }
     #[cfg(windows)]
-    { false }
+    { true }
 }
 
 pub async fn runner_process_identity(
@@ -225,6 +235,17 @@ pub async fn runner_process_identity(
         if !identity.is_current().await? {
             return Ok(None);
         }
+    }
+    #[cfg(windows)]
+    if let Some(identity) = identity {
+        let scope = read_native_run_scope(runner_dir)?
+            .context("Missing persisted ownership for the reattached listener")?;
+        let Some(job) = windows_job::Job::open_committed(&scope)? else {
+            return Ok(None);
+        };
+        if !identity.is_current().await? { return Ok(None); }
+        anyhow::ensure!(job.contains(pid)?, "Reattached listener is outside its persisted Windows Job");
+        if !identity.is_current().await? { return Ok(None); }
     }
     Ok(identity)
 }
@@ -615,10 +636,20 @@ impl NativeRunScope {
 }
 
 fn read_native_run_scope(directory: &Path) -> Result<Option<String>> {
-    read_scope_record(&directory.join(NATIVE_RUN_SCOPE))
+    let path = directory.join(NATIVE_RUN_SCOPE);
+    #[cfg(windows)]
+    {
+        return read_scope_record_with_prefix(&path, "windows-job-v1:");
+    }
+    #[cfg(unix)]
+    read_scope_record(&path)
 }
 
 fn read_scope_record(path: &Path) -> Result<Option<String>> {
+    read_scope_record_with_prefix(path, "")
+}
+
+fn read_scope_record_with_prefix(path: &Path, prefix: &str) -> Result<Option<String>> {
     use std::io::Read;
     match std::fs::symlink_metadata(path) {
         Ok(meta) => anyhow::ensure!(meta.is_file() && !meta.file_type().is_symlink(), "Invalid native ownership record"),
@@ -627,8 +658,9 @@ fn read_scope_record(path: &Path) -> Result<Option<String>> {
     }
     let mut id = String::new();
     std::fs::File::open(path)?.take(128).read_to_string(&mut id)?;
-    let parsed = uuid::Uuid::parse_str(&id).context("Invalid native runtime ownership identifier")?;
-    anyhow::ensure!(parsed.to_string() == id, "Noncanonical native runtime ownership identifier");
+    let raw = if prefix.is_empty() { id.as_str() } else { id.strip_prefix(prefix).unwrap_or(&id) };
+    let parsed = uuid::Uuid::parse_str(raw).context("Invalid native runtime ownership identifier")?;
+    anyhow::ensure!(parsed.to_string() == raw, "Noncanonical native runtime ownership identifier");
     Ok(Some(id))
 }
 
@@ -997,8 +1029,22 @@ pub async fn kill_orphaned_processes(runner_dir: &Path) -> Result<()> {
     }
     #[cfg(windows)]
     {
-        let _ = (identities, scope);
-        anyhow::bail!("Previous native runtime cleanup is unconfirmed in {}; stop remaining runner/job processes and explicitly clear {} before retrying", runner_dir.display(), NATIVE_RUN_SCOPE);
+        let job = windows_job::Job::open_committed(&scope)?;
+        if let Some(job) = job {
+            for identity in identities {
+                if identity.is_current().await? && !job.contains(identity.pid)? {
+                    anyhow::bail!("Unverified legacy process {} remains outside the owned Job", identity.pid);
+                }
+            }
+            job.terminate().await?;
+        } else {
+            // Only a committed Job record is eligible for this path. Before
+            // assignment the record has the old plain UUID format and is
+            // deliberately not considered evidence of cleanup.
+            anyhow::ensure!(identities.is_empty(), "Recognised native processes remain without their recorded Windows Job");
+        }
+        anyhow::ensure!(discover_runner_processes(runner_dir).await?.is_empty(), "Runner processes remain in {}", runner_dir.display());
+        NativeRunScope { path: runner_dir.join(NATIVE_RUN_SCOPE), id: scope }.complete()
     }
 }
 
@@ -1030,11 +1076,13 @@ mod windows_job {
     use anyhow::{Context, Result};
     use std::{os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle}, time::Duration};
     use windows_sys::Win32::{
-        Foundation::{HANDLE, INVALID_HANDLE_VALUE, ERROR_NO_MORE_FILES},
+        Foundation::{HANDLE, INVALID_HANDLE_VALUE, ERROR_NO_MORE_FILES, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Security::{SECURITY_ATTRIBUTES, PSECURITY_DESCRIPTOR},
+        Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
         System::{
             Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32},
-            JobObjects::{AssignProcessToJobObject, CreateJobObjectW, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE},
-            Threading::{OpenProcess, OpenThread, ResumeThread, GetProcessIdOfThread, PROCESS_SET_QUOTA, PROCESS_TERMINATE, THREAD_SUSPEND_RESUME, THREAD_QUERY_LIMITED_INFORMATION, CREATE_SUSPENDED, CREATE_NEW_PROCESS_GROUP},
+            JobObjects::{AssignProcessToJobObject, CreateJobObjectW, OpenJobObjectW, IsProcessInJob, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject, JOB_OBJECT_QUERY, JOB_OBJECT_TERMINATE, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE},
+            Threading::{OpenProcess, OpenThread, ResumeThread, GetProcessIdOfThread, WaitForSingleObject, PROCESS_SET_QUOTA, PROCESS_TERMINATE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, THREAD_SUSPEND_RESUME, THREAD_QUERY_LIMITED_INFORMATION, CREATE_SUSPENDED, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW},
         },
     };
 
@@ -1047,9 +1095,43 @@ mod windows_job {
 
     pub(super) struct Job(OwnedHandle);
 
+    const COMMITTED_PREFIX: &str = "windows-job-v1:";
+
+    fn job_name(scope: &str) -> Result<Vec<u16>> {
+        let uuid = uuid::Uuid::parse_str(scope).context("Invalid Windows Job scope")?;
+        anyhow::ensure!(uuid.to_string() == scope, "Noncanonical Windows Job scope");
+        let sid = crate::platform::ipc::current_user_sid()?;
+        Ok(format!("Global\\HomeRun.Job.{sid}.{scope}").encode_utf16().chain([0]).collect())
+    }
+
+    fn create_named(scope: &str) -> Result<OwnedHandle> {
+        let name = job_name(scope)?;
+        let sid = crate::platform::ipc::current_user_sid()?;
+        let sddl: Vec<u16> = format!("D:P(A;;GA;;;{sid})").encode_utf16().chain([0]).collect();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut descriptor, std::ptr::null_mut()) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        let raw = unsafe { CreateJobObjectW(&attributes, name.as_ptr()) };
+        let error = std::io::Error::last_os_error();
+        unsafe { LocalFree(descriptor); }
+        if raw.is_null() { return Err(error.into()); }
+        let handle = owned(raw)?;
+        anyhow::ensure!(error.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32), "Windows Job name already exists");
+        Ok(handle)
+    }
+
     impl Job {
-        fn new() -> Result<Self> {
-            let handle = owned(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) })?;
+        fn new(scope: Option<&str>) -> Result<Self> {
+            let handle = match scope {
+                Some(scope) => create_named(scope)?,
+                None => owned(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) })?,
+            };
             let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             if unsafe { SetInformationJobObject(
@@ -1062,11 +1144,63 @@ mod windows_job {
             Ok(Self(handle))
         }
 
-        fn assign_and_resume(&self, pid: u32) -> Result<()> {
+        pub(super) fn open_committed(record: &str) -> Result<Option<Self>> {
+            let scope = record.strip_prefix(COMMITTED_PREFIX)
+                .context("Legacy or interrupted Windows Job assignment is unconfirmed; stop the old runner and independently confirm cleanup before clearing its record")?;
+            Self::open(scope)
+        }
+
+        fn open(scope: &str) -> Result<Option<Self>> {
+            let name = job_name(scope)?;
+            let raw = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE, 0, name.as_ptr()) };
+            if raw.is_null() {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) { return Ok(None); }
+                return Err(error).context("Cannot reopen owned Windows Job");
+            }
+            let job = Self(owned(raw)?);
+            // Reject a substituted Job without the containment contract.
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            if unsafe { QueryInformationJobObject(job.0.as_raw_handle(), JobObjectExtendedLimitInformation,
+                (&mut limits as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of_val(&limits) as u32, std::ptr::null_mut()) } == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            anyhow::ensure!(limits.BasicLimitInformation.LimitFlags == JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                "Reopened Windows Job lacks the expected containment policy");
+            Ok(Some(job))
+        }
+
+        fn contains_handle(&self, process: HANDLE) -> Result<bool> {
+            let mut member = 0;
+            if unsafe { IsProcessInJob(process, self.0.as_raw_handle(), &mut member) } == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(member != 0)
+        }
+
+        pub(super) fn contains(&self, pid: u32) -> Result<bool> {
+            let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if raw.is_null() {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) { return Ok(false); }
+                return Err(error).context("Cannot inspect Windows Job member");
+            }
+            self.contains_handle(owned(raw)?.as_raw_handle())
+        }
+
+        fn assign(&self, pid: u32) -> Result<()> {
             let process = owned(unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) })?;
             if unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), process.as_raw_handle()) } == 0 {
                 return Err(std::io::Error::last_os_error()).context("Cannot assign suspended runner to owned Job");
             }
+            Ok(())
+        }
+
+        fn resume(&self, pid: u32) -> Result<()> {
+            let process = owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) })?;
+            anyhow::ensure!(self.contains_handle(process.as_raw_handle())?, "Suspended root is not in the owned Job");
+            anyhow::ensure!(unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } == WAIT_TIMEOUT, "Suspended root has exited");
             // std/Tokio close the original primary-thread handle. Recover the
             // sole suspended thread while the process handle pins its identity.
             let snapshot = owned(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) })?;
@@ -1117,21 +1251,122 @@ mod windows_job {
         }
     }
 
-    pub(super) fn spawn(command: &mut tokio::process::Command) -> Result<super::OwnedChild> {
-        let job = Job::new()?;
-        command.creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP).kill_on_drop(true);
+    fn spawn_suspended(command: &mut tokio::process::Command, scope: Option<&str>, preserve: bool) -> Result<super::OwnedChild> {
+        let job = Job::new(scope)?;
+        command.creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP).kill_on_drop(!preserve);
         let mut child = command.spawn()?;
-        if let Err(error) = job.assign_and_resume(child.id().context("Missing suspended runner PID")?) {
-            // The root has never been permitted to launch a descendant.
+        if let Err(error) = job.assign(child.id().context("Missing suspended runner PID")?) {
             let _ = child.start_kill();
             return Err(error);
         }
         Ok(super::OwnedChild { child, job, runtime: None })
     }
+
+    pub(super) fn spawn(command: &mut tokio::process::Command) -> Result<super::OwnedChild> {
+        let mut owned = spawn_suspended(command, None, false)?;
+        if let Err(error) = owned.job.resume(owned.id().context("Missing suspended root")?) {
+            let _ = owned.start_kill();
+            return Err(error);
+        }
+        Ok(owned)
+    }
+
+    pub(super) async fn spawn_runtime(
+        command: &mut tokio::process::Command,
+        mut ownership: super::NativeRunScope,
+        preserve: bool,
+    ) -> Result<super::OwnedChild> {
+        use tokio::io::AsyncReadExt;
+        let mut owned = spawn_suspended(command, Some(&ownership.id), preserve)?;
+        let pid = owned.id().context("Missing suspended root")?;
+        let scope = ownership.id.clone();
+        let result: Result<()> = async {
+            // Publish only after assignment and before allowing the root to
+            // run. A crash before this commit remains explicitly uncertain.
+            anyhow::ensure!(super::read_native_run_scope(ownership.path.parent().context("Missing ownership parent")?)?.as_deref() == Some(scope.as_str()),
+                "Windows runtime ownership changed before assignment commit");
+            let committed = format!("{COMMITTED_PREFIX}{scope}");
+            crate::persistence::atomic_write(&ownership.path, committed.as_bytes(), Some(0o600))?;
+            ownership.id = committed;
+            if preserve {
+                let mut guardian = tokio::process::Command::new(std::env::current_exe()?)
+                    .arg("--native-job-guardian").arg(&scope).arg(pid.to_string())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(false)
+                    .spawn().context("Cannot launch independent Windows Job guardian")?;
+                let mut ready = guardian.stdout.take().context("Missing guardian handshake")?;
+                let mut reply = [0; 6];
+                tokio::time::timeout(Duration::from_secs(8), ready.read_exact(&mut reply))
+                    .await.context("Windows Job guardian did not acquire ownership")??;
+                anyhow::ensure!(&reply == b"READY\n", "Invalid Windows Job guardian handshake");
+                anyhow::ensure!(guardian.try_wait()?.is_none(), "Windows Job guardian exited during admission");
+                // Do not wait for or kill the guardian on daemon shutdown.
+            } else {
+                owned.job.resume(pid)?;
+            }
+            Ok(())
+        }.await;
+        if let Err(error) = result {
+            // Terminate the entire assigned Job, even if the guardian has
+            // acquired an independent handle. Preserve the durable record.
+            if let Err(cleanup) = owned.job.terminate().await {
+                return Err(error.context(format!("Windows Job cleanup unconfirmed: {cleanup:#}")));
+            }
+            return Err(error);
+        }
+        owned.runtime = Some(ownership);
+        Ok(owned)
+    }
+
+    pub(super) async fn guardian(scope: &str, pid: u32) -> Result<()> {
+        use std::io::Write;
+        let job = Job::open(scope)?.context("Windows Job no longer exists")?;
+        let root = owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) })?;
+        anyhow::ensure!(job.contains_handle(root.as_raw_handle())?, "Guardian root is outside the owned Job");
+        job.resume(pid)?;
+        // Once the root is resumed, loss of the daemon's pipe must not
+        // discard the last Job handle. The guardian still owns the tree.
+        let mut output = std::io::stdout().lock();
+        let _ = output.write_all(b"READY\n").and_then(|_| output.flush());
+        drop(output);
+        loop {
+            match unsafe { WaitForSingleObject(root.as_raw_handle(), 0) } {
+                WAIT_OBJECT_0 => return job.terminate().await,
+                WAIT_TIMEOUT => {},
+                _ => return Err(std::io::Error::last_os_error().into()),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn named_job_reopen_pins_only_assigned_processes() {
+        let scope = uuid::Uuid::new_v4().to_string();
+        let mut command = tokio::process::Command::new("cmd.exe");
+        command.args(["/D", "/C", "ping -n 40 127.0.0.1 >NUL"]);
+        let mut child = spawn_suspended(&mut command, Some(&scope), true).unwrap();
+        let pid = child.id().unwrap();
+        let other_handle = Job::open_committed(&format!("{COMMITTED_PREFIX}{scope}")).unwrap().unwrap();
+        assert!(other_handle.contains(pid).unwrap());
+        assert!(!other_handle.contains(std::process::id()).unwrap());
+        assert!(Job::open_committed(&scope).is_err());
+        other_handle.resume(pid).unwrap();
+        // Releasing the original Job handle is equivalent to losing the
+        // daemon's ownership; the independently opened handle remains live.
+        drop(child.job);
+        assert!(other_handle.active().unwrap() > 0);
+        other_handle.terminate().await.unwrap();
+        assert_eq!(other_handle.active().unwrap(), 0);
+        assert!(!child.child.wait().await.unwrap().success());
+    }
 }
 
-/// A child plus its platform ownership token. Never expose a bare spawned
-/// Windows child to lifecycle callers: dropping the Job kills the entire tree.
+/// A child plus its platform ownership token. The Windows Job kills its
+/// entire tree when the last handle closes (service mode has a guardian).
 pub struct OwnedChild {
     child: tokio::process::Child,
     runtime: Option<NativeRunScope>,
@@ -1167,14 +1402,28 @@ pub fn spawn_owned(command: &mut tokio::process::Command) -> Result<OwnedChild> 
     spawn_owned_scoped(command, &uuid::Uuid::new_v4().to_string())
 }
 
-pub fn spawn_owned_runtime(
+pub async fn spawn_owned_runtime(
     command: &mut tokio::process::Command,
     directory: &Path,
+    preserve: bool,
 ) -> Result<OwnedChild> {
     let ownership = NativeRunScope::begin(directory)?;
-    let mut child = spawn_owned_scoped(command, &ownership.id)?;
-    child.runtime = Some(ownership);
-    Ok(child)
+    #[cfg(windows)]
+    {
+        windows_job::spawn_runtime(command, ownership, preserve).await
+    }
+    #[cfg(unix)]
+    {
+        let _ = preserve;
+        let mut child = spawn_owned_scoped(command, &ownership.id)?;
+        child.runtime = Some(ownership);
+        Ok(child)
+    }
+}
+
+#[cfg(windows)]
+pub async fn run_native_job_guardian(scope: &str, pid: u32) -> Result<()> {
+    windows_job::guardian(scope, pid).await
 }
 
 impl OwnedChild {
@@ -1355,7 +1604,7 @@ mod tests {
         let mut command = tokio::process::Command::new("python3");
         command.arg("-c").arg("import os, sys, time\npid = os.fork()\nif pid == 0:\n os.setsid()\n with open(sys.argv[1], 'w') as f: f.write(str(os.getpid()))\n time.sleep(20)\nelse:\n while not os.path.exists(sys.argv[1]) or not os.path.getsize(sys.argv[1]): time.sleep(.01)\n os._exit(0)").arg(&marker);
         command.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        let mut child = spawn_owned_runtime(&mut command, directory.path()).unwrap();
+        let mut child = spawn_owned_runtime(&mut command, directory.path(), false).await.unwrap();
         let scope = read_native_run_scope(directory.path()).unwrap().unwrap();
         let stop = tokio::sync::Notify::new();
         let result = tokio::time::timeout(std::time::Duration::from_secs(15), child.supervise(&stop, "fixture")).await;
@@ -1377,7 +1626,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut command = tokio::process::Command::new("sleep");
         command.arg("20");
-        let mut child = spawn_owned_runtime(&mut command, directory.path()).unwrap();
+        let mut child = spawn_owned_runtime(&mut command, directory.path(), false).await.unwrap();
         let pid = child.id().unwrap();
         let scope = read_native_run_scope(directory.path()).unwrap().unwrap();
         // Wait until exec has made the inherited marker visible.
