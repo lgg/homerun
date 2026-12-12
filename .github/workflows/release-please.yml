@@ -10,9 +10,7 @@ on:
       - .release-please-manifest.json
 
 permissions:
-  actions: write
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: release-please-${{ github.ref }}
@@ -20,6 +18,10 @@ concurrency:
 
 jobs:
   release-please:
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
     if: >-
       github.repository == 'lgg/homerun' && github.ref == 'refs/heads/master' &&
       (github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'release: publish '))
