@@ -529,7 +529,8 @@ async fn pull_image(docker: &Docker, image: &str) -> Result<()> {
 
     let options = CreateImageOptionsBuilder::new().from_image(image).build();
     let mut stream = docker.create_image(Some(options), None, None);
-    while let Some(next) = tokio::time::timeout(Duration::from_secs(300), stream.next()).await.context("Docker image pull stopped producing progress")? {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    while let Some(next) = tokio::time::timeout_at(deadline, stream.next()).await.context("Docker image pull deadline exceeded")? {
         next.with_context(|| {
             format!("Failed to pull image '{image}'. For private registries, authenticate using Docker CLI and pre-pull the image on the engine used by HomeRun")
         })?;
@@ -824,6 +825,60 @@ mod tests {
         let docker = broken_docker_client();
         let result = stop_container(&docker, "nonexistent-container", Duration::from_secs(1)).await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn pull_image_uses_local_image_or_confirms_pull_and_reports_private_registry() {
+        use axum::{body::Body, http::{Request, StatusCode}, response::IntoResponse, Router};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+        // An isolated HTTP engine fixture, not the user's real Docker socket.
+        for mode in 0..3 {
+            let inspections = Arc::new(AtomicUsize::new(0));
+            let pulls = Arc::new(AtomicUsize::new(0));
+            let inspect = inspections.clone();
+            let pull = pulls.clone();
+            let app = Router::new().fallback(move |request: Request<Body>| {
+                let inspect = inspect.clone();
+                let pull = pull.clone();
+                async move {
+                    let path = request.uri().path();
+                    if path.ends_with("/json") && path.contains("/images/") {
+                        let count = inspect.fetch_add(1, Ordering::SeqCst);
+                        if mode == 0 || (mode == 1 && count > 0) {
+                            return (StatusCode::OK, [("content-type", "application/json")], r#"{"Id":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","Os":"linux","Architecture":"amd64"}"#).into_response();
+                        }
+                        return (StatusCode::NOT_FOUND, [("content-type", "application/json")], r#"{"message":"missing image"}"#).into_response();
+                    }
+                    if path.ends_with("/images/create") {
+                        pull.fetch_add(1, Ordering::SeqCst);
+                        if mode == 2 {
+                            return (StatusCode::UNAUTHORIZED, [("content-type", "application/json")], r#"{"message":"authentication required"}"#).into_response();
+                        }
+                        return (StatusCode::OK, [("content-type", "application/json")], "{\"status\":\"Downloaded\"}\n").into_response();
+                    }
+                    (StatusCode::NOT_FOUND, "unexpected fixture request").into_response()
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let docker = Docker::connect_with_http(&format!("http://{address}"), 5, bollard::API_DEFAULT_VERSION).unwrap();
+            let result = pull_image(&docker, "fixture:latest").await;
+            server.abort();
+            match mode {
+                0 => {
+                    result.unwrap();
+                    assert_eq!(pulls.load(Ordering::SeqCst), 0);
+                }
+                1 => {
+                    result.unwrap();
+                    assert_eq!(pulls.load(Ordering::SeqCst), 1);
+                    assert_eq!(inspections.load(Ordering::SeqCst), 2);
+                }
+                _ => assert!(format!("{:#}", result.unwrap_err()).contains("pre-pull")),
+            }
+        }
     }
 
     #[test]
