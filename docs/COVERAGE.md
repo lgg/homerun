@@ -1,0 +1,5 @@
+# Coverage policy
+
+Linux quality executes existing Rust workspace and Tauri test suites with coverage instrumentation; the other platforms retain native test runs. Frontend coverage includes shipped TS/TSX. Separate LCOV measurements and an exact-count baseline candidate are uploaded. Do not compare a combined average across suites.
+
+The first successful authorized final CI measures real counts. Review its baseline-candidate.json, then commit it as scripts/ci/coverage-baseline.json. Until then the gate explicitly warns that floors are not established. The checker rejects missing/invalid LCOV records and enforces each previously measured line/function/branch ratio independently using exact fractions. A disappeared previously measured metric fails. Baseline changes require explicit review; do not lower floors to hide regressions. Use --require-baseline for strict validation after bootstrap. The manual Coverage workflow provides the same report; it is not required as an extra run during remediation.

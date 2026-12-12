@@ -43,9 +43,12 @@ jobs:
           sed -i "s|^SF:$GITHUB_WORKSPACE/|SF:|" ci-output/rust-lcov.info
           sed -i "s|^SF:$GITHUB_WORKSPACE/|SF:|" ci-output/tauri-lcov.info
           cat ci-output/rust-lcov.info ci-output/tauri-lcov.info ci-output/react-lcov.info > ci-output/lcov.info
+          python3 scripts/ci/coverage-gate.py --workspace ci-output/rust-lcov.info --tauri ci-output/tauri-lcov.info --frontend ci-output/react-lcov.info --baseline scripts/ci/coverage-baseline.json --candidate ci-output/baseline-candidate.json | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: quality-coverage
-          path: ci-output/*lcov.info
+          path: |
+            ci-output/*lcov.info
+            ci-output/baseline-candidate.json
           if-no-files-found: error
           retention-days: 1
