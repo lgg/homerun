@@ -189,7 +189,12 @@ pub fn run() {
                 use tokio_tungstenite::tungstenite::Message;
 
                 loop {
-                    if let Ok(mut events) = client.connect_events().await {
+                    let connection = tokio::time::timeout(
+                        std::time::Duration::from_secs(8),
+                        client.connect_events(),
+                    )
+                    .await;
+                    if let Ok(Ok(mut events)) = connection {
                         while let Some(message) = events.next().await {
                             match message {
                                 Ok(Message::Text(text)) => {

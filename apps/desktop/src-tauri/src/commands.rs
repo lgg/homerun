@@ -37,7 +37,7 @@ pub(crate) async fn do_start_daemon(
     client: crate::client::DaemonClient,
 ) -> Result<bool, String> {
     use std::time::Duration;
-    use tauri_plugin_shell::ShellExt;
+    use tauri_plugin_shell::{process::CommandEvent, ShellExt};
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     if !matches!(tokio::time::timeout_at(deadline, client.may_start_daemon()).await, Ok(true)) {
@@ -52,16 +52,36 @@ pub(crate) async fn do_start_daemon(
         .sidecar("homerund")
         .map_err(|e| format!("Failed to find sidecar: {e}"))?;
 
-    let (_rx, _child) = sidecar
+    let (mut events, _child) = sidecar
         .spawn()
         .map_err(|e| format!("Failed to spawn daemon: {e}"))?;
 
+    // Keep draining sidecar events for its lifetime without buffering
+    // output or retaining raw lines that may contain sensitive details.
+    let (exit_tx, mut exit_rx) = tokio::sync::watch::channel(None::<String>);
+    tauri::async_runtime::spawn(async move {
+        while let Some(event) = events.recv().await {
+            if let CommandEvent::Terminated(payload) = event {
+                exit_tx.send_replace(Some(format!(
+                    "Daemon exited before startup confirmation (code {:?}, signal {:?})",
+                    payload.code, payload.signal
+                )));
+                return;
+            }
+        }
+        exit_tx.send_replace(Some("Daemon event channel closed; startup unconfirmed".into()));
+    });
+
     loop {
+        let probe_deadline = deadline.min(tokio::time::Instant::now() + Duration::from_millis(500));
         if matches!(
-            tokio::time::timeout_at(deadline, client.health()).await,
+            tokio::time::timeout_at(probe_deadline, client.health()).await,
             Ok(Ok(_))
         ) {
             return Ok(true);
+        }
+        if let Some(message) = exit_rx.borrow_and_update().clone() {
+            return Err(message);
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(

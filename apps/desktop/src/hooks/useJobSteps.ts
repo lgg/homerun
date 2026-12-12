@@ -17,7 +17,9 @@ interface UseJobStepsResult {
 export function useJobSteps(runnerId: string | undefined, isBusy: boolean): UseJobStepsResult {
   const [stepSnapshot, setStepSnapshot] = useState<{ runnerId: string; data: StepsResponse } | null>(null);
   const stepsResponse =
-    isBusy && stepSnapshot?.runnerId === runnerId ? stepSnapshot.data : null;
+    isBusy && stepSnapshot !== null && stepSnapshot.runnerId === runnerId
+      ? stepSnapshot.data
+      : null;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [logError, setLogError] = useState<string | null>(null);

@@ -19,6 +19,8 @@ export function useScan() {
   const terminalScanIds = useRef(new Set<string>());
   const earlyTerminalEvents = useRef(new Map<string, ScanProgressEvent>());
   const launchPending = useRef(false);
+  const finishing = useRef(false);
+  const resultsGeneration = useRef(0);
   const scanningRef = useRef(false);
   const cancelRequested = useRef(false);
   const progressUnlisten = useRef<(() => void) | null>(null);
@@ -42,6 +44,7 @@ export function useScan() {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      resultsGeneration.current += 1;
       launchPending.current = false;
       scanningRef.current = false;
       earlyTerminalEvents.current.clear();
@@ -50,20 +53,23 @@ export function useScan() {
   }, [releaseProgressListener]);
 
   const refreshResults = useCallback(async () => {
+    const generation = ++resultsGeneration.current;
     const results = await api.getScanResults();
-    if (results && mounted.current) {
-      setDiscoveredRepos(results.merged_results);
-      setLastScanAt(results.last_scan_at);
+    if (mounted.current && generation === resultsGeneration.current) {
+      setDiscoveredRepos(results?.merged_results ?? []);
+      setLastScanAt(results?.last_scan_at ?? null);
     }
   }, []);
 
   const finishIfIdle = useCallback(async () => {
-    if (launchPending.current || activeScanIds.current.size > 0) return;
+    if (launchPending.current || activeScanIds.current.size > 0 || finishing.current) return;
+    finishing.current = true;
     try {
       await refreshResults();
     } catch (error) {
       if (mounted.current) setScanError((current) => current ?? String(error));
     } finally {
+      finishing.current = false;
       scanningRef.current = false;
       cancelRequested.current = false;
       expectedScanIds.current.clear();
@@ -89,8 +95,20 @@ export function useScan() {
         const data: ScanProgressEvent = JSON.parse(event.payload);
         if (!scanningRef.current) return;
 
+        // Events can belong to another window or a previous scan. Before
+        // the start command returns, retain terminal results only; never
+        // expose progress/errors or cancel IDs not yet proven to be ours.
+        if (launchPending.current) {
+          if (data.type === "done" || data.type === "cancelled" || data.type === "failed") {
+            if (!earlyTerminalEvents.current.has(data.scan_id)) {
+              earlyTerminalEvents.current.set(data.scan_id, data);
+            }
+          }
+          return;
+        }
+        if (!expectedScanIds.current.has(data.scan_id)) return;
+
         if (data.type === "started") {
-          if (!launchPending.current && !expectedScanIds.current.has(data.scan_id)) return;
           if (terminalScanIds.current.has(data.scan_id)) return;
           activeScanIds.current.add(data.scan_id);
           if (mounted.current) {
@@ -99,19 +117,7 @@ export function useScan() {
           return;
         }
 
-        if (!activeScanIds.current.has(data.scan_id)) {
-          const isTerminal =
-            data.type === "done" || data.type === "cancelled" || data.type === "failed";
-          if (launchPending.current && isTerminal) {
-            // The Tauri command spawns the SSE task before returning its IDs. A
-            // connection failure can therefore arrive without a preceding
-            // `started` event. Retain it until the returned ID set confirms it
-            // belongs to this launch rather than an older scan.
-            terminalScanIds.current.add(data.scan_id);
-            earlyTerminalEvents.current.set(data.scan_id, data);
-          }
-          return;
-        }
+        if (!activeScanIds.current.has(data.scan_id)) return;
 
         switch (data.type) {
           case "checking":
@@ -195,6 +201,9 @@ export function useScan() {
 
         const returnedIds = new Set(scanIds);
         expectedScanIds.current = returnedIds;
+        for (const id of returnedIds) {
+          if (earlyTerminalEvents.current.has(id)) terminalScanIds.current.add(id);
+        }
         activeScanIds.current = new Set(
           scanIds.filter((scanId) => !terminalScanIds.current.has(scanId)),
         );
@@ -209,7 +218,15 @@ export function useScan() {
 
         if (cancelRequested.current) {
           setProgressText("Cancelling scan...");
-          await Promise.allSettled(scanIds.map((scanId) => api.cancelScan(scanId)));
+          const results = await Promise.allSettled(
+            [...activeScanIds.current].map((scanId) => api.cancelScan(scanId)),
+          );
+          const failures = results.filter((result) => result.status === "rejected");
+          if (failures.length > 0 && mounted.current) {
+            setScanError((current) =>
+              [current, `Failed to cancel ${failures.length} scan operation(s).`].filter(Boolean).join("\n"),
+            );
+          }
         }
         await finishIfIdle();
       } catch (error) {
@@ -244,6 +261,7 @@ export function useScan() {
   }, []);
 
   const clearResults = useCallback(() => {
+    resultsGeneration.current += 1;
     setDiscoveredRepos([]);
     setLastScanAt(null);
     setScanError(null);

@@ -211,6 +211,33 @@ describe("useScan", () => {
     expect(result.current.scanning).toBe(false);
   });
 
+  it("does not report or cancel an unconfirmed scan from another window", async () => {
+    let finish!: (ids: string[]) => void;
+    mockedApi.startScan.mockReturnValueOnce(new Promise<string[]>((resolve) => { finish = resolve; }));
+    const { result } = renderHook(() => useScan());
+    let run!: Promise<void>;
+    await act(async () => {
+      run = result.current.runScan({ workspacePath: "/workspace", authenticated: true });
+      await Promise.resolve();
+    });
+    act(() => {
+      emitProgress({ type: "started", scan_id: "foreign", scan_type: "remote", total: 1 });
+      emitProgress({ type: "failed", scan_id: "foreign", scan_type: "remote", message: "foreign failure" });
+      emitProgress({ type: "started", scan_id: "foreign-2", scan_type: "local", total: 1 });
+    });
+    await act(async () => result.current.cancelScan());
+    expect(mockedApi.cancelScan).not.toHaveBeenCalled();
+    await act(async () => { finish(["ours"]); await run; });
+    expect(mockedApi.cancelScan).toHaveBeenCalledWith("ours");
+    expect(mockedApi.cancelScan).not.toHaveBeenCalledWith("foreign-2");
+    expect(result.current.scanError).toBeNull();
+    await act(async () => {
+      emitProgress({ type: "cancelled", scan_id: "ours", scan_type: "local" });
+      await Promise.resolve();
+    });
+    expect(result.current.scanning).toBe(false);
+  });
+
   it("does not re-add a scan that finished before startScan returned", async () => {
     let resolveStart: ((ids: string[]) => void) | undefined;
     mockedApi.startScan.mockReturnValue(
