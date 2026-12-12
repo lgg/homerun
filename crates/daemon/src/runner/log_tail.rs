@@ -38,7 +38,7 @@ async fn boundary(file: &mut tokio::fs::File, offset: u64) -> std::io::Result<Ve
 
 /// Each poll reads a bounded chunk. Oversized records are discarded through
 /// their newline, never exposed as a synthetic complete job event.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct TailCursor {
     pub offset: u64,
     dropping_line: bool,
@@ -56,13 +56,21 @@ impl TailCursor {
 }
 
 pub(super) async fn read_appended(path: &Path, cursor: &mut TailCursor) -> std::io::Result<String> {
-    read_inner(path, cursor, false).await
+    read_transaction(path, cursor, false).await
 }
 
 /// A worker log is pinned to one job. Unlike a general diagnostic tail,
 /// replacing/truncating it invalidates that binding instead of replaying it.
 pub(super) async fn read_appended_pinned(path: &Path, cursor: &mut TailCursor) -> std::io::Result<String> {
-    read_inner(path, cursor, true).await
+    read_transaction(path, cursor, true).await
+}
+
+// Failed or cancelled reads must not consume unreported records.
+async fn read_transaction(path: &Path, cursor: &mut TailCursor, pinned: bool) -> std::io::Result<String> {
+    let mut next = cursor.clone();
+    let result = read_inner(path, &mut next, pinned).await?;
+    *cursor = next;
+    Ok(result)
 }
 
 async fn read_inner(path: &Path, cursor: &mut TailCursor, pinned: bool) -> std::io::Result<String> {
@@ -182,7 +190,10 @@ mod tests {
         tokio::fs::rename(&path, dir.path().join("old.log")).await.unwrap();
         tokio::fs::write(&path, "replacement record\n").await.unwrap();
         assert_eq!(read_appended(&path, &mut cursor).await.unwrap(), "replacement record\n");
+        let previous = pinned.clone();
         assert_eq!(read_appended_pinned(&path, &mut pinned).await.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(pinned.offset, previous.offset);
+        assert_eq!(pinned.anchor, previous.anchor);
         tokio::fs::write(&path, "rewritten longer than before\n").await.unwrap();
         assert_eq!(read_appended(&path, &mut cursor).await.unwrap(), "rewritten longer than before\n");
     }

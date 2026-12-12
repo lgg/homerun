@@ -64,6 +64,7 @@ jobs:
         if: ${{ steps.release.outputs.release_created != 'true' }}
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       # Self-heal both the release object itself and its downstream pipelines.
       # Matching downstream runs by the release commit SHA works whether a run
