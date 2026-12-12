@@ -3,7 +3,7 @@ use std::io;
 use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
 use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
 
 struct Token(HANDLE);
 impl Drop for Token {
@@ -13,8 +13,12 @@ impl Drop for Token {
 }
 
 pub(super) fn current_user_sid() -> io::Result<String> {
+    process_sid(unsafe { GetCurrentProcess() })
+}
+
+fn process_sid(process: HANDLE) -> io::Result<String> {
     let mut handle = std::ptr::null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle) } == 0 {
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut handle) } == 0 {
         return Err(io::Error::last_os_error());
     }
     let token = Token(handle);
@@ -66,4 +70,34 @@ fn endpoint_is_stable_and_account_scoped() {
     let name = pipe_name().unwrap();
     assert!(name.ends_with(&sid));
     assert_eq!(name, pipe_name().unwrap());
+}
+
+pub(super) fn open_verified_pipe(name: &str) -> io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+
+    // SECURITY_IDENTIFICATION: allow identification, never impersonation.
+    // Tokio adds SECURITY_SQOS_PRESENT when setting the QoS flags.
+    let client = tokio::net::windows::named_pipe::ClientOptions::new()
+        .security_qos_flags(0x0001_0000)
+        .open(name)?;
+    let handle = client.as_raw_handle() as HANDLE;
+    let mut pid = 0u32;
+    if unsafe { GetNamedPipeServerProcessId(handle, &mut pid) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Cannot verify daemon pipe owner"));
+    }
+    let process = Token(process);
+    let server_sid = process_sid(process.0)?;
+    let mut confirmed_pid = 0u32;
+    if unsafe { GetNamedPipeServerProcessId(handle, &mut confirmed_pid) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if confirmed_pid != pid || server_sid != current_user_sid()? {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Daemon pipe belongs to another account"));
+    }
+    Ok(client)
 }

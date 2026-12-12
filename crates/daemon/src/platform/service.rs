@@ -93,7 +93,7 @@ mod macos {
         use std::os::unix::fs::OpenOptionsExt;
         let path = plist_path()?.with_extension("lock");
         std::fs::create_dir_all(path.parent().context("Missing LaunchAgent directory")?)?;
-        let file = std::fs::OpenOptions::new().read(true).write(true).create(true)
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
             .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path)?;
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(std::io::Error::last_os_error()).context("Another LaunchAgent operation is in progress");

@@ -342,7 +342,7 @@ impl tower::Service<hyper::Uri> for NamedPipeConnector {
     fn call(&mut self, _uri: hyper::Uri) -> Self::Future {
         let pipe_name = self.pipe_name.clone();
         Box::pin(async move {
-            let client = tokio::net::windows::named_pipe::ClientOptions::new().open(&pipe_name)?;
+            let client = ipc_identity::open_verified_pipe(&pipe_name)?;
             Ok(hyper_util::rt::TokioIo::new(client))
         })
     }
@@ -436,7 +436,7 @@ impl DaemonClient {
         }
         #[cfg(windows)]
         {
-            match tokio::net::windows::named_pipe::ClientOptions::new().open(&self.pipe_name) {
+            match ipc_identity::open_verified_pipe(&self.pipe_name) {
                 Ok(_) => true,
                 Err(error) => !ipc_probe::windows_pipe_absent(&error),
             }
@@ -860,7 +860,7 @@ impl DaemonClient {
         &self,
     ) -> Result<SplitStream<WebSocketStream<tokio::net::windows::named_pipe::NamedPipeClient>>>
     {
-        let client = tokio::net::windows::named_pipe::ClientOptions::new().open(&self.pipe_name)?;
+        let client = ipc_identity::open_verified_pipe(&self.pipe_name)?;
         let uri = "ws://localhost/events";
         let (ws_stream, _response) = tokio_tungstenite::client_async(uri, client).await?;
         let (_write, read) = ws_stream.split();

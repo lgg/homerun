@@ -19,7 +19,7 @@ pub(super) async fn may_start(socket: &std::path::Path) -> bool {
 
 #[cfg(windows)]
 pub(super) async fn may_start(pipe: &str) -> bool {
-    match tokio::net::windows::named_pipe::ClientOptions::new().open(pipe) {
+    match super::ipc_identity::open_verified_pipe(pipe) {
         Ok(_) => false,
         Err(error) => windows_pipe_absent(&error),
     }

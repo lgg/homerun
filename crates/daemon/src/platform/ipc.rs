@@ -13,7 +13,7 @@ pub fn pipe_name() -> std::io::Result<String> {
 /// Check whether a daemon is already reachable on the platform IPC endpoint.
 #[cfg(windows)]
 pub async fn is_daemon_reachable(pipe_name: &str) -> bool {
-    match tokio::net::windows::named_pipe::ClientOptions::new().open(pipe_name) {
+    match ipc_identity::open_verified_pipe(pipe_name) {
         Ok(_) => true,
         Err(error) => !matches!(error.raw_os_error(), Some(2 | 3)),
     }
@@ -154,13 +154,13 @@ mod tests {
     async fn same_account_reconnects_and_second_owner_is_rejected() {
         use axum::serve::Listener;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::windows::named_pipe::ClientOptions;
+        
         let name = format!(r"{}-test-{}", super::pipe_name().unwrap(), uuid::Uuid::new_v4());
         let mut listener = super::named_pipe::NamedPipeListener::bind(&name).unwrap();
         assert!(super::named_pipe::NamedPipeListener::bind(&name).is_err());
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             for _ in 0..2 {
-                let mut client = ClientOptions::new().open(&name).unwrap();
+                let mut client = super::ipc_identity::open_verified_pipe(&name).unwrap();
                 let (mut server, address) = listener.accept().await;
                 assert_eq!(address, name);
                 client.write_all(b"ping").await.unwrap();
