@@ -555,10 +555,12 @@ impl RunnerManager {
             if config.mode == RunnerMode::Service {
                 match find_runner_pid(&config.work_dir).await? {
                     Some(pid) if was_running => return Ok((RunnerState::Online, Some(pid))),
-                    Some(_) => kill_orphaned_processes(&config.work_dir).await?,
-                    None => {}
+                    Some(_) | None => kill_orphaned_processes(&config.work_dir).await?,
                 }
-            } else if was_running || may_have_process {
+            } else {
+                // A durable native scope can survive even if the last state
+                // snapshot was Offline (crash between spawn and persistence).
+                let _ = may_have_process;
                 kill_orphaned_processes(&config.work_dir).await?;
             }
             Ok((RunnerState::Offline, None))
@@ -799,12 +801,12 @@ impl RunnerManager {
             };
             while let Some(identity) = identity {
                 if stopping {
-                    match crate::platform::process::stop_orphan(identity).await {
-                        Ok(()) => break,
-                        Err(error) => {
-                            tracing::warn!(runner_id = %rid, %error, "Orphan termination unconfirmed")
-                        }
+                    // The recorded scope, not the reattached root PID, is
+                    // the authority for termination.
+                    if work_dir.is_some() {
+                        break;
                     }
+                    tracing::warn!(runner_id = %rid, "Orphan work directory unavailable; refusing termination");
                 } else {
                     match identity.is_current().await {
                         Ok(false) => break,

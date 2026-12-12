@@ -6,7 +6,7 @@ use std::process::Stdio;
 use tokio::process::Command;
 
 use crate::platform::process::{
-    config_script, ensure_native_script_clear, run_script, spawn_owned, OwnedChild,
+    config_script, ensure_native_script_clear, run_script, spawn_owned, spawn_owned_runtime, OwnedChild,
     NATIVE_SCRIPT_PENDING,
 };
 use crate::platform::shell::SHELL_PATH;
@@ -251,7 +251,7 @@ pub async fn start_runner(runner_dir: &Path) -> Result<OwnedChild> {
         cmd.env("PATH", path);
     }
 
-    spawn_owned(&mut cmd)
+    spawn_owned_runtime(&mut cmd, runner_dir)
 }
 
 /// Remove stale configuration files left by a previous config script run.

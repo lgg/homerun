@@ -136,6 +136,14 @@ When a runner is removed:
 2. GitHub removes the runner from its registry and deletes the associated public key
 3. Local credentials are cleaned up
 
+### Native process ownership and interrupted operations
+
+New native launches reserve a unique runtime ownership record (`.homerun-native-run-scope`) before spawning. On Linux, descendants that retain the inherited per-launch marker can be found even if they create another process group or session. Cleanup pins matched processes with pidfds rather than signalling reused numeric PIDs. A Linux service runner can be reattached only when its recognised processes match that record. Older runners without a matching ownership record are not automatically killed by executable name or PID. On Windows and macOS, a previously interrupted runtime without a live ownership handle requires independent cleanup confirmation before starting again; the application does not claim that a discovered PID proves complete tree ownership.
+
+If startup reports unconfirmed native runtime or script cleanup, stop the previous runner and all its job processes externally, verify that none remain, then remove the indicated ownership file in that runner's work directory. The script marker is `.homerun-native-script-pending`; the runtime marker is `.homerun-native-run-scope`. Do not remove either marker while a runner or configuration operation is still active. Existing configuration and credentials are not deleted by this procedure.
+
+Native process supervision is not a sandbox: a process that deliberately clears its inherited marker, changes credentials, or launches work through another service can evade environment-based discovery. macOS does not provide Linux pidfds, and cleanup of a separate group without safe ownership remains unconfirmed rather than signalling arbitrary processes. Use isolated containers or VMs for jobs that require stronger containment. Windows owned jobs use a kill-on-close Job Object for new processes; this does not establish ownership of legacy processes.
+
 ## Permissions and Access
 
 ### Who Can Register Runners

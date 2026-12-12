@@ -144,10 +144,26 @@ pub async fn find_runner_pids(dir_str: &str) -> Result<Vec<u32>> {
 }
 
 pub async fn find_runner_pid(runner_dir: &Path) -> Result<Option<u32>> {
-    Ok(discover_runner_processes(runner_dir)
-        .await?
-        .first()
-        .map(|identity| identity.pid))
+    let identities = discover_runner_processes(runner_dir).await?;
+    if identities.is_empty() {
+        return Ok(None);
+    }
+    let scope = read_native_run_scope(runner_dir)?
+        .context("Legacy native runner has no confirmed ownership record; stop it and its jobs externally before retrying")?;
+    #[cfg(target_os = "linux")]
+    {
+        for identity in &identities {
+            if !linux_scope_member(identity.pid, &scope)? {
+                anyhow::bail!("Cannot verify native runner ownership for PID {}", identity.pid);
+            }
+        }
+        Ok(identities.first().map(|identity| identity.pid))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = scope;
+        anyhow::bail!("Native runner reattachment cannot confirm process-tree ownership on this platform; stop it and its jobs externally before retrying");
+    }
 }
 
 pub async fn runner_process_identity(
@@ -238,49 +254,6 @@ pub async fn process_is_alive(pid: u32) -> Result<bool> {
         WAIT_TIMEOUT => Ok(true),
         _ => Err(error.into()),
     }
-}
-
-#[cfg(unix)]
-pub fn signal_process_group(pid: u32, signal: i32) -> Result<()> {
-    let pid = i32::try_from(pid).context("Invalid process ID")?;
-    if pid <= 0 {
-        anyhow::bail!("Invalid process ID");
-    }
-    if unsafe { libc::kill(-pid, signal) } == 0 {
-        return Ok(());
-    }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() != Some(libc::ESRCH) {
-        return Err(error.into());
-    }
-    if unsafe { libc::kill(pid, signal) } == 0 {
-        return Ok(());
-    }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::ESRCH) {
-        Ok(())
-    } else {
-        Err(error.into())
-    }
-}
-
-#[cfg(windows)]
-pub async fn terminate_process_tree(pid: u32) -> Result<()> {
-    let status = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        tokio::process::Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
-            .kill_on_drop(true)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status(),
-    )
-    .await
-    .context("Timed out terminating process tree")??;
-    if !status.success() && process_is_alive(pid).await? {
-        anyhow::bail!("taskkill failed: {status}");
-    }
-    Ok(())
 }
 
 // Keep the Linux group leader unreaped until its owned process group is
@@ -486,36 +459,6 @@ pub async fn supervise_owned_unix_group(
     }
 }
 
-pub async fn stop_orphan(identity: ProcessIdentity) -> Result<()> {
-    let pid = identity.pid;
-    if !identity.is_current().await? {
-        return Ok(());
-    }
-    #[cfg(unix)]
-    {
-        signal_process_group(pid, libc::SIGTERM)?;
-        for _ in 0..10 {
-            if !identity.is_current().await? {
-                return Ok(());
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        }
-        if identity.is_current().await? {
-            signal_process_group(pid, libc::SIGKILL)?;
-        }
-    }
-    #[cfg(windows)]
-    terminate_process_tree(pid).await?;
-
-    for _ in 0..10 {
-        if !identity.is_current().await? {
-            return Ok(());
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    }
-    anyhow::bail!("Process {pid} is still running after termination")
-}
-
 pub const NATIVE_SCRIPT_PENDING: &str = ".homerun-native-script-pending";
 
 /// A failed script can leave descendants whose executables do not match the runner.
@@ -531,15 +474,203 @@ pub fn ensure_native_script_clear(runner_dir: &Path) -> Result<()> {
     }
 }
 
+const NATIVE_RUN_SCOPE: &str = ".homerun-native-run-scope";
+#[cfg(unix)]
+const PROCESS_SCOPE_ENV: &str = "HOMERUN_PROCESS_SCOPE";
+
+/// A durable per-launch record is created before spawning, not after a PID
+/// has already become visible. It is not a security boundary against a job
+/// running under the same account.
+struct NativeRunScope {
+    path: std::path::PathBuf,
+    id: String,
+}
+
+impl NativeRunScope {
+    fn begin(directory: &Path) -> Result<Self> {
+        use std::io::Write;
+        ensure_native_script_clear(directory)?;
+        let path = directory.join(NATIVE_RUN_SCOPE);
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .context("Previous native runtime ownership is unresolved")?;
+        file.write_all(id.as_bytes())?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        std::fs::File::open(directory)?.sync_all()?;
+        Ok(Self { path, id })
+    }
+
+    fn complete(&self) -> Result<()> {
+        let directory = self.path.parent().context("Missing native ownership directory")?;
+        let current = read_native_run_scope(directory)?;
+        match current.as_deref() {
+            Some(id) if id == self.id => std::fs::remove_file(&self.path)?,
+            None => {},
+            _ => anyhow::bail!("Native runtime ownership changed during cleanup"),
+        }
+        #[cfg(unix)]
+        std::fs::File::open(directory)?.sync_all()?;
+        Ok(())
+    }
+}
+
+fn read_native_run_scope(directory: &Path) -> Result<Option<String>> {
+    use std::io::Read;
+    let path = directory.join(NATIVE_RUN_SCOPE);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => anyhow::ensure!(meta.is_file() && !meta.file_type().is_symlink(), "Invalid native runtime ownership record"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let mut id = String::new();
+    std::fs::File::open(path)?.take(128).read_to_string(&mut id)?;
+    let parsed = uuid::Uuid::parse_str(&id).context("Invalid native runtime ownership identifier")?;
+    anyhow::ensure!(parsed.to_string() == id, "Noncanonical native runtime ownership identifier");
+    Ok(Some(id))
+}
+
+#[cfg(target_os = "linux")]
+fn environment_contains_scope(bytes: &[u8], id: &str) -> bool {
+    let expected = format!("{PROCESS_SCOPE_ENV}={id}");
+    bytes.split(|byte| *byte == 0).any(|entry| entry == expected.as_bytes())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_scope_member(pid: u32, id: &str) -> Result<bool> {
+    use std::io::Read;
+    if pid == 0 || pid == std::process::id() {
+        return Ok(false);
+    }
+    let path = format!("/proc/{pid}/environ");
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        // Unrelated processes may be inaccessible. An inaccessible recognised
+        // runner is rejected separately; no signal is sent without a match.
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied)
+            || error.raw_os_error() == Some(libc::ESRCH) => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = Vec::new();
+    match file.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes) {
+        Ok(_) => {},
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied)
+            || error.raw_os_error() == Some(libc::ESRCH) => return Ok(false),
+        Err(error) => return Err(error.into()),
+    }
+    // Never use a partial environment as a positive match.
+    if bytes.len() > 4 * 1024 * 1024 {
+        return Ok(false);
+    }
+    Ok(environment_contains_scope(&bytes, id))
+}
+
+#[cfg(target_os = "linux")]
+fn signal_linux_scope(id: &str, signal: i32) -> Result<bool> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let mut found = false;
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if !linux_scope_member(pid, id)? {
+            continue;
+        }
+        let pid = i32::try_from(pid)?;
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                continue;
+            }
+            return Err(error).context("Cannot pin native scope member");
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+        if !linux_scope_member(pid as u32, id)? {
+            continue;
+        }
+        // The pidfd still refers to the original process if the numeric PID
+        // subsequently exits or is reused.
+        if unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, std::ptr::null::<libc::siginfo_t>(), 0) } < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                continue;
+            }
+            return Err(error).context("Cannot terminate native scope member");
+        }
+        found = true;
+    }
+    Ok(found)
+}
+
+#[cfg(target_os = "linux")]
+async fn cleanup_linux_scope(id: &str) -> Result<()> {
+    use std::time::Duration;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut empty = 0;
+    loop {
+        let scope = id.to_owned();
+        let found = tokio::task::spawn_blocking(move || signal_linux_scope(&scope, libc::SIGKILL))
+            .await
+            .context("Native scope inspection failed")??;
+        empty = if found { 0 } else { empty + 1 };
+        if empty == 2 {
+            return Ok(());
+        }
+        anyhow::ensure!(tokio::time::Instant::now() < deadline, "Native scope cleanup remains unconfirmed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn check_macos_scope(id: &str) -> Result<()> {
+    let id = id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        use sysinfo::{ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
+        let expected = format!("{PROCESS_SCOPE_ENV}={id}");
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_environ(UpdateKind::Always),
+        );
+        anyhow::ensure!(
+            !system.processes().values().any(|process| process.status() != ProcessStatus::Zombie
+                && process.environ().iter().any(|entry| entry == std::ffi::OsStr::new(&expected))),
+            "Native scope has a live process outside the supervised macOS group; cleanup requires confirmation"
+        );
+        Ok(())
+    }).await.context("Native macOS scope inspection failed")?
+}
+
 pub async fn kill_orphaned_processes(runner_dir: &Path) -> Result<()> {
     ensure_native_script_clear(runner_dir)?;
-    for identity in discover_runner_processes(runner_dir).await? {
-        stop_orphan(identity).await?;
+    let identities = discover_runner_processes(runner_dir).await?;
+    let Some(scope) = read_native_run_scope(runner_dir)? else {
+        anyhow::ensure!(identities.is_empty(), "Legacy native processes remain in {}; ownership cannot be proven, stop the runner and its jobs externally before retrying", runner_dir.display());
+        return Ok(());
+    };
+    #[cfg(target_os = "linux")]
+    {
+        // A path/name match alone never authorizes termination.
+        for identity in identities {
+            if identity.is_current().await? && !linux_scope_member(identity.pid, &scope)? {
+                anyhow::bail!("Unverified legacy native process {} remains in {}", identity.pid, runner_dir.display());
+            }
+        }
+        cleanup_linux_scope(&scope).await?;
+        anyhow::ensure!(discover_runner_processes(runner_dir).await?.is_empty(), "Runner processes remain in {}", runner_dir.display());
+        NativeRunScope { path: runner_dir.join(NATIVE_RUN_SCOPE), id: scope }.complete()
     }
-    if !discover_runner_processes(runner_dir).await?.is_empty() {
-        anyhow::bail!("Runner processes remain in {}", runner_dir.display());
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (identities, scope);
+        anyhow::bail!("Previous native runtime cleanup is unconfirmed in {}; stop remaining runner/job processes and explicitly clear {} before retrying", runner_dir.display(), NATIVE_RUN_SCOPE);
     }
-    Ok(())
 }
 
 // ── Process group configuration ──────────────────────────────────────
@@ -666,7 +797,7 @@ mod windows_job {
             let _ = child.start_kill();
             return Err(error);
         }
-        Ok(super::OwnedChild { child, job })
+        Ok(super::OwnedChild { child, job, runtime: None })
     }
 }
 
@@ -674,6 +805,9 @@ mod windows_job {
 /// Windows child to lifecycle callers: dropping the Job kills the entire tree.
 pub struct OwnedChild {
     child: tokio::process::Child,
+    runtime: Option<NativeRunScope>,
+    #[cfg(unix)]
+    scope: String,
     #[cfg(windows)]
     job: windows_job::Job,
 }
@@ -686,27 +820,53 @@ impl std::ops::DerefMut for OwnedChild {
     fn deref_mut(&mut self) -> &mut Self::Target { &mut self.child }
 }
 
-pub fn spawn_owned(command: &mut tokio::process::Command) -> Result<OwnedChild> {
+fn spawn_owned_scoped(command: &mut tokio::process::Command, scope: &str) -> Result<OwnedChild> {
     #[cfg(windows)]
-    { windows_job::spawn(command) }
+    {
+        let _ = scope;
+        windows_job::spawn(command)
+    }
     #[cfg(unix)]
     {
+        command.env(PROCESS_SCOPE_ENV, scope);
         configure_process_group(command);
-        Ok(OwnedChild { child: command.spawn()? })
+        Ok(OwnedChild { child: command.spawn()?, runtime: None, scope: scope.to_owned() })
     }
+}
+
+pub fn spawn_owned(command: &mut tokio::process::Command) -> Result<OwnedChild> {
+    spawn_owned_scoped(command, &uuid::Uuid::new_v4().to_string())
+}
+
+pub fn spawn_owned_runtime(
+    command: &mut tokio::process::Command,
+    directory: &Path,
+) -> Result<OwnedChild> {
+    let ownership = NativeRunScope::begin(directory)?;
+    let mut child = spawn_owned_scoped(command, &ownership.id)?;
+    child.runtime = Some(ownership);
+    Ok(child)
 }
 
 impl OwnedChild {
     pub async fn supervise(&mut self, stop: &tokio::sync::Notify, runner_id: &str) -> Result<std::process::ExitStatus> {
         #[cfg(unix)]
-        {
-            if self.child.id().is_none() {
-                return Ok(self.child.wait().await?);
-            }
-            supervise_owned_unix_group(&mut self.child, stop, runner_id).await
-        }
+        let status = {
+            let status = if self.child.id().is_none() {
+                self.child.wait().await?
+            } else {
+                supervise_owned_unix_group(&mut self.child, stop, runner_id).await?
+            };
+            // Retry scope cleanup even if a previous supervision call already
+            // reaped the leader. Session membership alone misses setsid().
+            #[cfg(target_os = "linux")]
+            cleanup_linux_scope(&self.scope).await?;
+            #[cfg(target_os = "macos")]
+            check_macos_scope(&self.scope).await?;
+            status
+        };
         #[cfg(windows)]
-        {
+        let status = {
             let _ = runner_id;
             let status = tokio::select! {
                 result = self.child.wait() => Some(result?),
@@ -714,10 +874,15 @@ impl OwnedChild {
             };
             self.job.terminate().await?;
             match status {
-                Some(status) => Ok(status),
-                None => Ok(self.child.wait().await?),
+                Some(status) => status,
+                None => self.child.wait().await?,
             }
+        };
+        if let Some(ownership) = self.runtime.as_ref() {
+            ownership.complete()?;
+            self.runtime = None;
         }
+        Ok(status)
     }
 }
 
@@ -796,6 +961,75 @@ mod tests {
             let (live, _, session) = linux_stat_group(&stat).unwrap();
             assert!(!live || session != leader);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_scope_requires_exact_environment_entry() {
+        assert!(environment_contains_scope(b"OTHER=x\0HOMERUN_PROCESS_SCOPE=fixture\0", "fixture"));
+        assert!(!environment_contains_scope(b"OTHER=HOMERUN_PROCESS_SCOPE=fixture\0", "fixture"));
+        assert!(!environment_contains_scope(b"HOMERUN_PROCESS_SCOPE=fixture2\0", "fixture"));
+    }
+
+    #[test]
+    fn runtime_scope_is_exclusive_and_rejects_replaced_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let scope = NativeRunScope::begin(directory.path()).unwrap();
+        assert_eq!(read_native_run_scope(directory.path()).unwrap().as_deref(), Some(scope.id.as_str()));
+        assert!(NativeRunScope::begin(directory.path()).is_err());
+        let replacement = uuid::Uuid::new_v4().to_string();
+        std::fs::write(&scope.path, &replacement).unwrap();
+        assert!(scope.complete().is_err());
+        assert_eq!(read_native_run_scope(directory.path()).unwrap(), Some(replacement));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn owned_runtime_cleans_descendant_that_creates_a_new_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("escaped-pid");
+        let mut command = tokio::process::Command::new("python3");
+        command.arg("-c").arg("import os, sys, time\npid = os.fork()\nif pid == 0:\n os.setsid()\n with open(sys.argv[1], 'w') as f: f.write(str(os.getpid()))\n time.sleep(20)\nelse:\n while not os.path.exists(sys.argv[1]) or not os.path.getsize(sys.argv[1]): time.sleep(.01)\n os._exit(0)").arg(&marker);
+        command.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        let mut child = spawn_owned_runtime(&mut command, directory.path()).unwrap();
+        let scope = read_native_run_scope(directory.path()).unwrap().unwrap();
+        let stop = tokio::sync::Notify::new();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(15), child.supervise(&stop, "fixture")).await;
+        if !matches!(&result, Ok(Ok(_))) {
+            let _ = signal_linux_scope(&scope, libc::SIGKILL);
+        }
+        assert!(result.unwrap().unwrap().success());
+        let pid: u32 = std::fs::read_to_string(marker).unwrap().parse().unwrap();
+        assert!(!linux_scope_member(pid, &scope).unwrap());
+        assert!(read_native_run_scope(directory.path()).unwrap().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn persisted_scope_can_clean_after_owner_handle_is_lost() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut command = tokio::process::Command::new("sleep");
+        command.arg("20");
+        let mut child = spawn_owned_runtime(&mut command, directory.path()).unwrap();
+        let pid = child.id().unwrap();
+        let scope = read_native_run_scope(directory.path()).unwrap().unwrap();
+        // Wait until exec has made the inherited marker visible.
+        let visible = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !linux_scope_member(pid, &scope).unwrap() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }).await;
+        if visible.is_err() {
+            let _ = child.start_kill();
+        }
+        visible.unwrap();
+        let result = kill_orphaned_processes(directory.path()).await;
+        if result.is_err() {
+            let _ = child.start_kill();
+        }
+        result.unwrap();
+        child.wait().await.unwrap();
+        assert!(read_native_run_scope(directory.path()).unwrap().is_none());
     }
 
     #[cfg(windows)]
