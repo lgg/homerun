@@ -6,8 +6,8 @@ use std::process::Stdio;
 use tokio::process::Command;
 
 use crate::platform::process::{
-    config_script, ensure_native_script_clear, run_script, spawn_owned, spawn_owned_runtime, OwnedChild,
-    NATIVE_SCRIPT_PENDING,
+    config_script, ensure_native_script_clear, run_script, spawn_owned, spawn_owned_runtime,
+    spawn_owned_scoped, OwnedChild, NATIVE_SCRIPT_PENDING,
 };
 use crate::platform::shell::SHELL_PATH;
 
@@ -38,9 +38,16 @@ async fn capture_bounded(mut reader: impl AsyncRead + Unpin) -> std::io::Result<
     Ok(result)
 }
 
-async fn run_script_bounded(command: &mut Command, deadline: Duration) -> Result<ScriptOutput> {
+async fn run_script_bounded(
+    command: &mut Command,
+    deadline: Duration,
+    scope: Option<&str>,
+) -> Result<ScriptOutput> {
     command.kill_on_drop(true).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = spawn_owned(command)?;
+    let mut child = match scope {
+        Some(id) => spawn_owned_scoped(command, id)?,
+        None => spawn_owned(command)?,
+    };
     let stdout = child.stdout.take().context("Script stdout unavailable")?;
     let stderr = child.stderr.take().context("Script stderr unavailable")?;
     let stop = tokio::sync::Notify::new();
@@ -79,6 +86,7 @@ async fn run_script_bounded(command: &mut Command, deadline: Duration) -> Result
 /// Persistent admission guard. Cancellation and uncertain cleanup leave it intact.
 struct NativeScriptGuard {
     path: std::path::PathBuf,
+    scope: String,
 }
 
 impl NativeScriptGuard {
@@ -91,14 +99,21 @@ impl NativeScriptGuard {
             .create_new(true)
             .open(&path)
             .context("Cannot reserve native script ownership")?;
-        file.write_all(b"Native script operation in progress; verify process cleanup before removal.\n")?;
+        // Persist the exact scope before spawning so restart can identify
+        // inherited descendants without relying on process names.
+        let scope = uuid::Uuid::new_v4().to_string();
+        file.write_all(scope.as_bytes())?;
         file.sync_all()?;
         #[cfg(unix)]
         std::fs::File::open(directory)?.sync_all()?;
-        Ok(Self { path })
+        Ok(Self { path, scope })
     }
 
     fn complete(self) -> Result<()> {
+        anyhow::ensure!(
+            std::fs::read_to_string(&self.path)? == self.scope,
+            "Native script ownership changed during cleanup"
+        );
         std::fs::remove_file(&self.path).context("Cannot clear native script ownership marker")?;
         #[cfg(unix)]
         std::fs::File::open(self.path.parent().context("Missing marker parent")?)?.sync_all()?;
@@ -111,7 +126,7 @@ async fn run_guarded_script(
     command: &mut Command,
     deadline: Duration,
 ) -> Result<ScriptOutput> {
-    let output = run_script_bounded(command, deadline).await?;
+    let output = run_script_bounded(command, deadline, Some(&guard.scope)).await?;
     guard.complete()?;
     Ok(output)
 }
@@ -310,6 +325,29 @@ mod tests {
         assert!(ensure_native_script_clear(dir.path()).is_ok());
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn startup_cleans_pending_script_scope_without_releasing_its_reservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = NativeScriptGuard::begin(dir.path()).unwrap();
+        let mut command = Command::new("sleep");
+        command.arg("20");
+        let mut child = spawn_owned_scoped(&mut command, &guard.scope).unwrap();
+        let id = guard.scope.clone();
+        assert_eq!(std::fs::read_to_string(&guard.path).unwrap(), id);
+        // Model a previous daemon exiting before recording script outcome.
+        drop(guard);
+        let result = crate::platform::process::recover_pending_native_script(dir.path()).await;
+        assert!(result.is_err());
+        let exited = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+        if exited.is_err() {
+            let _ = child.start_kill();
+        }
+        assert!(!exited.unwrap().unwrap().success());
+        assert_eq!(std::fs::read_to_string(dir.path().join(NATIVE_SCRIPT_PENDING)).unwrap(), id);
+        assert!(ensure_native_script_clear(dir.path()).is_err());
+    }
+
     #[tokio::test]
     async fn pending_script_prevents_native_cleanup_and_start() {
         let dir = tempfile::tempdir().unwrap();
@@ -355,7 +393,7 @@ mod tests {
     async fn hung_configuration_is_terminated_and_reaped() {
         let mut command = Command::new("sh");
         command.args(["-c", "exec sleep 30"]);
-        let error = run_script_bounded(&mut command, Duration::from_millis(100)).await.err().unwrap();
+        let error = run_script_bounded(&mut command, Duration::from_millis(100), None).await.err().unwrap();
         assert!(error.to_string().contains("timed out"));
     }
 
@@ -366,7 +404,7 @@ mod tests {
         let marker = dir.path().join("child");
         let mut command = Command::new("sh");
         command.args(["-c", "trap '' TERM; sleep 30 & echo $! > \"$1\"; exit 0", "fixture"]).arg(&marker);
-        let output = run_script_bounded(&mut command, Duration::from_secs(15)).await.unwrap();
+        let output = run_script_bounded(&mut command, Duration::from_secs(15), None).await.unwrap();
         assert!(output.status.success());
         let pid = std::fs::read_to_string(marker).unwrap();
         if let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())) {
@@ -380,7 +418,7 @@ mod tests {
     async fn configuration_nonzero_status_preserves_bounded_redacted_diagnostic() {
         let mut command = Command::new("sh");
         command.args(["-c", "printf 'synthetic-token' >&2; exit 7"]);
-        let output = run_script_bounded(&mut command, Duration::from_secs(10)).await.unwrap();
+        let output = run_script_bounded(&mut command, Duration::from_secs(10), None).await.unwrap();
         assert_eq!(output.status.code(), Some(7));
         assert_eq!(redact_detail(&output, "synthetic-token"), "[redacted]");
     }

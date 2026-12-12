@@ -57,7 +57,7 @@ HomeRun runs on **macOS**, **Windows**, and **Linux**. Login startup is built in
 - **Live log streaming** — tail runner output in real time from the runner detail view
 - **Job tracking** — current job progress with step-by-step status, estimated completion, and full job history per runner
 - **Runner metrics** — shared CPU/RAM snapshots, incremental diagnostic log polling, and WebSocket lifecycle events for immediate dashboard refresh
-- **Three execution modes** — app-managed, persistent native (reattached after daemon crashes), or Docker container
+- **Three execution modes** — app-managed, persistent native (live reattachment on Linux when ownership can be verified; clean restart on other platforms), or Docker container
 - **Auto-restart** — crashed runners recover automatically with bounded backoff until restored or explicitly stopped
 - **Smart repo discovery** — scan local workspace directories or your GitHub account for repos that use self-hosted runners
 - **Terminal UI** — k9s-inspired TUI with info header, context-sensitive keybindings (F1-F4 tabs), repo search, and in-app login via Device Flow

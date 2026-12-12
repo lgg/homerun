@@ -112,7 +112,10 @@ async fn drain_and_shutdown(state: &AppState, preserve_services: bool) -> anyhow
     let mut stop_futures = Vec::new();
     for runner in runners {
         use crate::runner::{state::RunnerState, types::RunnerMode};
-        if preserve_services && runner.config.mode == RunnerMode::Service {
+        // Linux can reattach a live runner using its persisted scope.
+        // On macOS/Windows a clean stop preserves the desired-running intent
+        // without leaving an unowned live process or stale ownership record.
+        if preserve_services && runner.config.mode == RunnerMode::Service && cfg!(target_os = "linux") {
             continue;
         }
         let active = matches!(
@@ -194,8 +197,9 @@ async fn drain_and_shutdown(state: &AppState, preserve_services: bool) -> anyhow
     Ok(())
 }
 
-/// OS signals and API shutdown share the admission barrier. Service-mode
-/// runners survive an OS-managed daemon restart, unlike app/container runners.
+/// OS signals and API shutdown share the admission barrier. Linux service
+/// runners may survive an OS-managed restart when ownership remains verifiable.
+/// Other platforms stop them cleanly and preserve desired-running intent.
 pub(crate) async fn shutdown_from_signal(state: &AppState) -> bool {
     if state.shutdown.is_cancelled() {
         return true;

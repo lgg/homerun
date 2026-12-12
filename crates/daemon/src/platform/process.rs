@@ -152,12 +152,22 @@ pub async fn find_runner_pid(runner_dir: &Path) -> Result<Option<u32>> {
         .context("Legacy native runner has no confirmed ownership record; stop it and its jobs externally before retrying")?;
     #[cfg(target_os = "linux")]
     {
-        for identity in &identities {
+        let mut first = None;
+        for identity in identities {
+            if !identity.is_current().await? {
+                continue;
+            }
             if !linux_scope_member(identity.pid, &scope)? {
-                anyhow::bail!("Cannot verify native runner ownership for PID {}", identity.pid);
+                if identity.is_current().await? {
+                    anyhow::bail!("Cannot verify native runner ownership for PID {}", identity.pid);
+                }
+                continue;
+            }
+            if identity.is_current().await? && first.is_none() {
+                first = Some(identity.pid);
             }
         }
-        Ok(identities.first().map(|identity| identity.pid))
+        Ok(first)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -519,10 +529,13 @@ impl NativeRunScope {
 }
 
 fn read_native_run_scope(directory: &Path) -> Result<Option<String>> {
+    read_scope_record(&directory.join(NATIVE_RUN_SCOPE))
+}
+
+fn read_scope_record(path: &Path) -> Result<Option<String>> {
     use std::io::Read;
-    let path = directory.join(NATIVE_RUN_SCOPE);
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) => anyhow::ensure!(meta.is_file() && !meta.file_type().is_symlink(), "Invalid native runtime ownership record"),
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => anyhow::ensure!(meta.is_file() && !meta.file_type().is_symlink(), "Invalid native ownership record"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     }
@@ -542,10 +555,22 @@ fn environment_contains_scope(bytes: &[u8], id: &str) -> bool {
 #[cfg(target_os = "linux")]
 fn linux_scope_member(pid: u32, id: &str) -> Result<bool> {
     use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
     if pid == 0 || pid == std::process::id() {
         return Ok(false);
     }
-    let path = format!("/proc/{pid}/environ");
+    let directory = format!("/proc/{pid}");
+    // Only inspect environments owned by the daemon's effective user.
+    // Processes changing credentials or dumpability are outside this
+    // environment-marker recovery contract.
+    match std::fs::metadata(&directory) {
+        Ok(meta) if meta.uid() != unsafe { libc::geteuid() } => return Ok(false),
+        Ok(_) => {},
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied)
+            || error.raw_os_error() == Some(libc::ESRCH) => return Ok(false),
+        Err(error) => return Err(error.into()),
+    }
+    let path = format!("{directory}/environ");
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
         // Unrelated processes may be inaccessible. An inaccessible recognised
@@ -645,6 +670,23 @@ async fn check_macos_scope(id: &str) -> Result<()> {
         );
         Ok(())
     }).await.context("Native macOS scope inspection failed")?
+}
+
+/// Called only during startup under the daemon instance lock. A recovered
+/// script's process cleanup is not proof that registration/removal succeeded.
+pub async fn recover_pending_native_script(runner_dir: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let marker = runner_dir.join(NATIVE_SCRIPT_PENDING);
+        if let Some(scope) = read_scope_record(&marker)
+            .context("Pending native script ownership is not verifiable; inspect its processes before clearing the marker")?
+        {
+            cleanup_linux_scope(&scope).await?;
+        }
+    }
+    // Preserve the marker even after process cleanup. The caller must not
+    // repeat an operation whose registration outcome is unknown.
+    ensure_native_script_clear(runner_dir)
 }
 
 pub async fn kill_orphaned_processes(runner_dir: &Path) -> Result<()> {
@@ -820,7 +862,7 @@ impl std::ops::DerefMut for OwnedChild {
     fn deref_mut(&mut self) -> &mut Self::Target { &mut self.child }
 }
 
-fn spawn_owned_scoped(command: &mut tokio::process::Command, scope: &str) -> Result<OwnedChild> {
+pub(crate) fn spawn_owned_scoped(command: &mut tokio::process::Command, scope: &str) -> Result<OwnedChild> {
     #[cfg(windows)]
     {
         let _ = scope;
