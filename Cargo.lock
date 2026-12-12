@@ -1014,7 +1014,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "homerun"
-version = "0.12.15"
+version = "0.12.16"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1041,7 +1041,7 @@ dependencies = [
 
 [[package]]
 name = "homerund"
-version = "0.12.15"
+version = "0.12.16"
 dependencies = [
  "anyhow",
  "axum",
@@ -3011,7 +3011,7 @@ dependencies = [
 
 [[package]]
 name = "test-utils"
-version = "0.12.15"
+version = "0.12.16"
 dependencies = [
  "axum",
  "homerun",

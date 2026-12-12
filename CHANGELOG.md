@@ -9,6 +9,14 @@ This file is auto-generated from [Conventional Commits](https://www.conventional
 
 ---
 
+## [0.12.16](https://github.com/lgg/homerun/compare/v0.12.15...v0.12.16) (2026-12-12)
+
+### Reliability and security
+
+- Integrate the audit remediation from PR #57: runner ownership and recovery, durable state, IPC identity checks, scan cancellation, shutdown coordination, frontend request isolation and dependency fixes.
+- Strengthen regression coverage and independent non-regression floors for the Rust workspace, Tauri bridge and frontend.
+- Validate the audit revision on Windows x64, Ubuntu x64, macOS ARM64 and macOS Intel. Document remaining platform containment and installation acceptance limits; the CI results do not establish exhaustive native service or installer acceptance.
+
 ## [0.12.15](https://github.com/lgg/homerun/compare/v0.12.14...v0.12.15) (2026-12-11)
 
 ### Build and distribution
