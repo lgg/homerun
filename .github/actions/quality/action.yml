@@ -50,8 +50,8 @@ runs:
       if: runner.os == 'Linux'
       shell: bash
       run: |
-        mkdir -p ci-output/coverage
-        cargo llvm-cov --locked --workspace --all-targets --no-fail-fast --lcov --output-path ci-output/coverage/workspace.info
+        mkdir -p "$RUNNER_TEMP/homerun-coverage"
+        cargo llvm-cov --locked --workspace --all-targets --no-fail-fast --lcov --output-path "$RUNNER_TEMP/homerun-coverage/"workspace.info
     - name: Run Rust tests on other platforms
       if: runner.os != 'Linux'
       shell: bash
@@ -69,7 +69,7 @@ runs:
     - name: Test Tauri crate and measure Linux bridge coverage
       if: runner.os == 'Linux'
       shell: bash
-      run: cargo llvm-cov --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --lcov --output-path "$GITHUB_WORKSPACE/ci-output/coverage/tauri.info"
+      run: cargo llvm-cov --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --lcov --output-path "$RUNNER_TEMP/homerun-coverage/tauri.info"
     - name: Test Tauri crate on other platforms
       if: runner.os != 'Linux'
       shell: bash
@@ -78,13 +78,14 @@ runs:
       if: runner.os == 'Linux'
       shell: bash
       run: |
-        python3 scripts/ci/coverage-gate.py --workspace ci-output/coverage/workspace.info --tauri ci-output/coverage/tauri.info --frontend apps/desktop/coverage/lcov.info --baseline scripts/ci/coverage-baseline.json --candidate ci-output/coverage/baseline-candidate.json | tee -a "$GITHUB_STEP_SUMMARY"
+        set -euo pipefail
+        python3 scripts/ci/coverage-gate.py --workspace "$RUNNER_TEMP/homerun-coverage/"workspace.info --tauri "$RUNNER_TEMP/homerun-coverage/"tauri.info --frontend apps/desktop/coverage/lcov.info --baseline scripts/ci/coverage-baseline.json --candidate "$RUNNER_TEMP/homerun-coverage/"baseline-candidate.json | tee -a "$GITHUB_STEP_SUMMARY"
     - name: Upload independent coverage measurements
       if: runner.os == 'Linux'
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: measured-coverage
-        path: ci-output/coverage/
+        path: ${{ runner.temp }}/homerun-coverage/
         if-no-files-found: error
         retention-days: 14
         overwrite: true

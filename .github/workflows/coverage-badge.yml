@@ -32,11 +32,12 @@ jobs:
       - name: Measure Rust and frontend coverage
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p ci-output
-          cargo llvm-cov --locked --workspace --all-targets --all-features --lcov --output-path ci-output/rust-lcov.info
+          cargo llvm-cov --locked --workspace --all-targets --lcov --output-path ci-output/rust-lcov.info
           cargo llvm-cov report --summary-only | tee -a "$GITHUB_STEP_SUMMARY"
           (cd apps/desktop && npm run prepare-sidecar)
-          cargo llvm-cov --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --all-features --lcov --output-path "$GITHUB_WORKSPACE/ci-output/tauri-lcov.info"
+          cargo llvm-cov --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --lcov --output-path "$GITHUB_WORKSPACE/ci-output/tauri-lcov.info"
           cargo llvm-cov report --manifest-path apps/desktop/src-tauri/Cargo.toml --summary-only | tee -a "$GITHUB_STEP_SUMMARY"
           (cd apps/desktop && npm run test:coverage)
           sed 's|^SF:src/|SF:apps/desktop/src/|' apps/desktop/coverage/lcov.info > ci-output/react-lcov.info

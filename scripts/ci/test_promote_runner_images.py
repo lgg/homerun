@@ -57,6 +57,13 @@ class ImagePromotionTest(unittest.TestCase):
             promotion.floating_pair(registry, BASE, RUST)
         self.assertEqual(registry.tags, {"ubuntu-24.04": OLD_BASE, "rust": OLD_RUST})
 
+    def test_first_publication_interruption_is_repairable(self):
+        registry = FakeRegistry(fail="rust")
+        with self.assertRaises(RuntimeError):
+            promotion.floating_pair(registry, BASE, RUST)
+        promotion.floating_pair(registry, BASE, RUST)
+        self.assertEqual(registry.tags, {"ubuntu-24.04": BASE, "rust": RUST})
+
     def test_pair_is_promoted_and_retry_is_idempotent(self):
         registry = FakeRegistry()
         promotion.floating_pair(registry, BASE, RUST)

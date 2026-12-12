@@ -175,7 +175,7 @@ mod macos {
             plist.as_bytes(),
             is_loaded,
             || {
-                let status = std::process::Command::new("launchctl")
+                let status = std::process::Command::new("/bin/launchctl")
                     .arg("load")
                     .arg(&plist_path)
                     .status()
