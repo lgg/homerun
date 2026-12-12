@@ -3237,7 +3237,7 @@ impl RunnerManager {
     }
 
     async fn retry_dirty_history(&self) {
-        let hist = self.job_history.write().await;
+        let hist = self.job_history.read().await;
         let mut dirty = self.dirty_history.lock().await;
         let pending: Vec<_> = dirty.iter().cloned().collect();
         for id in pending {
@@ -3367,7 +3367,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = Config::with_base_dir(dir.path().join(".homerun"));
         config.ensure_dirs().unwrap();
-        RunnerManager::new(config)
+        let mut manager = RunnerManager::new(config);
+        manager.retain_test_directory(Arc::new(dir));
+        manager
     }
 
     #[tokio::test]
@@ -5831,12 +5833,29 @@ name"
             job_number: 0,
         };
 
-        manager.record_job_history(runner_id, entry).await;
+        let history_dir = manager.config.history_dir();
+        let path = history_dir.join(format!("{runner_id}.json"));
+        std::fs::create_dir_all(&path).unwrap();
 
-        let hist = manager.job_history.read().await;
-        let entries = hist.get(runner_id).unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].job_number, 1);
+        manager.record_job_history(runner_id, entry).await;
+        assert!(manager.dirty_history.lock().await.contains(runner_id));
+        {
+            let hist = manager.job_history.read().await;
+            let entries = hist.get(runner_id).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].job_number, 1);
+        }
+
+        std::fs::remove_dir(&path).unwrap();
+        manager.retry_dirty_history().await;
+        assert!(!manager.dirty_history.lock().await.contains(runner_id));
+        let persisted = history::load_all(&history_dir).unwrap();
+        assert_eq!(persisted[runner_id].len(), 1);
+        assert_eq!(persisted[runner_id][0].job_number, 1);
+
+        manager.delete_job_history(runner_id).await.unwrap();
+        manager.retry_dirty_history().await;
+        assert!(!path.exists());
     }
 
     #[tokio::test]
