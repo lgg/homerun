@@ -41,15 +41,29 @@ def newest(tags):
 
 
 def trusted_release():
-    if os.environ["GITHUB_REF_TYPE"] != "tag":
-        return None, None
-    tag = os.environ["GITHUB_REF_NAME"]
+    recovery = os.environ.get("HOMERUN_RECOVERY_TAG")
+    if recovery:
+        if (os.environ["GITHUB_REPOSITORY"] != "lgg/homerun"
+                or os.environ["GITHUB_REF"] != "refs/heads/master"
+                or recovery != "v0.12.16"
+                or os.environ.get("GITHUB_WORKFLOW_REF") !=
+                "lgg/homerun/.github/workflows/release-recovery-v0.12.16.yml@refs/heads/master"):
+            raise RuntimeError("Untrusted release recovery")
+        tag = recovery
+        expected_commit = "66206509fbc7231d2f89dbba46af4dfb71afa457"
+        if run("git", "rev-parse", "HEAD") != expected_commit:
+            raise RuntimeError("Recovery checkout is not the immutable release revision")
+    else:
+        if os.environ["GITHUB_REF_TYPE"] != "tag":
+            return None, None
+        tag = os.environ["GITHUB_REF_NAME"]
+        expected_commit = os.environ["GITHUB_SHA"]
     if version(tag) is None:
         raise RuntimeError("Release image requires a canonical vX.Y.Z tag")
     # Refresh the public repository's refs without persisting an auth token.
     run("git", "fetch", "--tags", "origin", "+refs/heads/master:refs/remotes/origin/master")
     commit = run("git", "rev-parse", f"refs/tags/{tag}^{{commit}}")
-    if commit != os.environ["GITHUB_SHA"]:
+    if commit != expected_commit:
         raise RuntimeError("Tag does not point at the triggering revision")
     run("git", "merge-base", "--is-ancestor", commit, "origin/master")
     run("python3", "scripts/ci/check-release-version.py", "--tag", tag)
@@ -155,9 +169,24 @@ def smoke():
     for platform in ("linux/amd64", "linux/arm64"):
         for digest, is_rust in ((base, False), (rust, True)):
             image = f"{REPO}@{digest}"
+            # Resolve the platform-specific immutable manifest before inspecting.
+            # Older Docker clients do not support image inspect --platform.
+            index = json.loads(run("docker", "buildx", "imagetools", "inspect", "--raw", image))
+            os_name, architecture = platform.split("/")
+            children = [
+                entry["digest"] for entry in index["manifests"]
+                if entry.get("platform", {}).get("os") == os_name
+                and entry.get("platform", {}).get("architecture") == architecture
+            ]
+            if len(children) != 1:
+                raise RuntimeError(f"Expected exactly one image manifest for {platform}")
+            image = f"{REPO}@{require_digest(children[0])}"
             run("docker", "pull", "--platform", platform, image, timeout=600)
+            actual = run("docker", "image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", image)
+            if actual != platform:
+                raise RuntimeError(f"Pulled image platform mismatch: {actual}")
             if is_rust:
-                label = run("docker", "image", "inspect", "--platform", platform, "--format",
+                label = run("docker", "image", "inspect", "--format",
                             '{{ index .Config.Labels "org.opencontainers.image.base.digest" }}', image)
                 if label != base:
                     raise RuntimeError(f"Rust image has no verified base digest for {platform}")

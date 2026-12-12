@@ -1,0 +1,282 @@
+name: Release Recovery v0.12.16
+
+on:
+  push:
+    branches: [master]
+    paths: [.github/workflows/release-recovery-v0.12.16.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: release-recovery-v0.12.16
+  cancel-in-progress: false
+
+jobs:
+  macos:
+    name: Recover macOS ${{ matrix.label }}
+    if: github.repository == 'lgg/homerun' && github.ref == 'refs/heads/master'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: ARM64
+            runner: macos-26
+            arch: aarch64
+            prior: 48992110810
+            workflow: release-macos-arm64.yml
+          - label: Intel
+            runner: macos-15-intel
+            arch: x86_64
+            prior: 48992113862
+            workflow: release-macos-intel.yml
+    env:
+      RELEASE_TAG: v0.12.16
+      RELEASE_SHA: 66206509fbc7231d2f89dbba46af4dfb71afa457
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 66206509fbc7231d2f89dbba46af4dfb71afa457
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify tag and previously successful quality gates
+        env:
+          PRIOR_RUN: ${{ matrix.prior }}
+          PRIOR_WORKFLOW: ${{ matrix.workflow }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$RELEASE_SHA"
+          git merge-base --is-ancestor HEAD origin/master
+          python3 scripts/ci/check-release-version.py --tag "$RELEASE_TAG"
+          gh api "repos/lgg/homerun/actions/runs/$PRIOR_RUN" | jq -e --arg sha "$RELEASE_SHA" --arg tag "$RELEASE_TAG" --arg workflow ".github/workflows/$PRIOR_WORKFLOW" '.head_sha == $sha and .head_branch == $tag and .path == $workflow and .head_repository.full_name == "lgg/homerun" and .status == "completed" and .conclusion == "failure"'
+          gh api "repos/lgg/homerun/actions/runs/$PRIOR_RUN/jobs" | jq -e 'any(.jobs[]; .conclusion == "failure" and ([.steps[] | select(.conclusion == "success") | .name] | index("Quality gates") != null and index("Upload CLI tarball artifact") != null and index("Build Tauri app") != null) and any(.steps[]; .name == "Smoke-check packaged CLI and desktop artifacts" and .conclusion == "failure"))'
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          path: .release-repair
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build
+      - name: Reuse the retained verified CLI and daemon
+        env:
+          PRIOR_RUN: ${{ matrix.prior }}
+          ARCH: ${{ matrix.arch }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download "$PRIOR_RUN" --repo lgg/homerun --name "cli-$ARCH" --dir .
+          archive="homerun-$RELEASE_TAG-$ARCH-apple-darwin.tar.gz"
+          test -s "$archive"
+          cp .release-repair/scripts/ci/smoke-packages.py scripts/ci/smoke-packages.py
+          python3 - "$archive" "$ARCH" <<'PY'
+          import importlib.util
+          import pathlib
+          import shutil
+          import sys
+          import tempfile
+          spec = importlib.util.spec_from_file_location("smoke", "scripts/ci/smoke-packages.py")
+          smoke = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(smoke)
+          with tempfile.TemporaryDirectory() as directory:
+              root = pathlib.Path(directory)
+              smoke.extract_cli_tar(pathlib.Path(sys.argv[1]), root)
+              if {p.name for p in root.iterdir()} != {"homerun", "homerund"}:
+                  raise RuntimeError("Unexpected CLI archive contents")
+              for name in ("homerun", "homerund"):
+                  smoke.check_version(root / name, "0.12.16")
+              destination = pathlib.Path("apps/desktop/src-tauri/binaries")
+              destination.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(root / "homerund", destination / ("homerund-" + sys.argv[2] + "-apple-darwin"))
+          PY
+      - name: Rebuild only the missing DMG
+        working-directory: apps/desktop
+        run: npx --no-install tauri build --target ${{ matrix.arch }}-apple-darwin --bundles dmg
+      - name: Run full native package smoke checks
+        run: python3 scripts/ci/smoke-packages.py "$RELEASE_TAG" ${{ matrix.arch }}-apple-darwin
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cli-${{ matrix.arch }}
+          path: homerun-v0.12.16-${{ matrix.arch }}-apple-darwin.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: HomeRun-${{ matrix.arch }}
+          path: apps/desktop/src-tauri/target/${{ matrix.arch }}-apple-darwin/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+  publish:
+    name: Publish verified v0.12.16
+    needs: macos
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
+    concurrency:
+      group: release-publish-all-versions
+      cancel-in-progress: false
+    outputs:
+      published: ${{ steps.publish.outputs.published }}
+      tag: ${{ steps.publish.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify all 11 platform assets and publish
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: v0.12.16
+        run: python3 scripts/ci/publish-platform-release.py --recover-macos-v0.12.16
+
+  docker:
+    name: Recover staged Docker images
+    if: github.repository == 'lgg/homerun' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    concurrency:
+      group: homerun-runner-image-publication
+      cancel-in-progress: false
+    env:
+      IMAGE_REPO: ghcr.io/lgg/homerun-runner
+      BASE_DIGEST: sha256:f528c9cd908b04f09a5fe18c8795446a975580f309a154007e29924b77079a41
+      RUST_DIGEST: sha256:a0456b135e5b9546152ecc303653478d797ce37d239698c084b71ae113aa6654
+      HOMERUN_RECOVERY_TAG: v0.12.16
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 66206509fbc7231d2f89dbba46af4dfb71afa457
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          path: .release-repair
+          persist-credentials: false
+      - name: Verify original staged image build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/lgg/homerun/actions/runs/48992116782 | jq -e '.head_sha == "66206509fbc7231d2f89dbba46af4dfb71afa457" and .head_branch == "v0.12.16" and .path == ".github/workflows/docker-runner-image.yml" and .head_repository.full_name == "lgg/homerun" and .status == "completed" and .conclusion == "failure"'
+          gh api repos/lgg/homerun/actions/runs/48992116782/jobs | jq -e 'any(.jobs[]; ([.steps[] | select(.conclusion == "success") | .name] | index("Build staged base") != null and index("Build staged Rust image from exact base digest") != null) and any(.steps[]; .name == "Smoke-test both immutable images on both architectures" and .conclusion == "failure"))'
+          cp .release-repair/scripts/ci/promote-runner-images.py scripts/ci/promote-runner-images.py
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+        with:
+          image: docker.io/tonistiigi/binfmt:qemu-v10.2.3-68@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          platforms: arm64
+          cache-image: false
+      - name: Install checksum-pinned Buildx plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          binary="$(mktemp)"
+          trap 'rm -f "$binary"' EXIT
+          curl --fail --location --retry 3 --max-time 180 \
+            https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-amd64 -o "$binary"
+          echo "903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4  $binary" | sha256sum --check
+          install -D -m 0755 "$binary" "${DOCKER_CONFIG:-$HOME/.docker}/cli-plugins/docker-buildx"
+          docker buildx version | grep -F 'v0.39.1'
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with:
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+
+      - name: Verify original candidate digests and smoke-test both architectures
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import importlib.util
+          import os
+          spec = importlib.util.spec_from_file_location("images", "scripts/ci/promote-runner-images.py")
+          images = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(images)
+          images.trusted_release()
+          registry = images.Registry()
+          for candidate, key in (("candidate-48992116782-1", "BASE_DIGEST"), ("rust-candidate-48992116782-1", "RUST_DIGEST")):
+              if registry.get(candidate) != os.environ[key]:
+                  raise RuntimeError(f"Original candidate digest mismatch: {candidate}")
+          PY
+          python3 scripts/ci/promote-runner-images.py smoke
+      - name: Install checksum-pinned image scanner
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$(mktemp)"
+          trap 'rm -f "$archive"' EXIT
+          curl --fail --location --retry 3 --max-time 180 \
+            https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz -o "$archive"
+          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  $archive" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/homerun-audit-bin"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/homerun-audit-bin" trivy
+          echo "$RUNNER_TEMP/homerun-audit-bin" >> "$GITHUB_PATH"
+
+      - name: Audit immutable image digests on both architectures
+        run: python3 scripts/ci/audit-runner-images.py
+      - name: Promote verified staged images
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/promote-runner-images.py promote
+
+  update-tap:
+    name: Update Homebrew Tap
+    needs: publish
+    if: ${{ needs.publish.outputs.published == 'true' && vars.HOMEBREW_TAP_REPOSITORY != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download published checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.publish.outputs.tag }}
+        run: |
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS.txt
+
+      - name: Compute SHA256 hashes and dispatch
+        env:
+          GH_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+          HOMEBREW_TAP_REPOSITORY: ${{ vars.HOMEBREW_TAP_REPOSITORY }}
+          RELEASE_TAG: ${{ needs.publish.outputs.tag }}
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          SHA_CLI_ARM=$(awk -v file="homerun-v${VERSION}-aarch64-apple-darwin.tar.gz" '$2 == file { print $1 }' SHA256SUMS.txt)
+          SHA_CLI_X86=$(awk -v file="homerun-v${VERSION}-x86_64-apple-darwin.tar.gz" '$2 == file { print $1 }' SHA256SUMS.txt)
+          SHA_DMG_ARM=$(awk -v file="HomeRun_${VERSION}_aarch64.dmg" '$2 == file { print $1 }' SHA256SUMS.txt)
+          SHA_DMG_X86=$(awk -v file="HomeRun_${VERSION}_x64.dmg" '$2 == file { print $1 }' SHA256SUMS.txt)
+
+          for hash in "$SHA_CLI_ARM" "$SHA_CLI_X86" "$SHA_DMG_ARM" "$SHA_DMG_X86"; do
+            [[ "$hash" =~ ^[0-9a-f]{64}$ ]]
+          done
+          gh api "repos/${HOMEBREW_TAP_REPOSITORY}/dispatches" \
+            --method POST \
+            -f event_type=update-tap \
+            -f "client_payload[version]=${VERSION}" \
+            -f "client_payload[sha256_cli_arm64]=${SHA_CLI_ARM}" \
+            -f "client_payload[sha256_cli_x86_64]=${SHA_CLI_X86}" \
+            -f "client_payload[sha256_dmg_arm64]=${SHA_DMG_ARM}" \
+            -f "client_payload[sha256_dmg_x86_64]=${SHA_DMG_X86}"

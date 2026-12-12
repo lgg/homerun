@@ -177,7 +177,7 @@ def macos(expected, temp, target):
         if not executable.is_file() or not executable.stat().st_size:
             raise RuntimeError("Missing DMG application executable")
         arch = "arm64" if target.startswith("aarch64") else "x86_64"
-        run("lipo", "-verify_arch", arch, executable)
+        run("lipo", executable, "-verify_arch", arch)
         check_tree(app, expected, temp=temp)
         check_gui(executable, expected, temp)
     finally:

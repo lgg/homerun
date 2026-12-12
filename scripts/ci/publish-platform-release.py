@@ -166,7 +166,37 @@ def has_newer_release(releases, tag):
     )
 
 
-def main():
+def recovery_macos_runs(tag, sha):
+    """Only the fixed master recovery workflow may supply the two missing DMGs."""
+    if (tag != "v0.12.16"
+            or sha != "66206509fbc7231d2f89dbba46af4dfb71afa457"
+            or os.environ.get("GITHUB_REF") != "refs/heads/master"
+            or os.environ.get("GITHUB_WORKFLOW_REF") !=
+            "lgg/homerun/.github/workflows/release-recovery-v0.12.16.yml@refs/heads/master"):
+        raise RuntimeError("Untrusted macOS recovery request")
+    run_id = int(os.environ["GITHUB_RUN_ID"])
+    metadata = json.loads(run("gh", "api", f"repos/{REPO}/actions/runs/{run_id}"))
+    if (metadata.get("path") != ".github/workflows/release-recovery-v0.12.16.yml"
+            or metadata.get("head_sha") != os.environ["GITHUB_SHA"]
+            or metadata.get("head_branch") != "master"
+            or metadata.get("event") not in ("push", "workflow_dispatch")
+            or (metadata.get("head_repository") or {}).get("full_name") != REPO):
+        raise RuntimeError("Recovery run identity mismatch")
+    jobs = pages(f"repos/{REPO}/actions/runs/{run_id}/jobs?filter=all&per_page=100", "jobs")
+    required_jobs = {"Recover macOS ARM64", "Recover macOS Intel"}
+    passed = {job["name"] for job in jobs
+              if job.get("status") == "completed" and job.get("conclusion") == "success"}
+    if not required_jobs <= passed:
+        raise RuntimeError("Both native recovery jobs must pass")
+    artifacts = pages(f"repos/{REPO}/actions/runs/{run_id}/artifacts?per_page=100", "artifacts")
+    names = {item["name"] for item in artifacts if not item["expired"] and item["size_in_bytes"] > 0}
+    expected = {"cli-aarch64", "HomeRun-aarch64", "cli-x86_64", "HomeRun-x86_64"}
+    if not expected <= names:
+        raise RuntimeError("Recovery artifacts are missing")
+    return {"release-macos-arm64.yml": run_id, "release-macos-intel.yml": run_id}
+
+
+def main(recover_macos=False):
     if os.environ["GITHUB_REPOSITORY"] != REPO:
         raise RuntimeError("Release publication is restricted to the maintained fork.")
     tag = os.environ.get("RELEASE_TAG", "")
@@ -190,8 +220,10 @@ def main():
         print(f"{tag} is already published; no assets will be overwritten.")
         return
 
-    selected = {}
+    selected = recovery_macos_runs(tag, sha) if recover_macos else {}
     for workflow, required in PLATFORMS.items():
+        if workflow in selected:
+            continue
         candidates = pages(
             f"repos/{REPO}/actions/workflows/{workflow}/runs?head_sha={sha}&per_page=100",
             "workflow_runs",
@@ -269,6 +301,8 @@ def main():
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "--recover":
         recover(sys.argv[2], sys.argv[3])
+    elif sys.argv[1:] == ["--recover-macos-v0.12.16"]:
+        main(recover_macos=True)
     elif len(sys.argv) == 1:
         main()
     else:

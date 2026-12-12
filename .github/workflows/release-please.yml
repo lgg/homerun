@@ -140,6 +140,8 @@ jobs:
           TAG_NAME="$EXPECTED_TAG"
           TARGET_SHA=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG_NAME" --jq '.sha')
 
+          # The checkout predates a tag created through the REST API above.
+          git fetch origin "refs/tags/$TAG_NAME:refs/tags/$TAG_NAME"
           python3 scripts/ci/publish-platform-release.py --recover "$TAG_NAME" "$TARGET_SHA"
 
       # When release-please creates or updates a PR, check out that branch so
