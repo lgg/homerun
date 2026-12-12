@@ -23,6 +23,8 @@ pub struct UpdateCheckResponse {
     pub latest: Option<String>,
     pub latest_error: Option<String>,
     pub runners: Vec<RunnerVersionStatus>,
+    /// All verified platform-specific cache entries, independent of installed versions.
+    pub(crate) verified_caches: Vec<crate::runner::binary::VerifiedCache>,
 }
 
 fn compare_versions(
@@ -47,7 +49,7 @@ fn compare_versions(
     } else {
         None
     };
-    UpdateCheckResponse { update_available, current, cached, latest, latest_error, runners }
+    UpdateCheckResponse { update_available, current, cached, latest, latest_error, runners, verified_caches: Vec::new() }
 }
 
 pub async fn check_updates(
@@ -55,8 +57,9 @@ pub async fn check_updates(
 ) -> Result<(StatusCode, Json<UpdateCheckResponse>), (StatusCode, String)> {
     let cache_dir = state.config.read().await.cache_dir();
     let runners = state.runner_manager.list().await;
-    let (cached, mut versions) = tokio::task::spawn_blocking(move || {
+    let (cached, verified_caches, mut versions) = tokio::task::spawn_blocking(move || {
         let cached = updater::try_read_cached_version(&cache_dir)?;
+        let verified_caches = crate::runner::binary::verified_cache_inventory(&cache_dir)?;
         let versions: Vec<_> = runners.into_iter().map(|runner| {
             let (installed, error) = match updater::installed_runner_version(&runner.config.work_dir) {
                 Ok(version) => (version, None),
@@ -69,7 +72,7 @@ pub async fn check_updates(
                 error,
             }
         }).collect();
-        Ok::<_, anyhow::Error>((cached, versions))
+        Ok::<_, anyhow::Error>((cached, verified_caches, versions))
     })
     .await
     .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
@@ -77,7 +80,8 @@ pub async fn check_updates(
     versions.sort_by(|left, right| left.runner_id.cmp(&right.runner_id));
 
     let latest = updater::fetch_latest_version().await.map_err(|error| error.to_string());
-    let response = compare_versions(cached, latest, versions);
+    let mut response = compare_versions(cached, latest, versions);
+    response.verified_caches = verified_caches;
     let status = if response.latest.is_some() {
         StatusCode::OK
     } else {

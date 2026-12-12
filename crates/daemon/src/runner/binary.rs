@@ -140,6 +140,40 @@ async fn ensure_versioned_runner(
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub(crate) struct VerifiedCache {
+    pub version: String,
+    pub target: String,
+}
+
+/// Inventory completed platform-specific caches only. The legacy global
+/// version file is not proof of any installed or usable runner.
+pub(crate) fn verified_cache_inventory(cache_dir: &Path) -> Result<Vec<VerifiedCache>> {
+    let entries = match std::fs::read_dir(cache_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut result = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() { continue; }
+        let name = entry.file_name();
+        let Some(name) = name.to_str().and_then(|name| name.strip_prefix("runner-")) else { continue; };
+        let Some((version, target)) = name.split_once('-') else { continue; };
+        let os = match target {
+            "native-win-x64" | "native-win-arm64" => "win",
+            "native-osx-x64" | "native-osx-arm64" => "osx",
+            "native-linux-x64" | "native-linux-arm64" | "linux-x64" | "linux-arm64" | "linux-arm" => "linux",
+            _ => continue,
+        };
+        if version.starts_with('v') || crate::updater::parse_runner_version(version).is_none() || !cache_is_ready(&entry.path(), os) { continue; }
+        result.push(VerifiedCache { version: version.into(), target: target.into() });
+    }
+    result.sort_by(|a,b| a.target.cmp(&b.target).then_with(|| crate::updater::parse_runner_version(&b.version).cmp(&crate::updater::parse_runner_version(&a.version))));
+    Ok(result)
+}
+
 fn latest_verified_cache(
     cache_dir: &Path,
     os: &str,
@@ -169,6 +203,30 @@ fn latest_verified_cache(
         }
     }
     Ok(best.map(|(_, version, path)| (version, path)))
+}
+
+#[cfg(test)]
+#[test]
+fn inventory_excludes_incomplete_unknown_and_legacy_caches() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, ready, os) in [
+        ("runner-2.9.0-linux-x64", true, "linux"),
+        ("runner-2.10.0-linux-x64", true, "linux"),
+        ("runner-2.99.0-linux-arm64", false, "linux"),
+        ("runner-2.11.0-native-win-x64", true, "win"),
+        ("runner-2.88.0", true, "linux"),
+        ("runner-2.77.0-unknown-x64", true, "linux"),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        for script in ["run", "config"] {
+            std::fs::write(path.join(runner_script_name(os, script)), b"fixture").unwrap();
+        }
+        if ready { std::fs::write(path.join(CACHE_READY_MARKER), VERIFIED_MARKER).unwrap(); }
+    }
+    let entries = verified_cache_inventory(dir.path()).unwrap();
+    assert_eq!(entries.iter().map(|e| (e.target.as_str(), e.version.as_str())).collect::<Vec<_>>(),
+        vec![("linux-x64", "2.10.0"), ("linux-x64", "2.9.0"), ("native-win-x64", "2.11.0")]);
 }
 
 #[cfg(test)]
