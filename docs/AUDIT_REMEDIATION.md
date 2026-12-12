@@ -1,6 +1,6 @@
 # Audit remediation tracker — #50–#56
 
-Status: **in progress; do not merge or publish yet**. 12 implemented/unverified, 31 partial, 9 open; 0 verified complete.
+Status: **in progress; do not merge or publish yet**. 12 implemented/unverified, 33 partial, 7 open; 0 verified complete.
 
 Base: `8289bd9294b67b77b6df95ac1b7cb36ae977b275`.
 Working branch: `audit/fix-50-56`.
@@ -21,7 +21,7 @@ All 52 original acceptance items remain open in their Issues. This tracker recor
 
 ## [Issue #51](https://github.com/lgg/homerun/issues/51)
 
-- [ ] **51.1 — High — macOS service install is not transactional** — Open. Complete the original acceptance criteria.
+- [ ] **51.1 — High — macOS service install is not transactional** — Partial. Transactional LaunchAgent installation snapshots prior plist and rolls back failed load after checking/unloading candidate; refuses conflicting loaded configuration and handles loaded service without plist. Regression tests added; native launchd verification and self-unload lifecycle remain.
 - [ ] **51.2 — High — legacy scan endpoints bypass admission and cancellation** — Implemented, unverified. Legacy local/remote scans share registered admission, cancellation and cleanup. Added cancellation/conflict regression; not executed.
 - [ ] **51.3 — Medium — runner archive validation stops at compressed size** — Partial. ZIP expanded-byte/entry bounds, path checks, SHA-256 metadata verification, cache marker migration and tar deadline added. Still need tar expanded-byte/entry bounds and bounded ZIP extraction time; test real official archives and old-cache migration.
 - [ ] **51.4 — Medium — partial log writes corrupt record framing** — Partial. Complete record serialization, interrupted-tail repair and rollback with writable files on Windows. Added incomplete-tail regression. Still need deterministic injected partial-write failure coverage.
@@ -75,7 +75,7 @@ All 52 original acceptance items remain open in their Issues. This tracker recor
 - [ ] **56.4 — Medium — mutable build and release action references** — Open. Complete the original acceptance criteria.
 - [ ] **56.5 — Medium — Docker floating image tags can regress or disagree** — Open. Complete the original acceptance criteria.
 - [ ] **56.6 — High — secret-bearing Docker environment is persisted and returned as ordinary config** — Partial. Registration token confined to short-lived helper; runtime receives no registration credential, reserved environment overrides rejected. Secret references/storage/redaction for ordinary extra_env remain.
-- [ ] **56.7 — Medium — container runner architecture follows application host, not Docker image** — Open. Complete the original acceptance criteria.
+- [ ] **56.7 — Medium — container runner architecture follows application host, not Docker image** — Partial. Inspect actual Linux image architecture and immutable ID, use corresponding x64/arm64 cache, verify installed listener ELF architecture before launch; reject mismatches. Unit regressions added; real multi-architecture Docker and existing-runner migration verification remain.
 - [ ] **56.8 — Medium — private-registry pull does not use Docker login credentials** — Partial. Private-registry pre-pull requirement explicitly documented and surfaced on pull errors. Need mocked Docker success/error regression.
 - [ ] **56.9 — High — first-time development setup creates an invalid configuration** — Partial. Removed invalid first-time config creation from setup. Daemon initializes its schema; existing configuration untouched. Need fresh-home and existing-settings regression.
 - [ ] **56.10 — Medium — documented source build prerequisites contradict resolved dependencies** — Partial. README now specifies stable Rust without unproven MSRV and Node 24 (CI major); locked builds/npm ci, setup checks Node/Cargo and only checks Xcode on macOS. Verify resolved prerequisites and fresh-home setup.
