@@ -88,11 +88,7 @@ pub async fn get_latest_runner_version() -> Result<String> {
 /// Returns the path to the versioned runner directory.
 pub async fn ensure_runner_binary(cache_dir: &Path) -> Result<PathBuf> {
     let (os, arch) = detect_platform();
-    let version = get_latest_runner_version()
-        .await
-        .context("Failed to determine latest runner version")?;
-    let runner_dir = cache_dir.join(format!("runner-{version}-native-{os}-{arch}"));
-    fetch_and_cache(runner_dir, &version, os, arch).await
+    ensure_versioned_runner(cache_dir, os, arch, &format!("-native-{os}-{arch}")).await
 }
 
 fn validate_container_arch(arch: &str) -> Result<()> {
@@ -112,11 +108,96 @@ fn validate_container_arch(arch: &str) -> Result<()> {
 /// never collides with (or reuses) the host-native cache entry.
 pub async fn ensure_runner_binary_for_container(cache_dir: &Path, arch: &str) -> Result<PathBuf> {
     validate_container_arch(arch)?;
-    let version = get_latest_runner_version()
-        .await
-        .context("Failed to determine latest runner version")?;
-    let runner_dir = cache_dir.join(format!("runner-{version}-linux-{arch}"));
-    fetch_and_cache(runner_dir, &version, "linux", arch).await
+    ensure_versioned_runner(cache_dir, "linux", arch, &format!("-linux-{arch}")).await
+}
+
+async fn ensure_versioned_runner(
+    cache_dir: &Path,
+    os: &str,
+    arch: &str,
+    suffix: &str,
+) -> Result<PathBuf> {
+    match get_latest_runner_version().await {
+        Ok(version) => {
+            let runner_dir = cache_dir.join(format!("runner-{version}{suffix}"));
+            fetch_and_cache(runner_dir, &version, os, arch).await
+        }
+        Err(upstream) => {
+            let cache_dir = cache_dir.to_owned();
+            let os = os.to_owned();
+            let suffix = suffix.to_owned();
+            let fallback = tokio::task::spawn_blocking(move || {
+                latest_verified_cache(&cache_dir, &os, &suffix)
+            })
+            .await
+            .context("Runner cache lookup task failed")??;
+            if let Some((version, path)) = fallback {
+                tracing::warn!(%upstream, %version, "Latest runner release unavailable; using verified platform cache");
+                Ok(path)
+            } else {
+                Err(upstream).context("Latest runner release unavailable and no verified platform cache exists")
+            }
+        }
+    }
+}
+
+fn latest_verified_cache(
+    cache_dir: &Path,
+    os: &str,
+    suffix: &str,
+) -> Result<Option<(String, PathBuf)>> {
+    let entries = match std::fs::read_dir(cache_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut best: Option<([u64; 3], String, PathBuf)> = None;
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(version) = name.to_str()
+            .and_then(|name| name.strip_prefix("runner-"))
+            .and_then(|name| name.strip_suffix(suffix)) else { continue; };
+        let Some(parsed) = crate::updater::parse_runner_version(version) else { continue; };
+        if version.starts_with('v') || !cache_is_ready(&entry.path(), os) {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(previous, _, _)| parsed > *previous) {
+            best = Some((parsed, version.to_owned(), entry.path()));
+        }
+    }
+    Ok(best.map(|(_, version, path)| (version, path)))
+}
+
+#[cfg(test)]
+#[test]
+fn fallback_cache_uses_numeric_version_and_exact_target() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, complete) in [
+        ("runner-2.9.0-linux-x64", true),
+        ("runner-2.10.0-linux-x64", true),
+        ("runner-2.99.0-linux-x64", false),
+        ("runner-2.100.0-linux-arm64", true),
+        ("runner-2.101.0-native-linux-x64", true),
+        ("runner-invalid-linux-x64", true),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("run.sh"), b"").unwrap();
+        std::fs::write(path.join("config.sh"), b"").unwrap();
+        if complete {
+            std::fs::write(path.join(CACHE_READY_MARKER), VERIFIED_MARKER).unwrap();
+        }
+    }
+    let (version, path) = latest_verified_cache(dir.path(), "linux", "-linux-x64")
+        .unwrap()
+        .unwrap();
+    assert_eq!(version, "2.10.0");
+    assert_eq!(path, dir.path().join("runner-2.10.0-linux-x64"));
+    assert!(latest_verified_cache(dir.path(), "linux", "-linux-arm").unwrap().is_none());
 }
 
 /// Shared download/extract/cache logic for a given `(os, arch)` runner build,
