@@ -292,9 +292,10 @@ mod tests {
             .await
             .unwrap();
         // Model an install admitted before the mutation barrier closed.
-        crate::api::service::install_service(State(state.clone()))
+        let axum::Json(installed) = crate::api::service::install_service(State(state.clone()))
             .await
             .unwrap();
+        assert_eq!(installed["status"], "installed");
         let error = drain_and_shutdown(&state, false).await.unwrap_err();
         assert!(error.to_string().contains("installed during shutdown"));
         assert!(!state.shutdown.is_cancelled());
@@ -306,9 +307,10 @@ mod tests {
             .await
             .unwrap();
         state.runner_manager.cancel_shutdown_operation().await;
-        crate::api::service::uninstall_service(State(state.clone()))
+        let axum::Json(uninstalled) = crate::api::service::uninstall_service(State(state.clone()))
             .await
             .unwrap();
+        assert_eq!(uninstalled["status"], "uninstalled");
         let (status, _) = shutdown_with_service_status(state.clone(), false)
             .await
             .unwrap();

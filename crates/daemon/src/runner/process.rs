@@ -578,7 +578,7 @@ mod tests {
         .is_err());
         let (_exit, receiver) = tokio::sync::watch::channel(false);
         assert!(wait_for_native_readiness(
-            || std::future::pending::<Result<bool>>(),
+            std::future::pending::<Result<bool>>,
             receiver,
             Duration::from_millis(20),
             Duration::from_millis(1)

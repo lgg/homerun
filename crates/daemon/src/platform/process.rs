@@ -464,7 +464,8 @@ fn unix_child_exited_unreaped(pid: u32) -> Result<bool> {
         )
     };
     if result != 0 {
-        return Err(std::io::Error::last_os_error().into());
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("Cannot inspect unreaped Unix child {pid}"));
     }
     Ok(unsafe { info.si_pid() } != 0)
 }
@@ -480,10 +481,20 @@ fn signal_owned_unix_group(pid: u32, signal: i32) -> Result<()> {
     }
     let error = std::io::Error::last_os_error();
     if error.raw_os_error() == Some(libc::ESRCH) {
-        Ok(())
-    } else {
-        Err(error.into())
+        return Ok(());
     }
+    // Darwin killpg1 returns EPERM for an existing group containing
+    // only zombies, not just for a genuine permission denial. The
+    // unreaped root reserves the group ID. Only accept that result
+    // after proving the root exited and no live group member remains.
+    #[cfg(target_os = "macos")]
+    if error.raw_os_error() == Some(libc::EPERM)
+        && unix_child_exited_unreaped(pid)?
+        && !unix_session_live_members(pid)?.0
+    {
+        return Ok(());
+    }
+    Err(error).with_context(|| format!("Cannot signal owned Unix process group {group}"))
 }
 
 #[cfg(target_os = "linux")]
@@ -2429,6 +2440,26 @@ mod tests {
             (false, 18, 18)
         );
         assert!(linux_stat_group("malformed").is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn darwin_zombie_only_group_can_be_reaped() {
+        let mut command = tokio::process::Command::new("/usr/bin/true");
+        configure_process_group(&mut command);
+        let mut child = command.spawn().unwrap();
+        let leader = child.id().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !unix_child_exited_unreaped(leader).unwrap() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(unix_session_live_members(leader).unwrap(), (false, false));
+        signal_owned_unix_group(leader, libc::SIGTERM).unwrap();
+        signal_owned_unix_group(leader, libc::SIGKILL).unwrap();
+        assert!(child.wait().await.unwrap().success());
     }
 
     #[cfg(unix)]

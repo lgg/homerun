@@ -32,7 +32,7 @@ use tokio::sync::{broadcast, watch, Mutex, Notify, RwLock};
 /// Docker container. `RunnerManager`'s state machine, log streaming, and
 /// stop/monitor plumbing operate on either uniformly past this point.
 enum RunningProcess {
-    Native(crate::platform::process::OwnedChild),
+    Native(Box<crate::platform::process::OwnedChild>),
     Container {
         docker: bollard::Docker,
         container_id: String,
@@ -872,7 +872,6 @@ impl RunnerManager {
                 let diag_dir = work_dir.join("_diag");
                 let watcher_manager = manager.clone();
                 let watcher_id = rid.clone();
-                let step_watcher = manager.step_watcher.clone();
                 let watcher_work_dir = work_dir.clone();
                 let watcher_exit = exit_tx.subscribe();
                 tokio::spawn(async move {
@@ -881,7 +880,6 @@ impl RunnerManager {
                         &watcher_id,
                         &diag_dir,
                         &watcher_work_dir,
-                        step_watcher,
                         watcher_exit,
                         None,
                         None,
@@ -1002,11 +1000,11 @@ impl RunnerManager {
         runner_id: &str,
         diag_dir: &std::path::Path,
         work_dir: &std::path::Path,
-        step_watcher: WorkerLogWatcher,
         exited: watch::Receiver<bool>,
         mut ready: Option<watch::Receiver<bool>>,
         initial_cursor: Option<Option<(std::path::PathBuf, log_tail::TailCursor)>>,
     ) {
+        let step_watcher = manager.step_watcher.clone();
         let (mut current_log, mut file_offset, mut needs_initial_seek) = match initial_cursor {
             Some(Some((path, cursor))) => (Some(path), cursor, false),
             Some(None) => (None, log_tail::TailCursor::default(), false),
@@ -2639,7 +2637,13 @@ impl RunnerManager {
             let stdout = child.stdout.take().map(|s| Box::pin(s) as BoxedRead);
             let stderr = child.stderr.take().map(|s| Box::pin(s) as BoxedRead);
             let pid = child.id();
-            (RunningProcess::Native(child), stdout, stderr, pid, None)
+            (
+                RunningProcess::Native(Box::new(child)),
+                stdout,
+                stderr,
+                pid,
+                None,
+            )
         };
 
         // Publish ownership before waiting for native readiness. A spawned
@@ -3048,7 +3052,6 @@ impl RunnerManager {
             let rid = id.to_string();
             let diag_dir = config.work_dir.join("_diag");
             let wd = config.work_dir.clone();
-            let sw = self.step_watcher.clone();
             let watcher_exit = exit_tx.subscribe();
             tokio::spawn(async move {
                 Self::tail_diag_logs(
@@ -3056,7 +3059,6 @@ impl RunnerManager {
                     &rid,
                     &diag_dir,
                     &wd,
-                    sw,
                     watcher_exit,
                     Some(ready_rx),
                     Some(initial_diag),
@@ -6589,7 +6591,13 @@ name"
         );
 
         // A stale watcher must not expose the preceding job after completion.
-        manager.runners.write().await.get_mut(runner_id).unwrap().state = RunnerState::Online;
+        manager
+            .runners
+            .write()
+            .await
+            .get_mut(runner_id)
+            .unwrap()
+            .state = RunnerState::Online;
         assert!(manager.get_steps(runner_id).await.is_none());
         manager
             .step_watcher
