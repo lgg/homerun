@@ -192,16 +192,24 @@ fn listening_line(line: &str) -> bool {
 }
 
 async fn wait_until_listening(docker: &Docker, id: &str) -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(90), async {
+    wait_until_listening_with_timeout(docker, id, Duration::from_secs(90)).await
+}
+
+async fn wait_until_listening_with_timeout(docker: &Docker, id: &str, timeout: Duration) -> Result<()> {
+    tokio::time::timeout(timeout, async {
         let options = LogsOptionsBuilder::new().follow(true).stdout(true).stderr(true).build();
         let mut stream = docker.logs(id, Some(options));
         let mut pending = Vec::new();
         let mut overflow = false;
         while let Some(frame) = stream.next().await {
-            if let LogOutput::StdOut { message } = frame? {
+            if let LogOutput::StdOut { message } = frame.map_err(|error| safe_container_error("readiness logs", id, &error))? {
                 for byte in message {
                     if byte == b'\n' {
                         if !overflow && std::str::from_utf8(&pending).is_ok_and(listening_line) {
+                            let container = docker.inspect_container(id, None).await
+                                .map_err(|error| safe_container_error("readiness inspection", id, &error))?;
+                            anyhow::ensure!(container.state.as_ref().and_then(|state| state.running) == Some(true),
+                                "Container exited before readiness was confirmed");
                             return Ok(());
                         }
                         pending.clear();
@@ -994,6 +1002,90 @@ mod tests {
         assert!(validate_container_environment(&legacy).is_err());
         store.delete("fixture").await.unwrap();
         assert!(resolve_container_environment(&config, &store).await.is_err());
+    }
+
+    fn docker_fixture_frame(channel: u8, data: &[u8]) -> Vec<u8> {
+        let mut frame = vec![channel, 0, 0, 0];
+        frame.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        frame.extend_from_slice(data);
+        frame
+    }
+
+    #[tokio::test]
+    async fn docker_registration_and_readiness_are_ordered_and_cleaned_up() {
+        use axum::{body::{Body, to_bytes}, http::{Request, StatusCode}, response::IntoResponse, Router};
+        use std::sync::{Arc, Mutex};
+        for scenario in 0..4 {
+            let operations = Arc::new(Mutex::new(Vec::<String>::new()));
+            let observed = operations.clone();
+            let app = Router::new().fallback(move |request: Request<Body>| {
+                let observed = observed.clone();
+                async move {
+                    let path = request.uri().path().to_owned();
+                    let query = request.uri().query().unwrap_or("").to_owned();
+                    let method = request.method().clone();
+                    if path.contains("/images/") && path.ends_with("/json") {
+                        return axum::Json(serde_json::json!({"Id":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","Os":"linux","Architecture":"amd64"})).into_response();
+                    }
+                    if path.ends_with("/containers/create") {
+                        let registration = query.contains("homerun-configure-");
+                        let body = to_bytes(request.into_body(), 65536).await.unwrap();
+                        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        let env = body["Env"].as_array().unwrap();
+                        if registration {
+                            assert!(env.iter().any(|value| value.as_str() == Some("HOMERUN_RUNNER_TOKEN=synthetic-registration")));
+                        } else {
+                            assert!(!env.iter().any(|value| value.as_str().unwrap_or("").contains("synthetic-registration")));
+                            assert!(observed.lock().unwrap().iter().any(|op| op == "remove-helper"));
+                        }
+                        let id = if registration { "helper" } else { "runtime" };
+                        observed.lock().unwrap().push(format!("create-{id}"));
+                        return (StatusCode::CREATED, axum::Json(serde_json::json!({"Id":id,"Warnings":[]}))).into_response();
+                    }
+                    if path.ends_with("/containers/helper/start") || path.ends_with("/containers/runtime/start") {
+                        observed.lock().unwrap().push(if path.contains("/helper/") {"start-helper".into()} else {"start-runtime".into()});
+                        return StatusCode::NO_CONTENT.into_response();
+                    }
+                    if path.ends_with("/containers/helper/wait") {
+                        observed.lock().unwrap().push("wait-helper".into());
+                        return axum::Json(serde_json::json!({"StatusCode":if scenario == 1 {7} else {0}})).into_response();
+                    }
+                    if method == axum::http::Method::DELETE && (path.ends_with("/containers/helper") || path.ends_with("/containers/runtime")) {
+                        observed.lock().unwrap().push(if path.ends_with("/helper") {"remove-helper".into()} else {"remove-runtime".into()});
+                        return StatusCode::NO_CONTENT.into_response();
+                    }
+                    if path.ends_with("/containers/runtime/logs") {
+                        observed.lock().unwrap().push("runtime-logs".into());
+                        let data = if scenario == 2 {
+                            docker_fixture_frame(1, b"registration failed\n")
+                        } else {
+                            [docker_fixture_frame(1, b"Listening for "), docker_fixture_frame(1, b"Jobs\n")].concat()
+                        };
+                        return (StatusCode::OK, [("content-type","application/vnd.docker.raw-stream")], data).into_response();
+                    }
+                    if path.ends_with("/containers/runtime/json") {
+                        return axum::Json(serde_json::json!({"Id":"runtime","State":{"Running":scenario != 3}})).into_response();
+                    }
+                    (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({"message":"missing"}))).into_response()
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let docker = Docker::connect_with_http(&format!("http://{address}"), 5, bollard::API_DEFAULT_VERSION).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let result = configure_and_start_container(&docker, dir.path(), "fixture:latest", "https://github.com/o/r", "synthetic-registration", "fixture", &[], &[]).await;
+            if scenario == 0 { assert_eq!(result.unwrap().container_id, "runtime"); }
+            else { assert!(result.is_err()); }
+            let operations = operations.lock().unwrap();
+            assert!(operations.starts_with(&["create-helper".into(), "start-helper".into(), "wait-helper".into(), "remove-helper".into()]));
+            if scenario == 1 {
+                assert!(!operations.iter().any(|op| op == "create-runtime"));
+            } else if scenario != 0 {
+                assert!(operations.iter().any(|op| op == "remove-runtime"));
+            }
+            server.abort();
+        }
     }
 
     #[test]
