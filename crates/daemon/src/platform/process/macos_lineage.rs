@@ -184,6 +184,9 @@ impl Journal {
     }
 
     fn flush(&self) -> Result<()> {
+        if self.dirty.is_empty() {
+            return Ok(());
+        }
         for number in &self.dirty {
             let path = self.path.join(format!("{number:016x}"));
             crate::persistence::atomic_write(&path, &self.pages[number], Some(0o600))?;

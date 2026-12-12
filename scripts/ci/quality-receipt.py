@@ -37,7 +37,7 @@ def local_evidence():
         "rustc": command("rustc", "-vV"),
         "cargo": command("cargo", "-V"),
         "node": command("node", "--version"),
-        "npm": command("npm", "--version"),
+        "npm": command("npm.cmd" if os.name == "nt" else "npm", "--version"),
     }
 
 

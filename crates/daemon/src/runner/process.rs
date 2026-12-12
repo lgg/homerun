@@ -266,7 +266,6 @@ pub async fn start_runner(runner_dir: &Path, preserve: bool) -> Result<OwnedChil
         cmd.env("PATH", path);
     }
 
-    #[cfg(windows)]
     if preserve {
         // Service runners outlive this daemon. A daemon-owned output pipe
         // would become broken after exit; use the existing _diag watcher

@@ -76,11 +76,8 @@ fn matches_runner_script(arg: &std::ffi::OsStr, script: &Path) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessIdentity {
     pub pid: u32,
-    #[cfg(windows)]
-    started_at: u64,
     root_script: bool,
     listener: bool,
-    #[cfg(unix)]
     birth: u64,
 }
 
@@ -104,6 +101,10 @@ async fn discover_runner_processes(runner_dir: &Path) -> Result<Vec<ProcessIdent
                 .with_cmd(UpdateKind::Always)
                 .with_exe(UpdateKind::Always)
                 .with_cwd(UpdateKind::Always),
+        );
+        anyhow::ensure!(
+            system.process(sysinfo::Pid::from_u32(std::process::id())).is_some(),
+            "Native process enumeration did not include the daemon"
         );
         let mut matches = Vec::new();
         for (pid, process) in system.processes() {
@@ -129,17 +130,13 @@ async fn discover_runner_processes(runner_dir: &Path) -> Result<Vec<ProcessIdent
                     .is_some_and(runner_binary_name)
             });
             if is_script || is_runner {
-                #[cfg(unix)]
                 let birth = match native_process_birth(pid.as_u32())? {
                     Some(birth) => birth,
                     None => continue,
                 };
                 matches.push(ProcessIdentity {
                     pid: pid.as_u32(),
-                    #[cfg(windows)]
-                    started_at: process.start_time(),
                     root_script: is_script,
-                    #[cfg(unix)]
                     birth,
                     listener: is_runner && process.exe().and_then(Path::file_name)
                         .and_then(|name| name.to_str()).is_some_and(|name| {
@@ -283,43 +280,54 @@ fn native_process_birth(pid: u32) -> Result<Option<u64>> {
     Ok(macos_identity::Identity::read(pid)?.map(|identity| identity.unique_id()))
 }
 
+#[cfg(windows)]
+fn native_process_birth(pid: u32) -> Result<Option<u64>> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE,
+    };
+
+    let handle = unsafe {
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid)
+    };
+    if handle.is_null() {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            return Ok(None);
+        }
+        return Err(error).context("Cannot open process creation identity");
+    }
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    match unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } {
+        WAIT_OBJECT_0 => return Ok(None),
+        WAIT_TIMEOUT => {}
+        _ => return Err(std::io::Error::last_os_error().into()),
+    }
+    let mut created: FILETIME = unsafe { std::mem::zeroed() };
+    let mut exited = created;
+    let mut kernel = created;
+    let mut user = created;
+    if unsafe {
+        GetProcessTimes(handle.as_raw_handle(), &mut created, &mut exited, &mut kernel, &mut user)
+    } == 0 {
+        return Err(std::io::Error::last_os_error()).context("Cannot read process creation identity");
+    }
+    match unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } {
+        WAIT_OBJECT_0 => Ok(None),
+        WAIT_TIMEOUT => Ok(Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))),
+        _ => Err(std::io::Error::last_os_error().into()),
+    }
+}
+
 impl ProcessIdentity {
-    #[cfg(unix)]
     pub async fn is_current(self) -> Result<bool> {
         tokio::task::spawn_blocking(move || {
             Ok(native_process_birth(self.pid)? == Some(self.birth))
         })
         .await
         .context("Native process birth inspection failed")?
-    }
-
-    #[cfg(windows)]
-    pub async fn is_current(self) -> Result<bool> {
-        let start = tokio::task::spawn_blocking(move || {
-            use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
-            let pid = Pid::from_u32(self.pid);
-            let mut system = System::new();
-            system.refresh_processes_specifics(
-                ProcessesToUpdate::Some(&[pid]),
-                true,
-                ProcessRefreshKind::nothing(),
-            );
-            system.process(pid).map(|process| {
-                (
-                    process.start_time(),
-                    process.status() == ProcessStatus::Zombie,
-                )
-            })
-        })
-        .await
-        .context("Process identity inspection failed")?;
-        match start {
-            Some((started_at, zombie)) => Ok(!zombie && started_at == self.started_at),
-            None if process_is_alive(self.pid).await? => {
-                anyhow::bail!("Cannot verify identity of live process {}", self.pid)
-            }
-            None => Ok(false),
-        }
     }
 }
 
@@ -711,6 +719,11 @@ impl NativeRunScope {
             read_native_run_scope(directory)?.as_deref() == Some(self.id.as_str()),
             "Native runtime ownership changed during admission rollback"
         );
+        // The reservation itself belongs to the new ownership protocol.
+        // Persist that fact before removal so a saved Error/desired-running
+        // snapshot cannot be mistaken for an unknown pre-protocol runtime.
+        // NativeRunScope::begin refuses a pending legacy migration.
+        crate::persistence::atomic_write(&directory.join(NATIVE_LEGACY_MIGRATION), b"confirmed-v1\n", Some(0o600))?;
         std::fs::remove_file(&self.path)?;
         crate::persistence::sync_parent(&self.path)
     }
@@ -1831,7 +1844,8 @@ mod tests {
         let mut command = tokio::process::Command::new(directory.path().join("nonexistent-runner-fixture"));
         assert!(spawn_owned_runtime(&mut command, directory.path(), false).await.is_err());
         assert!(read_native_run_scope(directory.path()).unwrap().is_none());
-        assert!(migration_status(directory.path()).unwrap().is_none());
+        assert_eq!(migration_status(directory.path()).unwrap().as_deref(), Some("confirmed-v1\n"));
+        prepare_legacy_native_migration(directory.path(), true).await.unwrap();
         #[cfg(target_os = "macos")]
         macos_lineage::ensure_no_record(directory.path()).unwrap();
         #[cfg(target_os = "linux")]
@@ -2022,36 +2036,15 @@ mod tests {
     #[tokio::test]
     async fn stale_identity_does_not_match_live_pid() {
         let pid = std::process::id();
-        #[cfg(unix)]
         let birth = native_process_birth(pid).unwrap().unwrap();
-        #[cfg(windows)]
-        let started_at = tokio::task::spawn_blocking(move || {
-            use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-            let pid = Pid::from_u32(pid);
-            let mut system = System::new();
-            system.refresh_processes_specifics(
-                ProcessesToUpdate::Some(&[pid]),
-                true,
-                ProcessRefreshKind::nothing(),
-            );
-            system.process(pid).unwrap().start_time()
-        })
-        .await
-        .unwrap();
         let identity = ProcessIdentity {
             pid,
-            #[cfg(windows)]
-            started_at,
-            #[cfg(unix)]
             birth,
             root_script: false,
             listener: false,
         };
         assert!(identity.is_current().await.unwrap());
         assert!(!ProcessIdentity {
-            #[cfg(windows)]
-            started_at: started_at.saturating_add(1),
-            #[cfg(unix)]
             birth: birth.wrapping_add(1),
             ..identity
         }

@@ -2378,7 +2378,10 @@ impl RunnerManager {
 
         let mut native_registration = None;
         let mut docker_telemetry = None;
-        #[cfg(windows)]
+        // Native service runners use diagnostic logs independent of the
+        // daemon's output pipes. Windows App runners already use this path.
+        let use_diag = config.mode != RunnerMode::Container
+            && (cfg!(windows) || config.mode == RunnerMode::Service);
         let mut initial_diag = None;
         type BoxedRead = Pin<Box<dyn AsyncRead + Send>>;
         let (running, stdout, stderr, pid, container_id): (
@@ -2424,8 +2427,7 @@ impl RunnerManager {
             .context("Failed to configure runner")?;
 
             native_registration = Some(process::registered_runner_id(&config.work_dir, &config.name).await?);
-            #[cfg(windows)]
-            {
+            if use_diag {
                 let latest = std::fs::read_dir(config.work_dir.join("_diag")).ok().and_then(|entries|
                     entries.filter_map(|entry| entry.ok())
                         .filter(|entry| entry.file_name().to_string_lossy().starts_with("Runner_"))
@@ -2529,7 +2531,7 @@ impl RunnerManager {
 
         // 5c. Spawn log reader tasks
         if let Some(stdout) = stdout {
-            let parse_stdout_events = !cfg!(windows) || config.mode == RunnerMode::Container;
+            let parse_stdout_events = !use_diag;
             let runners = self.runners.clone();
             let step_watcher = self.step_watcher.clone();
             let event_tx_stdout = self.event_tx.clone();
@@ -2774,11 +2776,9 @@ impl RunnerManager {
             });
         }
 
-        // 5d. On Windows, stdout piping through cmd.exe wrappers is unreliable
-        // (Runner.Listener.exe output doesn't flow through the piped cmd.exe stdout).
-        // Spawn diag log tailing as the primary job-event detection mechanism.
-        #[cfg(windows)]
-        if config.mode != RunnerMode::Container {
+        // Diagnostic logs remain available when a service outlives the daemon.
+        // For Windows App mode they also avoid relying on cmd.exe output.
+        if use_diag {
             let mgr = self.clone();
             let rid = id.to_string();
             let diag_dir = config.work_dir.join("_diag");
