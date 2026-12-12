@@ -671,6 +671,7 @@ impl RunnerManager {
                             history::save_async(&self.config.history_dir(), runner_id, entries)
                                 .await
                         {
+                            self.dirty_history.lock().await.insert(runner_id.clone());
                             tracing::warn!("Failed to backfill job_number for {runner_id}: {e}");
                         }
                     }
@@ -2089,7 +2090,7 @@ impl RunnerManager {
             let runner = runners
                 .get_mut(id)
                 .ok_or_else(|| anyhow::anyhow!("Runner not found"))?;
-            if !runner.state.can_transition_to(&state) {
+            if runner.state != state && !runner.state.can_transition_to(&state) {
                 bail!(
                     "Invalid state transition: {:?} -> {:?}",
                     runner.state,
@@ -3255,7 +3256,7 @@ impl RunnerManager {
             runner.last_completed_job = entries.last().map(history::completed_job);
         }
         let mut dirty = self.dirty_history.lock().await;
-        match history::save_async(&self.config.history_dir(), runner_id, entries).await {
+        match history::save_completion_async(&self.config.history_dir(), runner_id, entries).await {
             Ok(()) => { dirty.remove(runner_id); }
             Err(error) => {
                 dirty.insert(runner_id.to_string());
@@ -3283,7 +3284,7 @@ impl RunnerManager {
                 continue;
             }
             if let Some(entries) = hist.get(&id) {
-                if let Err(error) = history::save_async(&self.config.history_dir(), &id, entries).await {
+                if let Err(error) = history::save_completion_async(&self.config.history_dir(), &id, entries).await {
                     failures.push(format!("{id}: {error:#}"));
                     continue;
                 }

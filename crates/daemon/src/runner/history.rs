@@ -70,6 +70,21 @@ pub fn save(history_dir: &Path, runner_id: &str, entries: &[JobHistoryEntry]) ->
     crate::persistence::atomic_write(&path, content.as_bytes(), Some(0o600))
 }
 
+/// Completion writes are retriable, so uncertain directory durability must
+/// remain dirty even when the new contents are already visible.
+fn save_completion(history_dir: &Path, runner_id: &str, entries: &[JobHistoryEntry]) -> Result<()> {
+    save(history_dir, runner_id, entries)?;
+    crate::persistence::sync_parent(&history_dir.join(format!("{runner_id}.json")))
+}
+
+pub async fn save_completion_async(history_dir: &Path, runner_id: &str, entries: &[JobHistoryEntry]) -> Result<()> {
+    let directory = history_dir.to_path_buf();
+    let id = runner_id.to_string();
+    let entries = entries.to_vec();
+    tokio::task::spawn_blocking(move || save_completion(&directory, &id, &entries))
+        .await.context("history completion persistence task failed")?
+}
+
 pub async fn save_async(
     history_dir: &Path,
     runner_id: &str,
@@ -230,6 +245,19 @@ mod tests {
             run_attempt: None,
             job_number: 0,
         }
+    }
+
+    #[test]
+    fn completion_retry_preserves_observed_job_identity() {
+        let tmp = TempDir::new().unwrap();
+        let entry = make_entry("completed");
+        let mut entries = Vec::new();
+        append(&mut entries, entry, "runner");
+        save_completion(tmp.path(), "runner", &entries).unwrap();
+        save_completion(tmp.path(), "runner", &entries).unwrap();
+        let loaded = load_all(tmp.path()).unwrap();
+        assert_eq!(loaded["runner"].len(), 1);
+        assert_eq!(loaded["runner"][0].job_number, entries[0].job_number);
     }
 
     #[test]

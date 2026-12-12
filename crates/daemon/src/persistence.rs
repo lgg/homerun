@@ -21,6 +21,18 @@ fn temporary_path(path: &Path) -> Result<PathBuf> {
     )))
 }
 
+/// Confirm directory metadata durability after a replacement or unlink.
+pub(crate) fn sync_parent(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = path.parent().context("Persistence path has no parent directory")?;
+        File::open(parent)?.sync_all().context("Cannot sync persistence directory")?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 /// Write a small state file without exposing a partially-written destination.
 ///
 /// Write and sync a unique sibling file before replacing the destination with
