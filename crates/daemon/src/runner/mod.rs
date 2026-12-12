@@ -922,7 +922,7 @@ impl RunnerManager {
                     // First time: skip to end of existing file
                     // Seek and inspect the same byte boundary, even if a writer appends concurrently.
                     match log_tail::end_cursor(&log_path).await {
-                        Ok((len, incomplete)) => file_offset.reset(len, incomplete),
+                        Ok(cursor) => file_offset = cursor,
                         Err(error) => {
                             tracing::warn!(%error, "Cannot establish diagnostic log cursor");
                             continue;
@@ -2402,9 +2402,7 @@ impl RunnerManager {
                         .map(|entry| entry.path())
                 );
                 if let Some(path) = latest {
-                    let (len, incomplete) = log_tail::end_cursor(&path).await?;
-                    let mut cursor = log_tail::TailCursor::default();
-                    cursor.reset(len, incomplete);
+                    let cursor = log_tail::end_cursor(&path).await?;
                     initial_diag = Some((path, cursor));
                 }
             }

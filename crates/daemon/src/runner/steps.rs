@@ -227,10 +227,7 @@ impl WorkerLogWatcher {
                 state.file_offset.reset(0, false);
                 state.steps.clear();
             }
-            if file_len == state.file_offset.offset {
-                if state.job_started_at.is_some() {
-                    return true;
-                }
+            if file_len == state.file_offset.offset && state.job_started_at.is_none() {
                 // No new bytes — check if a newer log file appeared
                 if let Some(newer) = find_latest_worker_log(&state.work_dir) {
                     if newer != *log_path {
@@ -248,9 +245,18 @@ impl WorkerLogWatcher {
         }
 
         let log_path = state.log_path.as_ref().unwrap();
-        let Ok(new_text) = super::log_tail::read_appended(log_path, &mut state.file_offset).await
-        else {
-            return true;
+        let result = if state.job_started_at.is_some() {
+            super::log_tail::read_appended_pinned(log_path, &mut state.file_offset).await
+        } else {
+            super::log_tail::read_appended(log_path, &mut state.file_offset).await
+        };
+        let new_text = match result {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                state.steps.clear();
+                return false;
+            }
+            Err(_) => return true,
         };
 
         for line in new_text.lines() {

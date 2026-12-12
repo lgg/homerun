@@ -4,6 +4,37 @@ use std::path::Path;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 const MAX_READ: u64 = 256 * 1024;
+const ANCHOR_BYTES: u64 = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileIdentity(u64, u64);
+
+#[cfg(unix)]
+async fn file_identity(file: &tokio::fs::File) -> std::io::Result<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata().await?;
+    Ok(FileIdentity(metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+async fn file_identity(file: &tokio::fs::File) -> std::io::Result<FileIdentity> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+    let mut information: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(FileIdentity(information.dwVolumeSerialNumber as u64,
+        (information.nFileIndexHigh as u64) << 32 | information.nFileIndexLow as u64))
+}
+
+async fn boundary(file: &mut tokio::fs::File, offset: u64) -> std::io::Result<Vec<u8>> {
+    let count = offset.min(ANCHOR_BYTES);
+    file.seek(SeekFrom::Start(offset - count)).await?;
+    let mut bytes = vec![0; count as usize];
+    file.read_exact(&mut bytes).await?;
+    Ok(bytes)
+}
 
 /// Each poll reads a bounded chunk. Oversized records are discarded through
 /// their newline, never exposed as a synthetic complete job event.
@@ -11,23 +42,46 @@ const MAX_READ: u64 = 256 * 1024;
 pub(super) struct TailCursor {
     pub offset: u64,
     dropping_line: bool,
+    identity: Option<FileIdentity>,
+    anchor: Vec<u8>,
 }
 
 impl TailCursor {
     pub fn reset(&mut self, offset: u64, dropping_line: bool) {
         self.offset = offset;
         self.dropping_line = dropping_line;
+        self.identity = None;
+        self.anchor.clear();
     }
 }
 
 pub(super) async fn read_appended(path: &Path, cursor: &mut TailCursor) -> std::io::Result<String> {
+    read_inner(path, cursor, false).await
+}
+
+/// A worker log is pinned to one job. Unlike a general diagnostic tail,
+/// replacing/truncating it invalidates that binding instead of replaying it.
+pub(super) async fn read_appended_pinned(path: &Path, cursor: &mut TailCursor) -> std::io::Result<String> {
+    read_inner(path, cursor, true).await
+}
+
+async fn read_inner(path: &Path, cursor: &mut TailCursor, pinned: bool) -> std::io::Result<String> {
     let mut file = tokio::fs::File::open(path).await?;
-    if file.metadata().await?.len() < cursor.offset {
+    let identity = file_identity(&file).await?;
+    let replaced = cursor.identity.is_some_and(|previous| previous != identity);
+    let truncated = file.metadata().await?.len() < cursor.offset;
+    let overwritten = !replaced && !truncated && !cursor.anchor.is_empty()
+        && boundary(&mut file, cursor.offset).await? != cursor.anchor;
+    if replaced || truncated || overwritten {
+        if pinned {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Pinned worker log identity or boundary changed"));
+        }
         cursor.reset(0, false);
     }
+    cursor.identity = Some(identity);
     file.seek(SeekFrom::Start(cursor.offset)).await?;
     let mut bytes = Vec::new();
-    file.take(MAX_READ).read_to_end(&mut bytes).await?;
+    (&mut file).take(MAX_READ).read_to_end(&mut bytes).await?;
     let mut start = 0;
     if cursor.dropping_line {
         if let Some(newline) = bytes.iter().position(|byte| *byte == b'\n') {
@@ -35,6 +89,7 @@ pub(super) async fn read_appended(path: &Path, cursor: &mut TailCursor) -> std::
             cursor.dropping_line = false;
         } else {
             cursor.offset += bytes.len() as u64;
+            cursor.anchor = boundary(&mut file, cursor.offset).await?;
             return Ok(String::new());
         }
     }
@@ -48,6 +103,7 @@ pub(super) async fn read_appended(path: &Path, cursor: &mut TailCursor) -> std::
         None => 0,
     };
     cursor.offset += (start + consumed) as u64;
+    cursor.anchor = boundary(&mut file, cursor.offset).await?;
     if cursor.dropping_line {
         return Ok(String::new());
     }
@@ -64,14 +120,12 @@ pub(super) async fn read_appended(path: &Path, cursor: &mut TailCursor) -> std::
     Ok(result)
 }
 
-pub(super) async fn end_cursor(path: &Path) -> std::io::Result<(u64, bool)> {
+pub(super) async fn end_cursor(path: &Path) -> std::io::Result<TailCursor> {
     let mut file = tokio::fs::File::open(path).await?;
+    let identity = file_identity(&file).await?;
     let offset = file.metadata().await?.len();
-    if offset == 0 {
-        return Ok((0, false));
-    }
-    file.seek(SeekFrom::Start(offset - 1)).await?;
-    Ok((offset, file.read_u8().await? != b'\n'))
+    let anchor = boundary(&mut file, offset).await?;
+    Ok(TailCursor { offset, dropping_line: anchor.last().is_some_and(|byte| *byte != b'\n'), identity: Some(identity), anchor })
 }
 
 #[cfg(test)]
@@ -84,9 +138,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("runner.log");
         tokio::fs::write(&path, b"partial").await.unwrap();
-        let mut cursor = TailCursor::default();
-        let (offset, incomplete) = end_cursor(&path).await.unwrap();
-        cursor.reset(offset, incomplete);
+        let mut cursor = end_cursor(&path).await.unwrap();
         let mut file = tokio::fs::OpenOptions::new().append(true).open(&path).await.unwrap();
         file.write_all(b"WRITE LINE: Running job: fake\n\xffWRITE LINE: Running job: fake2\nreal\n").await.unwrap();
         file.flush().await.unwrap();
@@ -116,6 +168,23 @@ mod tests {
         tokio::fs::write(&path, bytes).await.unwrap();
         let mut cursor = TailCursor::default();
         assert_eq!(read_appended(&path, &mut cursor).await.unwrap(), "real\n");
+    }
+
+    #[tokio::test]
+    async fn replacement_and_regrowth_do_not_reuse_stale_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runner.log");
+        tokio::fs::write(&path, "original\n").await.unwrap();
+        let mut cursor = TailCursor::default();
+        let mut pinned = TailCursor::default();
+        assert_eq!(read_appended(&path, &mut cursor).await.unwrap(), "original\n");
+        assert_eq!(read_appended_pinned(&path, &mut pinned).await.unwrap(), "original\n");
+        tokio::fs::rename(&path, dir.path().join("old.log")).await.unwrap();
+        tokio::fs::write(&path, "replacement record\n").await.unwrap();
+        assert_eq!(read_appended(&path, &mut cursor).await.unwrap(), "replacement record\n");
+        assert_eq!(read_appended_pinned(&path, &mut pinned).await.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        tokio::fs::write(&path, "rewritten longer than before\n").await.unwrap();
+        assert_eq!(read_appended(&path, &mut cursor).await.unwrap(), "rewritten longer than before\n");
     }
 
     #[tokio::test]
