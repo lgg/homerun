@@ -2177,13 +2177,25 @@ impl RunnerManager {
         let already_configured = config.work_dir.join(".runner").try_exists()?
             || config.work_dir.join(".runner_migrated").try_exists()?;
 
+        let container_cfg = config.container.as_ref();
+        let docker_client = if config.mode == RunnerMode::Container {
+            Some(docker::connect()?)
+        } else {
+            None
+        };
+        let resolved_image = if let Some(client) = &docker_client {
+            let cc = container_cfg.context("Container runner has no image configuration")?;
+            Some(docker::resolve_runner_image(client, &cc.image).await?)
+        } else {
+            None
+        };
+
         if !already_configured {
             // First-time setup: download binary and copy to work_dir. Container
             // runners always need the Linux build — even bind-mounted into a
             // container launched from Docker Desktop on macOS/Windows, the
             // container itself runs a Linux kernel.
-            let cached_runner_dir = if config.mode == RunnerMode::Container {
-                let (_, arch) = binary::detect_platform();
+            let cached_runner_dir = if let Some((_, arch)) = &resolved_image {
                 binary::ensure_runner_binary_for_container(&self.config.cache_dir(), arch)
                     .await
                     .context("Failed to download Linux runner binary for container")?
@@ -2203,6 +2215,10 @@ impl RunnerManager {
             drop(permit);
         } else {
             tracing::info!("Runner {} already configured, skipping binary download", id);
+        }
+
+        if let Some((_, arch)) = &resolved_image {
+            docker::verify_listener_arch(&config.work_dir, arch)?;
         }
 
         // Kill any orphaned runner processes from a previous daemon session
@@ -2235,16 +2251,9 @@ impl RunnerManager {
             }
         };
 
-        // Container runners connect to Docker once up front; native runners
-        // never touch it.
-        let docker_client = if config.mode == RunnerMode::Container {
-            let client = docker::connect()?;
-            docker::stop_existing_runner(&client, &config.name, &config.work_dir).await?;
-            Some(client)
-        } else {
-            None
-        };
-        let container_cfg = config.container.as_ref();
+        if let Some(client) = &docker_client {
+            docker::stop_existing_runner(client, &config.name, &config.work_dir).await?;
+        }
         if self.auth_manager.is_some()
             && self.current_auth_token().await.as_deref() != Some(auth_token)
         {
@@ -2259,8 +2268,8 @@ impl RunnerManager {
                 .get_runner_remove_token(&config.repo_owner, &config.repo_name)
                 .await
                 .context("Failed to get runner removal token")?;
-            if let (Some(dc), Some(cc)) = (&docker_client, container_cfg) {
-                docker::deregister(dc, &config.work_dir, &cc.image, &removal.token)
+            if let (Some(dc), Some((image, _))) = (&docker_client, &resolved_image) {
+                docker::deregister(dc, &config.work_dir, image, &removal.token)
                     .await
                     .context("Failed to deregister existing container runner")?;
             } else {
@@ -2284,11 +2293,11 @@ impl RunnerManager {
             Option<BoxedRead>,
             Option<u32>,
             Option<String>,
-        ) = if let (Some(dc), Some(cc)) = (&docker_client, container_cfg) {
+        ) = if let (Some(dc), Some(cc), Some((image, _))) = (&docker_client, container_cfg, &resolved_image) {
             let container = docker::configure_and_start_container(
                 dc,
                 &config.work_dir,
-                &cc.image,
+                image,
                 &repo_url,
                 &reg.token,
                 &config.name,

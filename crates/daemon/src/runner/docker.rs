@@ -427,6 +427,45 @@ pub async fn wait_container(docker: &Docker, container_id: &str) -> Result<Optio
     }
 }
 
+fn linux_runner_arch(os: Option<&str>, architecture: Option<&str>) -> Result<&'static str> {
+    anyhow::ensure!(os == Some("linux"), "Runner container image must use Linux");
+    match architecture {
+        Some("amd64" | "x86_64") => Ok("x64"),
+        Some("arm64" | "aarch64") => Ok("arm64"),
+        other => anyhow::bail!("Unsupported container image architecture: {other:?}"),
+    }
+}
+
+pub async fn resolve_runner_image(docker: &Docker, image: &str) -> Result<(String, &'static str)> {
+    pull_image(docker, image).await?;
+    let info = docker.inspect_image(image).await.context("Cannot inspect runner image platform")?;
+    let arch = linux_runner_arch(info.os.as_deref(), info.architecture.as_deref())?;
+    let id = info.id.context("Runner image has no immutable image ID")?;
+    anyhow::ensure!(id.starts_with("sha256:") && id.len() == 71, "Invalid runner image ID");
+    Ok((id, arch))
+}
+
+/// Refuse to execute a previously installed Linux listener built for another
+/// architecture. The user can recreate the runner using the selected image.
+pub fn verify_listener_arch(work_dir: &Path, arch: &str) -> Result<()> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(work_dir.join("bin/Runner.Listener"))
+        .context("Cannot inspect installed Linux runner listener")?;
+    let mut header = [0u8; 20];
+    file.read_exact(&mut header)?;
+    anyhow::ensure!(&header[..4] == b"\x7fELF" && header[4] == 2 && header[5] == 1,
+        "Expected a 64-bit little-endian Linux runner listener");
+    let machine = u16::from_le_bytes([header[18], header[19]]);
+    let expected = match arch {
+        "x64" => 62,
+        "arm64" => 183,
+        _ => anyhow::bail!("Unsupported runner architecture: {arch}"),
+    };
+    anyhow::ensure!(machine == expected,
+        "Installed runner binary does not match the image architecture; recreate the runner");
+    Ok(())
+}
+
 async fn pull_image(docker: &Docker, image: &str) -> Result<()> {
     // Skip the pull if the image already exists locally (covers locally
     // built/tagged custom images that don't exist in any registry).
@@ -555,6 +594,24 @@ mod tests {
         let docker = broken_docker_client();
         let result = stop_container(&docker, "nonexistent-container", Duration::from_secs(1)).await;
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn image_architecture_is_not_inferred_from_host() {
+        assert_eq!(linux_runner_arch(Some("linux"), Some("amd64")).unwrap(), "x64");
+        assert_eq!(linux_runner_arch(Some("linux"), Some("arm64")).unwrap(), "arm64");
+        assert!(linux_runner_arch(Some("windows"), Some("amd64")).is_err());
+        assert!(linux_runner_arch(Some("linux"), Some("386")).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("bin")).unwrap();
+        let mut header = [0u8; 20];
+        header[..4].copy_from_slice(b"\x7fELF");
+        header[4] = 2;
+        header[5] = 1;
+        header[18..20].copy_from_slice(&183u16.to_le_bytes());
+        std::fs::write(dir.path().join("bin/Runner.Listener"), header).unwrap();
+        assert!(verify_listener_arch(dir.path(), "arm64").is_ok());
+        assert!(verify_listener_arch(dir.path(), "x64").is_err());
     }
 
     #[test]
