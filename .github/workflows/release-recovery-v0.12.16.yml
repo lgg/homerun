@@ -25,15 +25,10 @@ jobs:
       matrix:
         include:
           - label: ARM64
-            runner: macos-26
+            runner: macos-15
             arch: aarch64
             prior: 48992110810
             workflow: release-macos-arm64.yml
-          - label: Intel
-            runner: macos-15-intel
-            arch: x86_64
-            prior: 48992113862
-            workflow: release-macos-intel.yml
     env:
       RELEASE_TAG: v0.12.16
       RELEASE_SHA: 66206509fbc7231d2f89dbba46af4dfb71afa457
@@ -50,6 +45,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          test "$(uname -m)" = arm64
           test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
           test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$RELEASE_SHA"
           git merge-base --is-ancestor HEAD origin/master
@@ -139,109 +135,6 @@ jobs:
           RELEASE_TAG: v0.12.16
         run: python3 scripts/ci/publish-platform-release.py --recover-macos-v0.12.16
 
-  docker:
-    name: Recover staged Docker images
-    if: github.repository == 'lgg/homerun' && github.ref == 'refs/heads/master'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    permissions:
-      contents: read
-      actions: read
-      packages: write
-    concurrency:
-      group: homerun-runner-image-publication
-      cancel-in-progress: false
-    env:
-      IMAGE_REPO: ghcr.io/lgg/homerun-runner
-      BASE_DIGEST: sha256:f528c9cd908b04f09a5fe18c8795446a975580f309a154007e29924b77079a41
-      RUST_DIGEST: sha256:a0456b135e5b9546152ecc303653478d797ce37d239698c084b71ae113aa6654
-      HOMERUN_RECOVERY_TAG: v0.12.16
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          ref: 66206509fbc7231d2f89dbba46af4dfb71afa457
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          ref: ${{ github.sha }}
-          path: .release-repair
-          persist-credentials: false
-      - name: Verify original staged image build
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          gh api repos/lgg/homerun/actions/runs/48992116782 | jq -e '.head_sha == "66206509fbc7231d2f89dbba46af4dfb71afa457" and .head_branch == "v0.12.16" and .path == ".github/workflows/docker-runner-image.yml" and .head_repository.full_name == "lgg/homerun" and .status == "completed" and .conclusion == "failure"'
-          gh api repos/lgg/homerun/actions/runs/48992116782/jobs | jq -e 'any(.jobs[]; ([.steps[] | select(.conclusion == "success") | .name] | index("Build staged base") != null and index("Build staged Rust image from exact base digest") != null) and any(.steps[]; .name == "Smoke-test both immutable images on both architectures" and .conclusion == "failure"))'
-          cp .release-repair/scripts/ci/promote-runner-images.py scripts/ci/promote-runner-images.py
-      - name: Log in to GHCR
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
-        with:
-          image: docker.io/tonistiigi/binfmt:qemu-v10.2.3-68@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
-          platforms: arm64
-          cache-image: false
-      - name: Install checksum-pinned Buildx plugin
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(uname -m)" = x86_64
-          binary="$(mktemp)"
-          trap 'rm -f "$binary"' EXIT
-          curl --fail --location --retry 3 --max-time 180 \
-            https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-amd64 -o "$binary"
-          echo "903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4  $binary" | sha256sum --check
-          install -D -m 0755 "$binary" "${DOCKER_CONFIG:-$HOME/.docker}/cli-plugins/docker-buildx"
-          docker buildx version | grep -F 'v0.39.1'
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-        with:
-          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
-
-      - name: Verify original candidate digests and smoke-test both architectures
-        env:
-          GHCR_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import importlib.util
-          import os
-          spec = importlib.util.spec_from_file_location("images", "scripts/ci/promote-runner-images.py")
-          images = importlib.util.module_from_spec(spec)
-          spec.loader.exec_module(images)
-          images.trusted_release()
-          registry = images.Registry()
-          for candidate, key in (("candidate-48992116782-1", "BASE_DIGEST"), ("rust-candidate-48992116782-1", "RUST_DIGEST")):
-              if registry.get(candidate) != os.environ[key]:
-                  raise RuntimeError(f"Original candidate digest mismatch: {candidate}")
-          PY
-          python3 scripts/ci/promote-runner-images.py smoke
-      - name: Install checksum-pinned image scanner
-        shell: bash
-        run: |
-          set -euo pipefail
-          archive="$(mktemp)"
-          trap 'rm -f "$archive"' EXIT
-          curl --fail --location --retry 3 --max-time 180 \
-            https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz -o "$archive"
-          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  $archive" | sha256sum --check
-          mkdir -p "$RUNNER_TEMP/homerun-audit-bin"
-          tar -xzf "$archive" -C "$RUNNER_TEMP/homerun-audit-bin" trivy
-          echo "$RUNNER_TEMP/homerun-audit-bin" >> "$GITHUB_PATH"
-
-      - name: Audit immutable image digests on both architectures
-        run: python3 scripts/ci/audit-runner-images.py
-      - name: Promote verified staged images
-        env:
-          GHCR_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci/promote-runner-images.py promote
 
   update-tap:
     name: Update Homebrew Tap

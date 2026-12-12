@@ -167,33 +167,51 @@ def has_newer_release(releases, tag):
 
 
 def recovery_macos_runs(tag, sha):
-    """Only the fixed master recovery workflow may supply the two missing DMGs."""
+    """Reuse the completed Intel recovery; collect only the new ARM64 package."""
+    workflow = ".github/workflows/release-recovery-v0.12.16.yml"
     if (tag != "v0.12.16"
             or sha != "66206509fbc7231d2f89dbba46af4dfb71afa457"
             or os.environ.get("GITHUB_REF") != "refs/heads/master"
-            or os.environ.get("GITHUB_WORKFLOW_REF") !=
-            "lgg/homerun/.github/workflows/release-recovery-v0.12.16.yml@refs/heads/master"):
+            or os.environ.get("GITHUB_WORKFLOW_REF") != f"{REPO}/{workflow}@refs/heads/master"):
         raise RuntimeError("Untrusted macOS recovery request")
-    run_id = int(os.environ["GITHUB_RUN_ID"])
-    metadata = json.loads(run("gh", "api", f"repos/{REPO}/actions/runs/{run_id}"))
-    if (metadata.get("path") != ".github/workflows/release-recovery-v0.12.16.yml"
-            or metadata.get("head_sha") != os.environ["GITHUB_SHA"]
-            or metadata.get("head_branch") != "master"
-            or metadata.get("event") not in ("push", "workflow_dispatch")
-            or (metadata.get("head_repository") or {}).get("full_name") != REPO):
-        raise RuntimeError("Recovery run identity mismatch")
-    jobs = pages(f"repos/{REPO}/actions/runs/{run_id}/jobs?filter=all&per_page=100", "jobs")
-    required_jobs = {"Recover macOS ARM64", "Recover macOS Intel"}
-    passed = {job["name"] for job in jobs
-              if job.get("status") == "completed" and job.get("conclusion") == "success"}
-    if not required_jobs <= passed:
-        raise RuntimeError("Both native recovery jobs must pass")
-    artifacts = pages(f"repos/{REPO}/actions/runs/{run_id}/artifacts?per_page=100", "artifacts")
-    names = {item["name"] for item in artifacts if not item["expired"] and item["size_in_bytes"] > 0}
-    expected = {"cli-aarch64", "HomeRun-aarch64", "cli-x86_64", "HomeRun-x86_64"}
-    if not expected <= names:
-        raise RuntimeError("Recovery artifacts are missing")
-    return {"release-macos-arm64.yml": run_id, "release-macos-intel.yml": run_id}
+    arm_run = int(os.environ["GITHUB_RUN_ID"])
+    intel_run = 48998117082
+
+    def verified(run_id, revision, job_name, required, completed=False):
+        metadata = json.loads(run("gh", "api", f"repos/{REPO}/actions/runs/{run_id}"))
+        if (metadata.get("path") != workflow
+                or metadata.get("head_sha") != revision
+                or metadata.get("head_branch") != "master"
+                or metadata.get("event") not in ("push", "workflow_dispatch")
+                or (metadata.get("head_repository") or {}).get("full_name") != REPO
+                or (completed and metadata.get("status") != "completed")):
+            raise RuntimeError("Recovery run identity mismatch")
+        jobs = pages(f"repos/{REPO}/actions/runs/{run_id}/jobs?filter=all&per_page=100", "jobs")
+        required_steps = {"Verify tag and previously successful quality gates",
+                          "Reuse the retained verified CLI and daemon",
+                          "Rebuild only the missing DMG", "Run full native package smoke checks"}
+        if not any(job["name"] == job_name and job.get("status") == "completed"
+                   and job.get("conclusion") == "success"
+                   and required_steps <= {step["name"] for step in job.get("steps", [])
+                                          if step.get("conclusion") == "success"}
+                   for job in jobs):
+            raise RuntimeError(f"Native package recovery not verified: {job_name}")
+        artifacts = pages(f"repos/{REPO}/actions/runs/{run_id}/artifacts?per_page=100", "artifacts")
+        for name in required:
+            matches = [item for item in artifacts if item["name"] == name
+                       and not item["expired"] and item["size_in_bytes"] > 0]
+            if len(matches) != 1:
+                raise RuntimeError(f"Expected one retained recovery artifact: {name}")
+        return run_id
+
+    return {
+        "release-macos-arm64.yml": verified(
+            arm_run, os.environ["GITHUB_SHA"], "Recover macOS ARM64",
+            {"cli-aarch64", "HomeRun-aarch64"}),
+        "release-macos-intel.yml": verified(
+            intel_run, "46025a307b95cee1e6d03084f4f9879a0b1153ab", "Recover macOS Intel",
+            {"cli-x86_64", "HomeRun-x86_64"}, completed=True),
+    }
 
 
 def main(recover_macos=False):
