@@ -752,6 +752,8 @@ impl RunnerManager {
                         &watcher_work_dir,
                         step_watcher,
                         watcher_exit,
+                        None,
+                        None,
                     )
                     .await;
                 });
@@ -860,11 +862,14 @@ impl RunnerManager {
         work_dir: &std::path::Path,
         step_watcher: WorkerLogWatcher,
         exited: watch::Receiver<bool>,
+        mut ready: Option<watch::Receiver<bool>>,
+        initial_cursor: Option<Option<(std::path::PathBuf, log_tail::TailCursor)>>,
     ) {
-        let mut current_log: Option<std::path::PathBuf> = None;
-        let mut file_offset = log_tail::TailCursor::default();
-        // Start by skipping existing content so we only process new lines
-        let mut needs_initial_seek = true;
+        let (mut current_log, mut file_offset, mut needs_initial_seek) = match initial_cursor {
+            Some(Some((path, cursor))) => (Some(path), cursor, false),
+            Some(None) => (None, log_tail::TailCursor::default(), false),
+            None => (None, log_tail::TailCursor::default(), true),
+        };
 
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -944,7 +949,14 @@ impl RunnerManager {
                     line
                 };
 
-                match parse_job_event(payload) {
+                let event = parse_job_event(payload);
+                if event.is_some() {
+                    if let Some(receiver) = ready.as_mut() {
+                        if receiver.wait_for(|ready| *ready).await.is_err() { return; }
+                    }
+                    if *exited.borrow() || exited.has_changed().is_err() { return; }
+                }
+                match event {
                     Some(JobEvent::Started(job_name)) => {
                         let started_at = chrono::Utc::now();
                         {
@@ -2333,6 +2345,9 @@ impl RunnerManager {
             config.repo_owner, config.repo_name
         );
 
+        let mut native_registration = None;
+        #[cfg(windows)]
+        let mut initial_diag = None;
         type BoxedRead = Pin<Box<dyn AsyncRead + Send>>;
         let (running, stdout, stderr, pid, container_id): (
             RunningProcess,
@@ -2375,6 +2390,23 @@ impl RunnerManager {
             .await
             .context("Failed to configure runner")?;
 
+            native_registration = Some(process::registered_runner_id(&config.work_dir, &config.name).await?);
+            #[cfg(windows)]
+            {
+                let latest = std::fs::read_dir(config.work_dir.join("_diag")).ok().and_then(|entries|
+                    entries.filter_map(|entry| entry.ok())
+                        .filter(|entry| entry.file_name().to_string_lossy().starts_with("Runner_"))
+                        .max_by_key(|entry| entry.metadata().ok().and_then(|meta| meta.modified().ok()))
+                        .map(|entry| entry.path())
+                );
+                if let Some(path) = latest {
+                    let (len, incomplete) = log_tail::end_cursor(&path).await?;
+                    let mut cursor = log_tail::TailCursor::default();
+                    cursor.reset(len, incomplete);
+                    initial_diag = Some((path, cursor));
+                }
+            }
+
             // Spawn the runner script (run.sh/run.cmd)
             let mut child = start_runner(&config.work_dir)
                 .await
@@ -2387,14 +2419,17 @@ impl RunnerManager {
             (RunningProcess::Native(child), stdout, stderr, pid, None)
         };
 
-        // Publish the process handle and Online state in one critical section.
-        // Stop/restart/delete can now safely act as soon as Online is observable.
+        // Publish ownership before waiting for native readiness. A spawned
+        // process remains Registering until GitHub confirms the exact runner.
+        let native_pending = native_registration.is_some();
+        let (ready_tx, ready_rx) = watch::channel(!native_pending);
         let kill_signal = Arc::new(Notify::new());
         let (exit_tx, exit_rx) = watch::channel(false);
         let handle = ProcessHandle {
             kill_signal: kill_signal.clone(),
-            exited: exit_rx,
+            exited: exit_rx.clone(),
         };
+        let startup_stop = kill_signal.clone();
         let started_at = chrono::Utc::now();
         {
             let mut runners = self.runners.write().await;
@@ -2412,7 +2447,9 @@ impl RunnerManager {
                 bail!("Runner '{id}' already has an active process");
             }
             processes.insert(id.to_string(), handle);
-            runner.state = RunnerState::Online;
+            if !native_pending {
+                runner.state = RunnerState::Online;
+            }
             runner.pid = pid;
             runner.container_id = container_id;
             runner.started_at = Some(started_at);
@@ -2421,12 +2458,12 @@ impl RunnerManager {
             runner.job_started_at = None;
             runner.error_message = None;
         }
-        self.emit_state_event(id, "online");
+        if !native_pending { self.emit_state_event(id, "online"); }
         if let Err(error) = self.save_to_disk().await {
             tracing::error!(
                 runner = %id,
                 error = %error,
-                "Runner is online, but its state could not be persisted"
+                "Runner process is owned, but its state could not be persisted"
             );
         }
 
@@ -2438,6 +2475,8 @@ impl RunnerManager {
             let event_tx_stdout = self.event_tx.clone();
             let auth_manager_for_logs = self.clone();
             let rid = id.to_string();
+            let mut ready = ready_rx.clone();
+            let reader_exit = exit_rx.clone();
             tokio::spawn(async move {
                 let mut reader = tokio::io::BufReader::new(stdout);
                 while let Ok(Some((line, complete))) = bounded_logs::read_line(&mut reader).await {
@@ -2455,7 +2494,10 @@ impl RunnerManager {
                     }
                     // Parse job events from stdout
                     // Lines look like: "2026-03-21 19:49:31Z: Running job: TypeScript (type check + build)"
-                    match parse_job_event(&line) {
+                    let event = parse_job_event(&line);
+                    if event.is_some() && ready.wait_for(|ready| *ready).await.is_err() { break; }
+                    if *reader_exit.borrow() || reader_exit.has_changed().is_err() { break; }
+                    match event {
                         Some(JobEvent::Started(job_name)) => {
                             let started_at = chrono::Utc::now();
                             let work_dir = {
@@ -2709,7 +2751,7 @@ impl RunnerManager {
             let sw = self.step_watcher.clone();
             let watcher_exit = exit_tx.subscribe();
             tokio::spawn(async move {
-                Self::tail_diag_logs(mgr, &rid, &diag_dir, &wd, sw, watcher_exit).await;
+                Self::tail_diag_logs(mgr, &rid, &diag_dir, &wd, sw, watcher_exit, Some(ready_rx), Some(initial_diag)).await;
             });
         }
 
@@ -2804,17 +2846,20 @@ impl RunnerManager {
                 let mut runners = manager.runners.write().await;
                 if let Some(r) = runners.get_mut(&runner_id) {
                     let unexpected = r.state == RunnerState::Online || r.state == RunnerState::Busy;
-                    if unexpected || r.state == RunnerState::Stopping {
-                        r.state = RunnerState::Offline;
+                    let starting = r.state == RunnerState::Registering;
+                    if unexpected || starting || r.state == RunnerState::Stopping || r.state == RunnerState::Error {
+                        r.state = if starting || r.state == RunnerState::Error { RunnerState::Error } else { RunnerState::Offline };
                         r.pid = None;
                         r.container_id = None;
                         r.started_at = None;
                         r.current_job = None;
                         r.job_context = None;
                         r.job_started_at = None;
-                        r.error_message = unexpected.then(|| {
-                            "Runner process exited unexpectedly; recovery is scheduled".to_string()
-                        });
+                        if starting {
+                            r.error_message = Some("Runner exited before readiness was confirmed".into());
+                        } else if r.state != RunnerState::Error {
+                            r.error_message = unexpected.then(|| "Runner process exited unexpectedly; recovery is scheduled".to_string());
+                        }
                     }
                     unexpected
                 } else {
@@ -2823,7 +2868,10 @@ impl RunnerManager {
             };
             manager.step_watcher.stop_watching(&runner_id).await;
             manager.processes.write().await.remove(&runner_id);
-            manager.emit_state_event(&runner_id, "offline");
+            if let Some(runner) = manager.get(&runner_id).await {
+                let event_state = if runner.state == RunnerState::Error { "error" } else { "offline" };
+                manager.emit_state_event(&runner_id, event_state);
+            }
 
             let should_recover = unexpected && manager.is_desired_running(&runner_id).await;
             if should_recover {
@@ -2836,6 +2884,45 @@ impl RunnerManager {
             let _ = exit_tx.send(true);
         });
 
+        if let Some(registration) = native_registration {
+            let outcome = process::wait_for_native_readiness(
+                || gh.registered_runner_online(&config.repo_owner, &config.repo_name, registration, &config.name),
+                exit_rx.clone(),
+                std::time::Duration::from_secs(90),
+                std::time::Duration::from_secs(2),
+            ).await;
+            let outcome = match outcome {
+                Ok(()) => {
+                    let mut runners = self.runners.write().await;
+                    match runners.get_mut(id) {
+                        Some(runner) if runner.state == RunnerState::Registering && !*exit_rx.borrow()
+                            && runner.started_at == Some(started_at) => {
+                            runner.state = RunnerState::Online;
+                            Ok(())
+                        }
+                        _ => Err(anyhow::anyhow!("Runner process exited or changed before readiness publication")),
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = outcome {
+                // Release waiting log consumers; retain the monitor and process
+                // reservation until cleanup is confirmed.
+                drop(ready_tx);
+                startup_stop.notify_one();
+                let mut exited = exit_rx;
+                let cleanup = tokio::time::timeout(std::time::Duration::from_secs(15), exited.wait_for(|done| *done)).await;
+                if !matches!(cleanup, Ok(Ok(_))) {
+                    bail!("{error:#}; native process cleanup remains unconfirmed");
+                }
+                return Err(error);
+            }
+            self.emit_state_event(id, "online");
+            let _ = ready_tx.send(true);
+            if let Err(error) = self.save_to_disk().await {
+                tracing::error!(%error, runner_id = %id, "Ready runner state persistence failed");
+            }
+        }
         Ok(())
     }
 

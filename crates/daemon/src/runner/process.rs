@@ -133,6 +133,61 @@ pub async fn configure_runner(
     Ok(())
 }
 
+pub(super) async fn registered_runner_id(runner_dir: &Path, expected_name: &str) -> Result<u64> {
+    use serde::Deserialize;
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Settings { agent_id: u64, agent_name: String }
+    for name in [".runner", ".runner_migrated"] {
+        let path = runner_dir.join(name);
+        let file = match tokio::fs::File::open(&path).await {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let mut bytes = Vec::new();
+        file.take(64 * 1024 + 1).read_to_end(&mut bytes).await?;
+        anyhow::ensure!(bytes.len() <= 64 * 1024, "Runner settings exceed size limit");
+        let settings: Settings = serde_json::from_slice(&bytes).context("Invalid runner registration settings")?;
+        anyhow::ensure!(settings.agent_id > 0 && settings.agent_name == expected_name, "Runner registration identity mismatch");
+        return Ok(settings.agent_id);
+    }
+    anyhow::bail!("Runner registration settings not found")
+}
+
+pub(super) async fn wait_for_native_readiness<F, Fut>(
+    mut probe: F,
+    mut exited: tokio::sync::watch::Receiver<bool>,
+    timeout: Duration,
+    interval: Duration,
+) -> Result<()>
+where F: FnMut() -> Fut,
+      Fut: std::future::Future<Output = Result<bool>>,
+{
+    let wait = async {
+        loop {
+            let ready = tokio::select! {
+                biased;
+                result = exited.wait_for(|done| *done) => {
+                    let _ = result;
+                    anyhow::bail!("Runner exited before readiness was confirmed");
+                }
+                result = probe() => result?,
+            };
+            if ready {
+                anyhow::ensure!(!*exited.borrow(), "Runner exited during readiness check");
+                return Ok(());
+            }
+            tokio::select! {
+                biased;
+                _ = exited.wait_for(|done| *done) => anyhow::bail!("Runner exited before readiness was confirmed"),
+                _ = tokio::time::sleep(interval) => {}
+            }
+        }
+    };
+    tokio::time::timeout(timeout, wait).await.context("Timed out waiting for native runner readiness")?
+}
+
 pub async fn start_runner(runner_dir: &Path) -> Result<OwnedChild> {
     let dir_str = runner_dir.to_string_lossy().to_string();
     let mut cmd = Command::new(runner_dir.join(run_script()));
@@ -234,6 +289,25 @@ mod tests {
         let output = run_script_bounded(&mut command, Duration::from_secs(10)).await.unwrap();
         assert_eq!(output.status.code(), Some(7));
         assert_eq!(redact_detail(&output, "synthetic-token"), "[redacted]");
+    }
+
+    #[tokio::test]
+    async fn native_readiness_requires_exact_registration_and_live_process() {
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(dir.path().join(".runner"), r#"{"agentId":42,"agentName":"fixture"}"#).await.unwrap();
+        assert_eq!(registered_runner_id(dir.path(), "fixture").await.unwrap(), 42);
+        assert!(registered_runner_id(dir.path(), "other").await.is_err());
+        let (exit, receiver) = tokio::sync::watch::channel(false);
+        let mut probes = 0;
+        wait_for_native_readiness(|| {
+            probes += 1;
+            std::future::ready(Ok(probes == 3))
+        }, receiver.clone(), Duration::from_secs(2), Duration::from_millis(1)).await.unwrap();
+        assert_eq!(probes, 3);
+        exit.send(true).unwrap();
+        assert!(wait_for_native_readiness(|| std::future::ready(Ok(true)), receiver, Duration::from_secs(2), Duration::from_millis(1)).await.is_err());
+        let (_exit, receiver) = tokio::sync::watch::channel(false);
+        assert!(wait_for_native_readiness(|| std::future::pending::<Result<bool>>(), receiver, Duration::from_millis(20), Duration::from_millis(1)).await.unwrap_err().to_string().contains("Timed out"));
     }
 
     #[tokio::test]

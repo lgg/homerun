@@ -637,7 +637,12 @@ pub fn spawn_owned(command: &mut tokio::process::Command) -> Result<OwnedChild> 
 impl OwnedChild {
     pub async fn supervise(&mut self, stop: &tokio::sync::Notify, runner_id: &str) -> Result<std::process::ExitStatus> {
         #[cfg(unix)]
-        { supervise_owned_unix_group(&mut self.child, stop, runner_id).await }
+        {
+            if self.child.id().is_none() {
+                return Ok(self.child.wait().await?);
+            }
+            supervise_owned_unix_group(&mut self.child, stop, runner_id).await
+        }
         #[cfg(windows)]
         {
             let _ = runner_id;

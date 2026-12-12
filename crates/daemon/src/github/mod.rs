@@ -308,6 +308,16 @@ impl GitHubClient {
         Ok((matching, matched_labels))
     }
 
+    /// Verify the actual newly registered runner, never a name-only match.
+    pub async fn registered_runner_online(&self, owner: &str, repo: &str, id: u64, name: &str) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct RunnerStatus { id: u64, name: String, status: String }
+        let route = format!("/repos/{owner}/{repo}/actions/runners/{id}");
+        let runner: RunnerStatus = self.octocrab.get(route, None::<&()>).await?;
+        anyhow::ensure!(runner.id == id && runner.name == name, "GitHub runner identity mismatch");
+        Ok(runner.status == "online")
+    }
+
     pub async fn get_runner_registration_token(
         &self,
         owner: &str,
