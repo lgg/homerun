@@ -258,7 +258,7 @@ def main():
         # Re-read while holding the repository-wide publish workflow concurrency gate.
         newer = has_newer_release(pages(f"repos/{REPO}/releases?per_page=100"), tag)
         subprocess.run(
-            ["gh", "release", "edit", tag, "--repo", REPO, "--draft=false",
+            ["gh", "release", "edit", tag, "--repo", REPO, "--draft=false", "--prerelease=false",
              "--latest=false" if newer else "--latest"],
             check=True,
         )

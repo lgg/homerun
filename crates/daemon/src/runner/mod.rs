@@ -6526,6 +6526,7 @@ name"
         std::fs::create_dir_all(&diag).unwrap();
 
         let log_content = "\
+[2026-03-23 07:54:53Z INFO JobRunner] Job ID 11111111-2222-4333-8444-555555555555\n\
 [2026-03-23 07:54:53Z INFO StepsRunner] Processing step: DisplayName='Checkout'\n\
 [2026-03-23 07:54:53Z INFO StepsRunner] Starting the step.\n\
 [2026-03-23 07:54:55Z INFO StepsRunner] No need for updating job result with current step result 'Succeeded'.\n\
@@ -6533,17 +6534,44 @@ name"
 [2026-03-23 07:54:55Z INFO StepsRunner] Starting the step.\n";
         std::fs::write(diag.join("Worker_20260323-075453-utc.log"), log_content).unwrap();
 
-        let runner_id = "test-steps-runner";
+        std::fs::write(
+            diag.join("Runner_20260323-075453-utc.log"),
+            "[2026-03-23 07:54:53Z INFO Terminal] WRITE LINE: 2026-03-23 07:54:53Z: Running job: build-job\n[2026-03-23 07:54:53Z INFO JobDispatcher] Start renew job request 123 for job 11111111-2222-4333-8444-555555555555.\n",
+        )
+        .unwrap();
+        let started_at = chrono::DateTime::parse_from_rfc3339("2026-03-23T07:54:53Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let runner = manager
+            .create("owner/repo", None, None, None, None, None)
+            .await
+            .unwrap();
+        let runner_id = runner.config.id.as_str();
 
-        // Before watching: get_steps returns None
         assert!(manager.get_steps(runner_id).await.is_none());
-
-        // Start watching and poll
+        {
+            let mut runners = manager.runners.write().await;
+            let active = runners.get_mut(runner_id).unwrap();
+            active.state = RunnerState::Busy;
+            active.current_job = Some("build-job".to_string());
+            active.job_started_at = Some(started_at);
+        }
         manager
             .step_watcher
-            .start_watching(runner_id, "build-job", work_dir.path())
+            .start_watching_for_job(
+                runner_id,
+                "build-job",
+                work_dir.path(),
+                Some(started_at),
+                Some(started_at),
+            )
             .await;
-        manager.step_watcher.poll(runner_id).await;
+        assert!(
+            manager
+                .step_watcher
+                .poll_for_job(runner_id, started_at)
+                .await
+        );
 
         // get_steps should return data
         let resp = manager.get_steps(runner_id).await.unwrap();
@@ -6560,8 +6588,13 @@ name"
             crate::runner::steps::StepStatus::Running
         );
 
-        // Stop watching: get_steps returns None again
-        manager.step_watcher.stop_watching(runner_id).await;
+        // A stale watcher must not expose the preceding job after completion.
+        manager.runners.write().await.get_mut(runner_id).unwrap().state = RunnerState::Online;
+        assert!(manager.get_steps(runner_id).await.is_none());
+        manager
+            .step_watcher
+            .stop_watching_for_job(runner_id, started_at)
+            .await;
         assert!(manager.get_steps(runner_id).await.is_none());
     }
 

@@ -679,7 +679,9 @@ async fn supervise_owned_unix_group_with_runtime(
                 match observation {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
-                        tracing::warn!(%runner_id, %error, "Darwin lineage observation unavailable")
+                        tracing::warn!(%runner_id, %error, "Darwin lineage observation unavailable");
+                        #[cfg(test)]
+                        eprintln!("Darwin lineage observation unavailable: {error:#}");
                     }
                     Err(error) => {
                         tracing::warn!(%runner_id, %error, "Darwin lineage observation task failed")
@@ -750,6 +752,8 @@ async fn supervise_owned_unix_group_with_runtime(
             Ok(false) => {}
             Err(error) => {
                 tracing::warn!(%runner_id, %error, "Owned Unix process group cleanup unconfirmed");
+                #[cfg(test)]
+                eprintln!("Owned Unix process group cleanup unconfirmed: {error:#}");
             }
         }
         tokio::select! {
