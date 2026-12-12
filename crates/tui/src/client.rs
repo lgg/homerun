@@ -951,7 +951,10 @@ mod tests {
         std::fs::write(&path, "preserve this file").unwrap();
         assert!(!client.may_start_daemon().await);
         assert!(client.socket_exists());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "preserve this file");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "preserve this file"
+        );
         std::fs::remove_file(&path).unwrap();
 
         std::fs::create_dir(&path).unwrap();
