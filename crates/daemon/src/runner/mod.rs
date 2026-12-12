@@ -543,6 +543,25 @@ impl RunnerManager {
     /// Returns a list of runner IDs that were running but whose process is now dead
     /// (these need to be restarted if the restore preference is enabled).
     pub async fn load_from_disk(&self) -> Result<Vec<String>> {
+        self.load_from_disk_with_native(|config, was_running, may_have_process| async move {
+            if config.mode == RunnerMode::Service {
+                match find_runner_pid(&config.work_dir).await? {
+                    Some(pid) if was_running => return Ok((RunnerState::Online, Some(pid))),
+                    Some(_) => kill_orphaned_processes(&config.work_dir).await?,
+                    None => {}
+                }
+            } else if was_running || may_have_process {
+                kill_orphaned_processes(&config.work_dir).await?;
+            }
+            Ok((RunnerState::Offline, None))
+        }).await
+    }
+
+    async fn load_from_disk_with_native<F, Fut>(&self, reconcile_native: F) -> Result<Vec<String>>
+    where
+        F: Fn(RunnerConfig, bool, bool) -> Fut,
+        Fut: std::future::Future<Output = Result<(RunnerState, Option<u32>)>>,
+    {
         let path = self.config.runners_json_path();
         #[cfg(windows)]
         if !path.try_exists()? {
@@ -595,19 +614,11 @@ impl RunnerManager {
                     (RunnerState::Offline, None)
                 }
             } else {
-                let reconciliation: Result<(RunnerState, Option<u32>)> = async {
-                    if is_service {
-                        match find_runner_pid(&entry.config.work_dir).await? {
-                            Some(pid) if entry.was_running => return Ok((RunnerState::Online, Some(pid))),
-                            Some(_) => kill_orphaned_processes(&entry.config.work_dir).await?,
-                            None => {}
-                        }
-                    } else if entry.was_running || entry.may_have_process.unwrap_or(true) {
-                        kill_orphaned_processes(&entry.config.work_dir).await?;
-                    }
-                    Ok((RunnerState::Offline, None))
-                }
-                .await;
+                let reconciliation = reconcile_native(
+                    entry.config.clone(),
+                    entry.was_running,
+                    entry.may_have_process.unwrap_or(true),
+                ).await;
                 match reconciliation {
                     Ok((state, pid)) => {
                         if entry.was_running && state == RunnerState::Offline {
@@ -3487,6 +3498,42 @@ mod tests {
         assert_eq!(entry.line, "hello");
         assert_eq!(entry.runner_id, "test");
         assert_eq!(entry.stream, "stdout");
+    }
+
+    #[tokio::test]
+    async fn mixed_native_restore_keeps_failed_and_healthy_runner_intents() {
+        let manager = create_test_manager();
+        let broken = manager.create("owner/repo", Some("broken".into()), None, Some(RunnerMode::App), None, None).await.unwrap();
+        let healthy = manager.create("owner/repo", Some("healthy".into()), None, Some(RunnerMode::App), None, None).await.unwrap();
+        for runner in [&broken, &healthy] {
+            manager.set_desired_running(&runner.config.id, true).await.unwrap();
+        }
+
+        let restored = RunnerManager::new((*manager.config).clone());
+        let restart = restored.load_from_disk_with_native(|config, desired, _| async move {
+            assert!(desired);
+            if config.name == "broken" {
+                anyhow::bail!("injected process inspection failure");
+            }
+            Ok((RunnerState::Offline, None))
+        }).await.unwrap();
+        assert_eq!(restart.len(), 2);
+        for id in [&broken.config.id, &healthy.config.id] {
+            assert!(restart.contains(id));
+            assert!(restored.is_desired_running(id).await);
+        }
+        let failed = restored.get(&broken.config.id).await.unwrap();
+        assert_eq!(failed.state, RunnerState::Error);
+        assert!(failed.error_message.unwrap().contains("injected process inspection failure"));
+        assert_eq!(restored.get(&healthy.config.id).await.unwrap().state, RunnerState::Offline);
+        assert_eq!(restored.list().await.len(), 2);
+
+        // A corrupt global state file must still fail explicitly rather than
+        // masquerading as a successful empty restore.
+        std::fs::write(manager.config.runners_json_path(), b"not-json").unwrap();
+        assert!(restored.load_from_disk_with_native(|_, _, _| async {
+            panic!("must not reconcile malformed global state");
+        }).await.is_err());
     }
 
     #[tokio::test]
