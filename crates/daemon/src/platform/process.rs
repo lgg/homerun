@@ -1219,7 +1219,7 @@ pub async fn kill_orphaned_processes(runner_dir: &Path) -> Result<()> {
         {
             macos_lineage::cleanup(runner_dir, &scope).await?;
             cleanup_macos_scope(&scope).await?;
-            macos_lineage::finish(runner_dir, &scope)?;
+            finish_macos_lineage(runner_dir, &scope).await?;
         }
         anyhow::ensure!(discover_runner_processes(runner_dir).await?.is_empty(), "Runner processes remain in {}", runner_dir.display());
         NativeRunScope { path: runner_dir.join(NATIVE_RUN_SCOPE), id: scope }.complete()
@@ -1693,7 +1693,13 @@ pub async fn spawn_owned_runtime(
         #[cfg(target_os = "linux")]
         let prepared = native_cgroup::prepare(command, directory, &ownership.id, native_cgroup::Kind::Runtime);
         #[cfg(target_os = "macos")]
-        let prepared = macos_lineage::prepare(directory, &ownership.id);
+        let prepared = {
+            let directory = directory.to_owned();
+            let scope = ownership.id.clone();
+            tokio::task::spawn_blocking(move || macos_lineage::prepare(&directory, &scope))
+                .await
+                .context("Darwin lineage preparation task failed")?
+        };
         if let Err(error) = prepared {
             rollback_unstarted_runtime(directory, &ownership).await?;
             return Err(error);
@@ -1707,8 +1713,19 @@ pub async fn spawn_owned_runtime(
         };
         #[cfg(target_os = "macos")]
         {
-            let capture = child.id().context("Missing native runtime root")
-                .and_then(|pid| macos_lineage::capture_root(directory, &ownership.id, pid));
+            let capture = match child.id() {
+                Some(pid) => {
+                    let directory = directory.to_owned();
+                    let scope = ownership.id.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        macos_lineage::capture_root(&directory, &scope, pid)
+                    }).await {
+                        Ok(result) => result,
+                        Err(error) => Err(anyhow::Error::from(error).context("Darwin root capture task failed")),
+                    }
+                }
+                None => Err(anyhow::anyhow!("Missing native runtime root")),
+            };
             if let Err(error) = capture {
                 // A child has already been created. Stop the directly owned
                 // session and keep the incomplete lineage record for review.
@@ -1734,8 +1751,23 @@ async fn rollback_unstarted_runtime(directory: &Path, ownership: &NativeRunScope
     #[cfg(target_os = "linux")]
     native_cgroup::cleanup(directory, &ownership.id, native_cgroup::Kind::Runtime).await?;
     #[cfg(target_os = "macos")]
-    macos_lineage::rollback_unstarted(directory, &ownership.id)?;
+    {
+        let directory = directory.to_owned();
+        let scope = ownership.id.clone();
+        tokio::task::spawn_blocking(move || macos_lineage::rollback_unstarted(&directory, &scope))
+            .await
+            .context("Darwin lineage rollback task failed")??;
+    }
     ownership.abandon_unstarted()
+}
+
+#[cfg(target_os = "macos")]
+async fn finish_macos_lineage(directory: &Path, scope: &str) -> Result<()> {
+    let directory = directory.to_owned();
+    let scope = scope.to_owned();
+    tokio::task::spawn_blocking(move || macos_lineage::finish(&directory, &scope))
+        .await
+        .context("Darwin lineage retirement task failed")?
 }
 
 #[cfg(windows)]
@@ -1832,7 +1864,7 @@ impl OwnedChild {
                     let directory = ownership.path.parent().context("Missing native runtime directory")?;
                     macos_lineage::cleanup(directory, &self.scope).await?;
                     cleanup_macos_scope(&self.scope).await?;
-                    macos_lineage::finish(directory, &self.scope)?;
+                    finish_macos_lineage(directory, &self.scope).await?;
                 } else {
                     cleanup_macos_scope(&self.scope).await?;
                 }

@@ -59,8 +59,10 @@ async fn guardian_keeps_job_alive_across_daemon_handle_loss_and_allows_reopen() 
         .creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP)
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
         .kill_on_drop(true).spawn().unwrap();
-    let mut unrelated = tokio::process::Command::new("cmd.exe")
-        .args(["/D", "/C", "ping -n 40 127.0.0.1 >NUL"])
+    // A single executable is enough for the negative membership check.
+    // Avoid leaving a shell-spawned grandchild behind during fixture cleanup.
+    let mut unrelated = tokio::process::Command::new("ping.exe")
+        .args(["-n", "40", "127.0.0.1"])
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
         .kill_on_drop(true).spawn().unwrap();
     let pid = root.id().unwrap();
