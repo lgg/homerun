@@ -1,6 +1,6 @@
 # Audit remediation tracker — #50–#56
 
-Status: **in progress; do not merge or publish yet**. 13 implemented/unverified, 38 partial, 1 open; 0 verified complete.
+Status: **in progress; do not merge or publish yet**. 13 implemented/unverified, 39 partial, 0 open; 0 verified complete.
 
 Base: `8289bd9294b67b77b6df95ac1b7cb36ae977b275`.
 Working branch: `audit/fix-50-56`.
@@ -48,7 +48,7 @@ All 52 original acceptance items remain open in their Issues. This tracker recor
 
 - [ ] **54.1 — High — Docker runner reports Online before registration/readiness** — Partial. Docker registration runs in a bounded helper; successful removal precedes token-free runtime start. Wait for listening readiness, remove failed startup; native readiness and Docker integration tests remain.
 - [ ] **54.2 — High — recovery can lose an immediate subsequent exit** — Partial. Recovery ownership handoff and intent/state recheck after reservation. Added ownership regression; deterministic immediate exit and explicit stop interleavings still needed.
-- [ ] **54.3 — High — native process termination can leave non-runner descendants alive** — Open. Complete the original acceptance criteria.
+- [ ] **54.3 — High — native process termination can leave non-runner descendants alive** — Partial. Linux monitor now preserves the unreaped child as a group-ID anchor, checks actual session/group membership, and escalates after root exit before reporting termination; isolated early-root-exit and TERM-resistant descendant regression added. Session-escaping descendants, macOS, Windows Job Objects, reattached runners and bounded configuration scripts still require owned-tree handling and native validation.
 - [ ] **54.4 — High — native configuration/removal scripts lack bounded lifecycle** — Partial. Native configuration/removal scripts use deadlines, bounded output and explicit cleanup uncertainty; Docker helper bounded. Add owned process-tree tracking and Windows descendant tests.
 - [ ] **54.5 — Medium — one native restore error aborts the entire daemon startup** — Partial. Native restore reports per-runner errors and continues. Need mixed-result restore and ownership/termination tests.
 - [ ] **54.6 — Medium — Docker log demultiplexer stops permanently on stream or single-channel failure** — Partial. Independent cancellable channel streams, timestamp cursor with equal-timestamp replay prefix, capped reconnect backoff and explicit daemon diagnostics added. Unit regressions cover cursor, retry and channel cancellation. Real interrupted Docker stream tests, rotation/clock-discontinuity behavior and structured telemetry visibility remain.

@@ -1,5 +1,5 @@
 """Smoke-check the actual desktop and CLI artifacts without accessing user data."""
-import os
+import shutil
 import plistlib
 import re
 import subprocess
@@ -123,7 +123,8 @@ def linux(expected, temp):
     deb_dir = temp / "deb"
     run("dpkg-deb", "-x", deb, deb_dir)
     check_tree(deb_dir, expected)
-    run("secret-tool", "--version")
+    if shutil.which("secret-tool") is None:
+        raise RuntimeError("Linux credential runtime prerequisite is missing")
     appimage = one(output.glob("*.AppImage"), "AppImage")
     image_dir = temp / "appimage"
     image_dir.mkdir()

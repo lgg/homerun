@@ -2674,74 +2674,91 @@ impl RunnerManager {
         tokio::spawn(async move {
             let exit_description = match running {
                 RunningProcess::Native(mut child) => {
-                    let mut stopping = false;
-                    loop {
-                        let status = if stopping {
-                            if let Some(pid) = child.id() {
-                                #[cfg(unix)]
-                                {
-                                    if let Err(error) =
-                                        crate::platform::process::signal_process_group(
-                                            pid,
-                                            libc::SIGTERM,
-                                        )
-                                    {
-                                        tracing::warn!(%runner_id, %error, "Graceful termination failed");
-                                    }
-                                    if let Ok(Ok(status)) = tokio::time::timeout(
-                                        std::time::Duration::from_secs(5),
-                                        child.wait(),
-                                    )
-                                    .await
-                                    {
-                                        break format!("{status}");
-                                    }
-                                    if let Err(error) =
-                                        crate::platform::process::signal_process_group(
-                                            pid,
-                                            libc::SIGKILL,
-                                        )
-                                    {
-                                        tracing::warn!(%runner_id, %error, "Forced termination failed");
-                                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        loop {
+                            match crate::platform::process::supervise_owned_linux_group(
+                                &mut child, &kill_signal, &runner_id,
+                            ).await {
+                                Ok(status) => break format!("{status}"),
+                                Err(error) => {
+                                    tracing::warn!(%runner_id, %error, "Native process exit unconfirmed");
+                                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                                 }
-                                #[cfg(windows)]
-                                if let Err(error) =
-                                    crate::platform::process::terminate_process_tree(pid).await
-                                {
-                                    tracing::warn!(%runner_id, %error, "Process tree termination failed");
-                                }
-                            }
-                            match tokio::time::timeout(
-                                std::time::Duration::from_secs(5),
-                                child.wait(),
-                            )
-                            .await
-                            {
-                                Ok(status) => status,
-                                Err(_) => Err(std::io::Error::new(
-                                    std::io::ErrorKind::TimedOut,
-                                    "Process exit unconfirmed",
-                                )),
-                            }
-                        } else {
-                            tokio::select! {
-                                status = child.wait() => status,
-                                _ = kill_signal.notified() => {
-                                    stopping = true;
-                                    continue;
-                                }
-                            }
-                        };
-                        match status {
-                            Ok(status) => break format!("{status}"),
-                            Err(error) => {
-                                tracing::warn!(%runner_id, %error, "Native process exit unconfirmed")
                             }
                         }
-                        tokio::select! {
-                            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
-                            _ = kill_signal.notified() => { stopping = true; }
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let mut stopping = false;
+                        loop {
+                            let status = if stopping {
+                                if let Some(pid) = child.id() {
+                                    #[cfg(unix)]
+                                    {
+                                        if let Err(error) =
+                                            crate::platform::process::signal_process_group(
+                                                pid,
+                                                libc::SIGTERM,
+                                            )
+                                        {
+                                            tracing::warn!(%runner_id, %error, "Graceful termination failed");
+                                        }
+                                        if let Ok(Ok(status)) = tokio::time::timeout(
+                                            std::time::Duration::from_secs(5),
+                                            child.wait(),
+                                        )
+                                        .await
+                                        {
+                                            break format!("{status}");
+                                        }
+                                        if let Err(error) =
+                                            crate::platform::process::signal_process_group(
+                                                pid,
+                                                libc::SIGKILL,
+                                            )
+                                        {
+                                            tracing::warn!(%runner_id, %error, "Forced termination failed");
+                                        }
+                                    }
+                                    #[cfg(windows)]
+                                    if let Err(error) =
+                                        crate::platform::process::terminate_process_tree(pid).await
+                                    {
+                                        tracing::warn!(%runner_id, %error, "Process tree termination failed");
+                                    }
+                                }
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_secs(5),
+                                    child.wait(),
+                                )
+                                .await
+                                {
+                                    Ok(status) => status,
+                                    Err(_) => Err(std::io::Error::new(
+                                        std::io::ErrorKind::TimedOut,
+                                        "Process exit unconfirmed",
+                                    )),
+                                }
+                            } else {
+                                tokio::select! {
+                                    status = child.wait() => status,
+                                    _ = kill_signal.notified() => {
+                                        stopping = true;
+                                        continue;
+                                    }
+                                }
+                            };
+                            match status {
+                                Ok(status) => break format!("{status}"),
+                                Err(error) => {
+                                    tracing::warn!(%runner_id, %error, "Native process exit unconfirmed")
+                                }
+                            }
+                            tokio::select! {
+                                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                                _ = kill_signal.notified() => { stopping = true; }
+                            }
                         }
                     }
                 }

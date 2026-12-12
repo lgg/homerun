@@ -283,6 +283,135 @@ pub async fn terminate_process_tree(pid: u32) -> Result<()> {
     Ok(())
 }
 
+// Keep the Linux group leader unreaped until its owned process group is
+// empty. The unreaped child reserves its PID, so group termination cannot
+// accidentally address a newly reused numeric group ID.
+#[cfg(target_os = "linux")]
+fn linux_child_exited_unreaped(pid: u32) -> Result<bool> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(unsafe { info.si_pid() } != 0)
+}
+
+#[cfg(target_os = "linux")]
+fn signal_owned_linux_group(pid: u32, signal: i32) -> Result<()> {
+    let group = i32::try_from(pid).context("Invalid group ID")?;
+    if group <= 0 || unsafe { libc::getpgid(group) } != group {
+        anyhow::bail!("Cannot verify owned Linux process group {pid}");
+    }
+    if unsafe { libc::kill(-group, signal) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_stat_group(contents: &str) -> Result<(bool, u32, u32)> {
+    // The executable name in /proc/PID/stat can contain spaces and ')'.
+    let (_, fields) = contents.rsplit_once(')').context("Invalid process stat")?;
+    let mut fields = fields.split_whitespace();
+    let state = fields.next().context("Missing process state")?;
+    fields.next().context("Missing process parent")?;
+    let group = fields.next().context("Missing process group")?.parse()?;
+    let session = fields.next().context("Missing process session")?.parse()?;
+    Ok((!matches!(state, "Z" | "X" | "x"), group, session))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_session_live_members(leader: u32) -> Result<(bool, bool)> {
+    let mut group_live = false;
+    let mut other_group_live = false;
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if pid == leader {
+            continue;
+        }
+        let contents = match std::fs::read_to_string(entry.path().join("stat")) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(libc::ESRCH) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let (live, group, session) = linux_stat_group(&contents)?;
+        if live && session == leader {
+            if group == leader {
+                group_live = true;
+            } else {
+                other_group_live = true;
+            }
+        }
+    }
+    Ok((group_live, other_group_live))
+}
+
+#[cfg(target_os = "linux")]
+pub async fn supervise_owned_linux_group(
+    child: &mut tokio::process::Child,
+    stop: &tokio::sync::Notify,
+    runner_id: &str,
+) -> Result<std::process::ExitStatus> {
+    use std::time::{Duration, Instant};
+
+    let pid = child.id().context("Missing Linux child PID")?;
+    let mut stopping = false;
+    let mut graceful_at = None;
+    loop {
+        let cleanup: Result<bool> = async {
+            let exited = linux_child_exited_unreaped(pid)?;
+            if !stopping && !exited {
+                return Ok(false);
+            }
+            if graceful_at.is_none() {
+                signal_owned_linux_group(pid, libc::SIGTERM)?;
+                graceful_at = Some(Instant::now());
+            }
+            let (live, outside_group) =
+                tokio::task::spawn_blocking(move || linux_session_live_members(pid)).await??;
+            if outside_group {
+                // A descendant changed group within the session. Do not
+                // signal an unanchored numeric group that may have been reused.
+                anyhow::bail!("Live processes in another group of owned session {pid}");
+            }
+            if exited && !live {
+                // Cover members created during the process-table snapshot.
+                signal_owned_linux_group(pid, libc::SIGKILL)?;
+                let (live, outside_group) =
+                    tokio::task::spawn_blocking(move || linux_session_live_members(pid)).await??;
+                return Ok(!live && !outside_group);
+            }
+            if graceful_at.is_some_and(|start| start.elapsed() >= Duration::from_secs(5)) {
+                signal_owned_linux_group(pid, libc::SIGKILL)?;
+            }
+            Ok(false)
+        }.await;
+        match cleanup {
+            Ok(true) => return child.wait().await.context("Cannot reap Linux runner leader"),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(%runner_id, %error, "Owned Linux process group cleanup unconfirmed");
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            _ = stop.notified() => { stopping = true; }
+        }
+    }
+}
+
 pub async fn stop_orphan(identity: ProcessIdentity) -> Result<()> {
     let pid = identity.pid;
     if !identity.is_current().await? {
@@ -348,6 +477,46 @@ pub fn configure_process_group(cmd: &mut tokio::process::Command) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_stat_parser_handles_parentheses_and_zombies() {
+        assert_eq!(linux_stat_group("20 (weird ) name) S 19 18 18 0").unwrap(), (true, 18, 18));
+        assert_eq!(linux_stat_group("20 (sleep) Z 19 18 18 0").unwrap(), (false, 18, 18));
+        assert!(linux_stat_group("malformed").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn early_root_exit_does_not_leave_term_resistant_group_member() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("descendant");
+        let mut command = tokio::process::Command::new("sh");
+        command.args(["-c", "trap '' TERM; sleep 30 & echo $! > \"$1\"; exit 0", "fixture"])
+            .arg(&marker)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        configure_process_group(&mut command);
+        let mut child = command.spawn().unwrap();
+        let leader = child.id().unwrap();
+        let stop = tokio::sync::Notify::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            supervise_owned_linux_group(&mut child, &stop, "fixture"),
+        ).await;
+        if result.is_err() {
+            let _ = signal_owned_linux_group(leader, libc::SIGKILL);
+            let _ = child.wait().await;
+        }
+        assert!(result.unwrap().unwrap().success());
+        let pid: u32 = std::fs::read_to_string(marker).unwrap().trim().parse().unwrap();
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+        if let Ok(stat) = stat {
+            let (live, group, session) = linux_stat_group(&stat).unwrap();
+            assert!(!live || group != leader || session != leader);
+        }
+    }
 
     #[test]
     fn runner_discovery_matches_exact_script_not_path_substrings() {

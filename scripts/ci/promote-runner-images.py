@@ -148,7 +148,7 @@ def smoke():
             image = f"{REPO}@{digest}"
             run("docker", "pull", "--platform", platform, image, timeout=600)
             if is_rust:
-                label = run("docker", "image", "inspect", "--format",
+                label = run("docker", "image", "inspect", "--platform", platform, "--format",
                             '{{ index .Config.Labels "org.opencontainers.image.base.digest" }}', image)
                 if label != base:
                     raise RuntimeError(f"Rust image has no verified base digest for {platform}")
