@@ -50,13 +50,14 @@ pub fn run() {
     } else {
         None
     };
+    let context = tauri::generate_context!();
     if let Some(marker) = smoke_marker {
         // Only the readiness command exists in smoke mode. No daemon,
         // credential, shell or service mutation can be invoked.
         tauri::Builder::default()
             .manage(PackageSmoke(Some(marker)))
             .invoke_handler(tauri::generate_handler![package_smoke_ready])
-            .run(tauri::generate_context!())
+            .run(context)
             .expect("error while running packaged WebView smoke");
         return;
     }
@@ -297,6 +298,6 @@ pub fn run() {
             commands::quit_app,
             commands::send_notification,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running tauri application");
 }
