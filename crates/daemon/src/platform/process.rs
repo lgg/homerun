@@ -923,7 +923,7 @@ mod macos_identity {
             let mut info: UniqueInfo = unsafe { std::mem::zeroed() };
             let size = std::mem::size_of::<UniqueInfo>() as i32;
             let received = unsafe {
-                libc::proc_pidinfo(raw, 17, u64::from(include_zombie), (&mut info as *mut UniqueInfo).cast(), size)
+                libc::proc_pidinfo(raw, 17, if include_zombie { 1 } else { 0 }, (&mut info as *mut UniqueInfo).cast(), size)
             };
             if received == size {
                 anyhow::ensure!(info.unique_id != 0, "Missing Darwin process unique ID");
@@ -1425,7 +1425,13 @@ mod windows_job {
             crate::persistence::atomic_write(&ownership.path, committed.as_bytes(), Some(0o600))?;
             ownership.id = committed;
             if preserve {
-                let mut guardian = tokio::process::Command::new(std::env::current_exe()?)
+                let mut guardian_command = tokio::process::Command::new(std::env::current_exe()?);
+                // The independent keeper needs no application credentials.
+                guardian_command.env_clear();
+                if let Some(system_root) = std::env::var_os("SystemRoot") {
+                    guardian_command.env("SystemRoot", system_root);
+                }
+                let mut guardian = guardian_command
                     .arg("--native-job-guardian").arg(&scope).arg(pid.to_string())
                     .creation_flags(CREATE_NO_WINDOW)
                     .stdin(std::process::Stdio::null())
@@ -1808,6 +1814,47 @@ mod tests {
         assert!(read_native_run_scope(directory.path()).unwrap().is_none());
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires an explicitly delegated writable cgroup v2; run with HOMERUN_CGROUP_ROOT and --ignored"]
+    async fn linux_delegated_cgroup_cleans_untagged_detached_child() {
+        assert!(std::env::var_os("HOMERUN_CGROUP_ROOT").is_some(), "Set a delegated test cgroup root");
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("detached");
+        let mut command = tokio::process::Command::new("python3");
+        command.arg("-c").arg("import os, sys, time\npid = os.fork()\nif pid == 0:\n os.setsid()\n os.environ.pop('HOMERUN_PROCESS_SCOPE', None)\n with open(sys.argv[1], 'w') as f: f.write(str(os.getpid()))\n os.execv('/bin/sleep', ['sleep', '20'])\nelse:\n while not os.path.exists(sys.argv[1]) or not os.path.getsize(sys.argv[1]): time.sleep(.01)\n time.sleep(.2)\n os._exit(0)").arg(&marker);
+        command.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        let mut child = spawn_owned_runtime(&mut command, directory.path(), false).await.unwrap();
+        let scope = read_native_run_scope(directory.path()).unwrap().unwrap();
+        let (pid, birth) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Ok(value) = std::fs::read_to_string(&marker) {
+                    if let Ok(pid) = value.trim().parse::<u32>() {
+                        if let Some(birth) = native_process_birth(pid).unwrap() {
+                            if !native_scope_member(pid, &scope).unwrap() {
+                                break (pid, birth);
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(native_cgroup::member(directory.path(), &scope, pid).unwrap(), Some(true));
+        let mut unrelated = tokio::process::Command::new("sleep").arg("20").kill_on_drop(true).spawn().unwrap();
+        let stop = tokio::sync::Notify::new();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(15), child.supervise(&stop, "fixture")).await;
+        if !matches!(&result, Ok(Ok(_))) {
+            let _ = native_cgroup::cleanup(directory.path(), &scope).await;
+        }
+        assert!(result.unwrap().unwrap().success());
+        assert_ne!(native_process_birth(pid).unwrap(), Some(birth));
+        assert!(unrelated.try_wait().unwrap().is_none());
+        unrelated.kill().await.unwrap();
+        assert!(read_native_run_scope(directory.path()).unwrap().is_none());
+        native_cgroup::ensure_no_record(directory.path()).unwrap();
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn darwin_owned_lineage_cleans_untagged_detached_child() {
@@ -1818,14 +1865,28 @@ mod tests {
         command.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
         let mut child = spawn_owned_runtime(&mut command, directory.path(), false).await.unwrap();
         let scope = read_native_run_scope(directory.path()).unwrap().unwrap();
+        let (pid, original) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Ok(value) = std::fs::read_to_string(&marker) {
+                    if let Ok(pid) = value.trim().parse::<u32>() {
+                        if let Some(identity) = macos_identity::Identity::read(pid).unwrap() {
+                            if !native_scope_member(pid, &scope).unwrap() {
+                                break (pid, identity.unique_id());
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
         let stop = tokio::sync::Notify::new();
         let result = tokio::time::timeout(std::time::Duration::from_secs(15), child.supervise(&stop, "fixture")).await;
         if !matches!(&result, Ok(Ok(_))) {
             let _ = macos_lineage::cleanup(directory.path(), &scope).await;
         }
         assert!(result.unwrap().unwrap().success());
-        let pid: u32 = std::fs::read_to_string(marker).unwrap().parse().unwrap();
-        assert!(!native_scope_member(pid, &scope).unwrap());
+        assert_ne!(macos_identity::Identity::read(pid).unwrap().map(|identity| identity.unique_id()), Some(original),
+            "The original untagged descendant must have exited, not merely lost its marker");
         assert!(!macos_lineage::has_record(directory.path()).unwrap());
         assert!(read_native_run_scope(directory.path()).unwrap().is_none());
     }

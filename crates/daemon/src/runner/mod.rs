@@ -1983,6 +1983,10 @@ impl RunnerManager {
         ) || self.has_active_process(id).await
         {
             self.stop_process_internal(id, true).await?;
+        } else if runner.config.mode != RunnerMode::Container {
+            // An Offline snapshot does not authorize deleting unresolved
+            // runtime or migration ownership records and their workdir.
+            kill_orphaned_processes(&runner.config.work_dir).await?;
         }
         Ok(())
     }
@@ -4336,6 +4340,21 @@ name"
 
         assert!(!manager.is_desired_running(&id).await);
         assert!(manager.get(&id).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn offline_native_delete_preserves_unconfirmed_migration_record() {
+        let manager = create_test_manager();
+        let runner = manager
+            .create("owner/repo", None, None, None, None, None)
+            .await
+            .unwrap();
+        let directory = runner.config.work_dir.clone();
+        let id = runner.config.id;
+        assert!(crate::platform::process::prepare_legacy_native_migration(&directory, true).await.is_err());
+        assert!(manager.delete(&id).await.is_err());
+        assert!(manager.get(&id).await.is_some());
+        assert_eq!(std::fs::read_to_string(directory.join(".homerun-native-migration")).unwrap(), "pending-v1\n");
     }
 
     #[tokio::test]
