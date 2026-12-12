@@ -158,6 +158,7 @@ pub struct RunStatusRequest {
 pub struct RunStatusResponse {
     pub status: String,
     pub conclusion: Option<String>,
+    pub run_attempt: u32,
 }
 
 pub async fn get_run_status(
@@ -192,7 +193,7 @@ pub async fn get_run_status(
         )
     })?;
 
-    let (status, conclusion) = gh
+    let (status, conclusion, run_attempt) = gh
         .get_run_status(&runner.config.repo_owner, &runner.config.repo_name, run_id)
         .await
         .map_err(|e| {
@@ -202,7 +203,11 @@ pub async fn get_run_status(
             )
         })?;
 
-    Ok(Json(RunStatusResponse { status, conclusion }))
+    Ok(Json(RunStatusResponse {
+        status,
+        conclusion,
+        run_attempt,
+    }))
 }
 
 #[cfg(test)]
@@ -213,6 +218,17 @@ mod tests {
     use tower::ServiceExt;
 
     use super::parse_run_id;
+
+    #[test]
+    fn status_response_includes_current_attempt() {
+        let response = super::RunStatusResponse {
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            run_attempt: 3,
+        };
+        let json = serde_json::to_value(response).unwrap();
+        assert_eq!(json["run_attempt"], 3);
+    }
 
     #[test]
     fn test_parse_run_id_simple_url() {

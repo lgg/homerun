@@ -249,6 +249,7 @@ pub struct DockerStatusResponse {
 pub struct RunStatusResponse {
     pub status: String,
     pub conclusion: Option<String>,
+    pub run_attempt: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

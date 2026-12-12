@@ -16,7 +16,7 @@ class SetupTest(unittest.TestCase):
             root = Path(temp)
             home = root / "home"
             home.mkdir()
-            config_path = home / ".config" / "homerun" / "config.toml"
+            config_path = home / ".homerun" / "config.toml"
             if config is not None:
                 config_path.parent.mkdir(parents=True)
                 config_path.write_bytes(config)

@@ -112,6 +112,7 @@ export interface StepLogsResponse {
 export interface RunStatusResponse {
   status: string;
   conclusion: string | null;
+  run_attempt: number;
 }
 
 export interface GitHubUser {

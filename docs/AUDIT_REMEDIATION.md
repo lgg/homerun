@@ -1,6 +1,6 @@
 # Audit remediation tracker — #50–#56
 
-Status: **in progress; do not merge or publish yet**. 13 implemented/unverified, 33 partial, 6 open; 0 verified complete.
+Status: **in progress; do not merge or publish yet**. 13 implemented/unverified, 34 partial, 5 open; 0 verified complete.
 
 Base: `8289bd9294b67b77b6df95ac1b7cb36ae977b275`.
 Working branch: `audit/fix-50-56`.
@@ -64,7 +64,7 @@ All 52 original acceptance items remain open in their Issues. This tracker recor
 - [ ] **55.5 — Medium — history write failure leaves acknowledged memory-only completion records** — Partial. Unified history recording, dirty persistence retry and deletion synchronization; injected write-failure/retry/deletion regression. Shutdown flush and crash durability contract remain.
 - [ ] **55.6 — Medium — group deletion and scaling are not serialized together** — Partial. Per-group weak lock registry shared by scale/delete API, lock-isolation test. Individual membership/delete race and concurrent operation integration remain.
 - [ ] **55.7 — Medium — frontend displays unavailable metrics as zero or stale values** — Partial. Dashboard and runner detail show unavailable rather than stale/zero metrics; sample time recorded. Audit other consumers and add component regressions.
-- [ ] **55.8 — Medium — rerun tracking is per history row rather than run/attempt** — Open. Complete the original acceptance criteria.
+- [ ] **55.8 — Medium — rerun tracking is per history row rather than run/attempt** — Partial. Canonical run URL deduplicates job rows, status includes actual attempt through daemon/Tauri, and UI waits for the requested or newer attempt before clearing queued state. Immediate reservation, confirmed-history orphan pruning and runner navigation fencing added. Hook regressions added; cross-client admission and native/API integration remain unverified.
 - [ ] **55.9 — Low — expanded history rows use array indexes instead of stable identity** — Implemented, unverified. Expanded rows keyed by runner/start/job number; reset on runner switch, prune deleted keys and cancel scroll timer. Stable identity regression added.
 
 ## [Issue #56](https://github.com/lgg/homerun/issues/56)

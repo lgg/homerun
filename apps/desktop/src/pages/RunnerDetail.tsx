@@ -11,6 +11,8 @@ import { JobProgress } from "../components/JobProgress";
 import { DockerBadge } from "../components/DockerBadge";
 import { useJobSteps } from "../hooks/useJobSteps";
 import { useJobHistory } from "../hooks/useJobHistory";
+import { useRunReruns } from "../hooks/useRunReruns";
+import { canonicalRunUrl } from "../utils/runIdentity";
 
 function formatUptime(secs: number): string {
   if (secs < 60) return `${secs}s`;
@@ -243,62 +245,23 @@ export function RunnerDetail() {
     error: stepsError,
     logError: stepLogError,
   } = useJobSteps(id, runner?.state === "busy");
-  const { history, refresh: refreshHistory, error: historyError } = useJobHistory(id);
-  const [rerunStatusError, setRerunStatusError] = useState<string | null>(null);
-  const historyRef = useRef(history);
-  historyRef.current = history;
+  const {
+    history,
+    loading: historyLoading,
+    refresh: refreshHistory,
+    error: historyError,
+  } = useJobHistory(id);
+  const { tracked: rerunningEntries, requestRerun, error: rerunStatusError } = useRunReruns(
+    id,
+    history,
+    !historyLoading && !historyError,
+  );
   const [expandedHistoryKeys, setExpandedHistoryKeys] = useState<Set<string>>(new Set());
   const expandedHistoryRef = useRef<HTMLDivElement | null>(null);
   const [deletingHistoryEntries, setDeletingHistoryEntries] = useState<Set<string>>(new Set());
-  // Tracks entries where rerun is in-flight (spinner) or queued (queued icon)
-  const [rerunningEntries, setRerunningEntries] = useState<Map<string, "loading" | "queued">>(
-    new Map(),
-  );
   const [clearingHistory, setClearingHistory] = useState(false);
 
   useEffect(() => {
-    const queuedEntries = [...rerunningEntries.entries()].filter(([, state]) => state === "queued");
-    if (queuedEntries.length === 0 || !id) {
-      setRerunStatusError(null);
-      return;
-    }
-    let cancelled = false;
-    let timer: number | undefined;
-    const poll = async () => {
-      const completed: string[] = [];
-      let error: string | null = null;
-      for (const [key] of queuedEntries) {
-        if (cancelled) return;
-        const entry = historyRef.current.find((item) => item.started_at === key);
-        if (!entry?.run_url) continue;
-        try {
-          const result = await api.getRunStatus(id, entry.run_url);
-          if (result.status !== "queued" && result.status !== "waiting") completed.push(key);
-        } catch (cause) {
-          error = String(cause);
-        }
-      }
-      if (cancelled) return;
-      setRerunStatusError(error);
-      if (completed.length > 0) {
-        setRerunningEntries((previous) => {
-          const next = new Map(previous);
-          for (const key of completed) next.delete(key);
-          return next;
-        });
-      }
-      timer = window.setTimeout(() => void poll(), 10_000);
-    };
-    timer = window.setTimeout(() => void poll(), 10_000);
-    return () => {
-      cancelled = true;
-      if (timer !== undefined) window.clearTimeout(timer);
-    };
-  }, [rerunningEntries, id]);
-
-  useEffect(() => {
-    setRerunningEntries(new Map());
-    setRerunStatusError(null);
     setExpandedHistoryKeys(new Set());
   }, [id]);
 
@@ -481,7 +444,7 @@ export function RunnerDetail() {
         {stepLogError && <div className="error-banner">Step logs: {stepLogError}</div>}
         {runnerLogsError && <div className="error-banner">Runner logs: {runnerLogsError}</div>}
         {rerunStatusError && (
-          <div className="error-banner">Run status unavailable: {rerunStatusError}</div>
+          <div className="error-banner">Workflow rerun: {rerunStatusError}</div>
         )}
         {state === "error" && runner.error_message && !actionError && (
           <div className="error-banner">{runner.error_message}</div>
@@ -1181,14 +1144,16 @@ export function RunnerDetail() {
                           {entry.run_url &&
                             id &&
                             (() => {
-                              const rerunState = rerunningEntries.get(entry.started_at);
+                              const runUrl = canonicalRunUrl(entry.run_url);
+                              if (!runUrl) return null;
+                              const rerunState = rerunningEntries.get(runUrl)?.state;
                               return rerunState === "queued" ? (
                                 <span
                                   style={{
                                     color: "var(--accent-yellow, #facc15)",
                                     display: "flex",
                                   }}
-                                  title="Queued"
+                                  title="Workflow rerun requested"
                                 >
                                   <svg
                                     width="13"
@@ -1210,29 +1175,14 @@ export function RunnerDetail() {
                                   onClick={(e) => {
                                     e.preventDefault();
                                     e.stopPropagation();
-                                    if (rerunState) return;
-                                    const key = entry.started_at;
-                                    setRerunningEntries((m) => new Map(m).set(key, "loading"));
-                                    api
-                                      .rerunWorkflow(id!, entry.run_url!)
-                                      .then(() => {
-                                        setRerunningEntries((m) => new Map(m).set(key, "queued"));
-                                      })
-                                      .catch((error) => {
-                                        setActionError(String(error));
-                                        setRerunningEntries((m) => {
-                                          const next = new Map(m);
-                                          next.delete(key);
-                                          return next;
-                                        });
-                                      });
+                                    if (!rerunState) void requestRerun(runUrl);
                                   }}
                                   style={{
                                     color: "var(--text-secondary)",
                                     display: "flex",
                                     pointerEvents: rerunState ? "none" : undefined,
                                   }}
-                                  title="Re-run"
+                                  title="Re-run entire workflow"
                                 >
                                   {rerunState === "loading" ? (
                                     <svg

@@ -350,7 +350,7 @@ impl GitHubClient {
         }).await.context("GitHub job lookup timed out; result incomplete")?
     }
 
-    /// Check the status of a workflow run. Returns (status, conclusion).
+    /// Check the status and current attempt of a workflow run.
     /// Status: "queued", "in_progress", "completed", etc.
     /// Conclusion (only when completed): "success", "failure", "cancelled", etc.
     pub async fn get_run_status(
@@ -358,15 +358,19 @@ impl GitHubClient {
         owner: &str,
         repo: &str,
         run_id: u64,
-    ) -> Result<(String, Option<String>)> {
+    ) -> Result<(String, Option<String>, u32)> {
         #[derive(Deserialize)]
         struct RunInfo {
             status: String,
             conclusion: Option<String>,
+            run_attempt: u32,
         }
         let route = format!("/repos/{owner}/{repo}/actions/runs/{run_id}");
         let info: RunInfo = self.octocrab.get(&route, None::<&()>).await?;
-        Ok((info.status, info.conclusion))
+        if info.run_attempt == 0 {
+            anyhow::bail!("GitHub returned an invalid workflow run attempt");
+        }
+        Ok((info.status, info.conclusion, info.run_attempt))
     }
 
     /// Re-run a workflow run by its run ID.
