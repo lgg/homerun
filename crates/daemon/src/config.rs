@@ -109,6 +109,26 @@ impl Config {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
+        #[cfg(unix)]
+        let content = {
+            use std::io::Read;
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)?;
+            let metadata = file.metadata()?;
+            anyhow::ensure!(
+                metadata.is_file() && metadata.uid() == unsafe { libc::geteuid() }
+                    && metadata.mode() & 0o022 == 0,
+                "Configuration must be a regular file owned by the daemon account and not writable by other users"
+            );
+            let mut content = String::new();
+            file.read_to_string(&mut content)?;
+            content
+        };
+        #[cfg(not(unix))]
         let content = std::fs::read_to_string(path)?;
         Ok(toml::from_str(&content)?)
     }
@@ -118,19 +138,89 @@ impl Config {
         atomic_write(path, serialized.as_bytes(), Some(0o600))
     }
 
+    pub fn ensure_private_base_dir(&self) -> Result<()> {
+        ensure_state_directory(&self.base_dir)
+    }
+
     pub fn ensure_dirs(&self) -> Result<()> {
-        std::fs::create_dir_all(&self.base_dir)?;
-        std::fs::create_dir_all(self.runners_dir())?;
-        std::fs::create_dir_all(self.cache_dir())?;
-        std::fs::create_dir_all(self.log_dir())?;
-        std::fs::create_dir_all(self.history_dir())?;
+        self.ensure_private_base_dir()?;
+        for directory in [self.runners_dir(), self.cache_dir(), self.log_dir(), self.history_dir()] {
+            ensure_state_directory(&directory)?;
+        }
         Ok(())
     }
+}
+
+fn ensure_state_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+        // Open the actual directory before checking/changing it. Never
+        // change permissions of a substituted final-component symlink.
+        let directory = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)?;
+        let metadata = directory.metadata()?;
+        anyhow::ensure!(
+            metadata.is_dir() && metadata.uid() == unsafe { libc::geteuid() },
+            "State directory must be owned by the daemon account: {}", path.display()
+        );
+        anyhow::ensure!(
+            metadata.mode() & 0o022 == 0,
+            "State directory is writable by other users; verify its contents and correct permissions: {}", path.display()
+        );
+        if metadata.mode() & 0o777 != 0o700 {
+            directory.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(path)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn state_directories_are_private_and_reject_writable_or_symlink_roots() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("state");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = Config::with_base_dir(path.clone());
+        config.ensure_dirs().unwrap();
+        for directory in [path.clone(), config.runners_dir(), config.cache_dir(), config.log_dir(), config.history_dir()] {
+            assert_eq!(std::fs::metadata(directory).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(config.ensure_dirs().is_err());
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o777);
+        let link = parent.path().join("linked");
+        symlink(&path, &link).unwrap();
+        assert!(Config::with_base_dir(link).ensure_dirs().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_load_rejects_symlink_or_other_user_write_access() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("config.toml");
+        let config = Config::with_base_dir(parent.path().join("state"));
+        config.save(&path).unwrap();
+        let link = parent.path().join("linked.toml");
+        symlink(&path, &link).unwrap();
+        assert!(Config::load(&link).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(Config::load(&path).is_err());
+    }
 
     #[test]
     fn test_default_config() {

@@ -384,7 +384,7 @@ impl tower::Service<hyper::Uri> for UnixConnector {
     fn call(&mut self, _uri: hyper::Uri) -> Self::Future {
         let path = self.socket_path.clone();
         Box::pin(async move {
-            let stream = tokio::net::UnixStream::connect(path).await?;
+            let stream = ipc_probe::connect_verified(&path).await?;
             Ok(hyper_util::rt::TokioIo::new(stream))
         })
     }
@@ -472,7 +472,10 @@ impl DaemonClient {
     pub fn socket_exists(&self) -> bool {
         #[cfg(unix)]
         {
-            self.socket_path.try_exists().unwrap_or(true)
+            match std::fs::symlink_metadata(&self.socket_path) {
+                Ok(_) => true,
+                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+            }
         }
         #[cfg(windows)]
         {
@@ -1015,7 +1018,7 @@ impl DaemonClient {
     pub async fn connect_events(
         &self,
     ) -> Result<SplitStream<WebSocketStream<tokio::net::UnixStream>>, String> {
-        let stream = tokio::net::UnixStream::connect(&self.socket_path)
+        let stream = ipc_probe::connect_verified(&self.socket_path)
             .await
             .map_err(|e| format!("Failed to connect to daemon event stream: {e}"))?;
         let (ws_stream, _) = tokio_tungstenite::client_async("ws://localhost/events", stream)

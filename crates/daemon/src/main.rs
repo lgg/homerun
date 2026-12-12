@@ -44,12 +44,17 @@ async fn main() -> Result<()> {
     }
 
     let mut config = homerund::config::Config::try_default()?;
+    // Secure the default state directory before reading any existing
+    // configuration or binding an IPC endpoint within it.
+    config.ensure_private_base_dir()?;
     let config_path = config.config_path();
-    if config_path.try_exists()? {
-        match homerund::config::Config::load(&config_path) {
+    match std::fs::symlink_metadata(&config_path) {
+        Ok(_) => match homerund::config::Config::load(&config_path) {
             Ok(saved) => config = saved,
             Err(error) => return Err(error.context("Cannot load existing configuration")),
-        }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
     config.ensure_dirs()?;
 
