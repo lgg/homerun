@@ -11,12 +11,21 @@ use tracing_subscriber::EnvFilter;
     about = "HomeRun daemon — manages GitHub Actions self-hosted runners",
     version
 )]
-struct Cli {}
+struct Cli {
+    /// Remove the LaunchAgent from an external process, without running a daemon.
+    #[cfg(target_os = "macos")]
+    #[arg(long)]
+    uninstall_service: bool,
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
     // Parse CLI args (handles --version and --help automatically)
-    Cli::parse();
+    let _cli = Cli::parse();
+    #[cfg(target_os = "macos")]
+    if _cli.uninstall_service {
+        return homerund::platform::service::uninstall_daemon_service();
+    }
 
     let mut config = homerund::config::Config::try_default()?;
     let config_path = config.config_path();

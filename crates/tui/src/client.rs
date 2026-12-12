@@ -781,8 +781,21 @@ impl DaemonClient {
     }
 
     pub async fn uninstall_service(&self) -> Result<()> {
-        self.request("POST", "/service/uninstall", None).await?;
-        Ok(())
+        #[cfg(target_os = "macos")]
+        {
+            let binary = which::which("homerund")?;
+            let output = tokio::time::timeout(std::time::Duration::from_secs(320),
+                tokio::process::Command::new(binary).arg("--uninstall-service")
+                    .stdin(std::process::Stdio::null()).output())
+                .await.map_err(|_| anyhow::anyhow!("LaunchAgent removal not confirmed; inspect status before retrying"))??;
+            anyhow::ensure!(output.status.success(), "LaunchAgent removal failed: {}", String::from_utf8_lossy(&output.stderr));
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.request("POST", "/service/uninstall", None).await?;
+            Ok(())
+        }
     }
 
     pub async fn get_daemon_logs_recent(

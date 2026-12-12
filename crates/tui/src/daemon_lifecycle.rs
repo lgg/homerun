@@ -144,7 +144,7 @@ pub async fn stop_daemon() -> Result<()> {
                     #[cfg(target_os = "macos")]
                     bail!(
                         "Daemon is managed by launchd. Disable Launch at login first \
-                         (Settings > Startup) or run: launchctl unload ~/Library/LaunchAgents/com.homerun.daemon.plist"
+                         (Settings > Startup) or run: homerund --uninstall-service"
                     );
                     #[cfg(windows)]
                     bail!(

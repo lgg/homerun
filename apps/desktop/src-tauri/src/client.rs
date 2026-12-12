@@ -793,6 +793,7 @@ impl DaemonClient {
         Ok(())
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub async fn uninstall_service(&self) -> Result<(), String> {
         self.request("POST", "/service/uninstall", None).await?;
         Ok(())

@@ -57,9 +57,26 @@ fn xml_escape_text(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn launch_agent_pid(output: &str, label: &str) -> anyhow::Result<Option<Option<u32>>> {
+    let mut found = None;
+    for line in output.lines() {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if fields.last() != Some(&label) { continue; }
+        anyhow::ensure!(fields.len() == 3 && found.is_none(), "Ambiguous LaunchAgent state");
+        let pid = if fields[0] == "-" { None } else {
+            let pid = fields[0].parse::<u32>()?;
+            anyhow::ensure!(pid > 0, "Invalid LaunchAgent PID");
+            Some(pid)
+        };
+        found = Some(pid);
+    }
+    Ok(found)
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
-    use super::{install_plist_transactionally, xml_escape_text};
+    use super::{install_plist_transactionally, launch_agent_pid, xml_escape_text};
     use anyhow::{Context, Result};
     use std::path::{Path, PathBuf};
 
@@ -69,6 +86,19 @@ mod macos {
     fn plist_path() -> Result<PathBuf> {
         let home = dirs::home_dir().context("Could not determine home directory")?;
         Ok(home.join("Library/LaunchAgents").join(PLIST_FILENAME))
+    }
+
+    fn service_lock() -> Result<std::fs::File> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = plist_path()?.with_extension("lock");
+        std::fs::create_dir_all(path.parent().context("Missing LaunchAgent directory")?)?;
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true)
+            .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path)?;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("Another LaunchAgent operation is in progress");
+        }
+        Ok(file)
     }
 
     fn home_dir_str() -> Result<String> {
@@ -106,6 +136,8 @@ mod macos {
     <true/>
     <key>KeepAlive</key>
     <true/>
+    <key>ExitTimeOut</key>
+    <integer>300</integer>
     <key>StandardOutPath</key>
     <string>{home}/.homerun/logs/daemon.stdout.log</string>
     <key>StandardErrorPath</key>
@@ -119,6 +151,7 @@ mod macos {
     /// Writes the plist to ~/Library/LaunchAgents/com.homerun.daemon.plist and
     /// loads it with `launchctl load`.
     pub fn install_daemon_service(daemon_path: &Path) -> Result<()> {
+        let _lock = service_lock()?;
         let plist_path = plist_path()?;
         let log_dir = dirs::home_dir()
             .context("Could not determine home directory")?
@@ -143,7 +176,7 @@ mod macos {
             is_loaded,
             || {
                 let status = std::process::Command::new("launchctl")
-                    .args(["load", "-w"])
+                    .arg("load")
                     .arg(&plist_path)
                     .status()
                     .context("Failed to run launchctl load")?;
@@ -156,32 +189,32 @@ mod macos {
         Ok(())
     }
 
-    fn is_loaded() -> Result<bool> {
-        let output = std::process::Command::new("launchctl")
+    fn loaded_pid() -> Result<Option<Option<u32>>> {
+        let output = std::process::Command::new("/bin/launchctl")
             .arg("list").output().context("Failed to enumerate launchd services")?;
         anyhow::ensure!(output.status.success(), "Cannot enumerate launchd services: {}", output.status);
-        Ok(String::from_utf8_lossy(&output.stdout)
-            .lines().any(|line| line.split_whitespace().last() == Some(PLIST_LABEL)))
+        launch_agent_pid(&String::from_utf8(output.stdout)?, PLIST_LABEL)
+    }
+
+    fn is_loaded() -> Result<bool> {
+        Ok(loaded_pid()?.is_some())
     }
 
     fn unload_loaded() -> Result<()> {
-        if !is_loaded()? {
-            return Ok(());
-        }
-        let path = plist_path()?;
-        let mut command = std::process::Command::new("launchctl");
-        if path.try_exists()? {
-            command.args(["unload", "-w"]).arg(&path);
-        } else {
-            command.args(["remove", PLIST_LABEL]);
-        }
-        let status = command.status().context("Failed to unload LaunchAgent")?;
+        let Some(pid) = loaded_pid()? else { return Ok(()); };
+        // launchctl would terminate this process before it could remove the
+        // plist or report a verified result. An external helper must own it.
+        anyhow::ensure!(pid != Some(std::process::id()),
+            "Cannot unload this daemon's own LaunchAgent; run homerund --uninstall-service from another process");
+        let status = std::process::Command::new("/bin/launchctl")
+            .args(["remove", PLIST_LABEL]).status().context("Failed to unload LaunchAgent")?;
         anyhow::ensure!(!is_loaded()?, "LaunchAgent still loaded after unload: {status}");
         Ok(())
     }
 
     /// Unload and remove the HomeRun daemon launchd plist.
     pub fn uninstall_daemon_service() -> Result<()> {
+        let _lock = service_lock()?;
         unload_loaded()?;
         let path = plist_path()?;
         match std::fs::remove_file(&path) {
@@ -189,6 +222,8 @@ mod macos {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("Failed to remove LaunchAgent plist"),
         }
+        crate::persistence::sync_parent(&path)?;
+        anyhow::ensure!(!try_is_daemon_installed()?, "LaunchAgent removal not confirmed");
         tracing::info!("Daemon service uninstalled");
         Ok(())
     }
@@ -350,6 +385,16 @@ pub fn is_daemon_installed() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_agent_pid_distinguishes_loaded_waiting_and_absent() {
+        let label = "com.homerun.daemon";
+        assert_eq!(launch_agent_pid("PID\tStatus\tLabel\n123\t0\tcom.homerun.daemon\n", label).unwrap(), Some(Some(123)));
+        assert_eq!(launch_agent_pid("-\t0\tcom.homerun.daemon\n", label).unwrap(), Some(None));
+        assert_eq!(launch_agent_pid("123\t0\tcom.homerun.daemon.other\n", label).unwrap(), None);
+        assert!(launch_agent_pid("123 0 com.homerun.daemon\n124 0 com.homerun.daemon\n", label).is_err());
+        assert!(launch_agent_pid("invalid 0 com.homerun.daemon\n", label).is_err());
+    }
 
     #[test]
     fn failed_install_restores_previous_plist() {
