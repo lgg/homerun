@@ -171,7 +171,7 @@ export function Layout() {
             </button>
           </div>
         )}
-        <Outlet context={{ ...runnersHook, daemonStarting: starting, handleStartDaemon }} />
+        <Outlet context={{ ...runnersHook, daemonStarting: starting, daemonConnected, handleStartDaemon }} />
       </main>
     </div>
   );

@@ -887,10 +887,14 @@ impl RunnerManager {
             if current_log.as_ref() != Some(&log_path) {
                 if needs_initial_seek {
                     // First time: skip to end of existing file
-                    let len = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
-                    // If the previous file ended mid-line, discard the suffix.
-                    let incomplete = log_tail::ends_in_partial_line(&log_path).await.unwrap_or(true);
-                    file_offset.reset(len, incomplete);
+                    // Seek and inspect the same byte boundary, even if a writer appends concurrently.
+                    match log_tail::end_cursor(&log_path).await {
+                        Ok((len, incomplete)) => file_offset.reset(len, incomplete),
+                        Err(error) => {
+                            tracing::warn!(%error, "Cannot establish diagnostic log cursor");
+                            continue;
+                        }
+                    }
                     needs_initial_seek = false;
                 } else {
                     // New log file appeared mid-run — read from the start

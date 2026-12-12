@@ -23,6 +23,8 @@ export function useMetrics(pollInterval = 2000) {
       setSampledAt(Date.now());
       setError(null);
     } catch (e) {
+      // Do not let any consumer interpret a previously successful sample as current.
+      setMetrics(null);
       setError(String(e));
     } finally {
       inFlight.current = false;

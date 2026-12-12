@@ -230,5 +230,6 @@ export function useRunners() {
 
 export type RunnersContextType = ReturnType<typeof useRunners> & {
   daemonStarting: boolean;
+  daemonConnected: boolean | null;
   handleStartDaemon: () => Promise<void>;
 };
