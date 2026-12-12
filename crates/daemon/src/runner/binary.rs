@@ -414,6 +414,165 @@ fn zip_extraction_rejects_expired_deadline_and_malformed_archive() {
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
+// Bound all decoded tar bytes, including headers, padding and extension
+// records, not just the sizes declared by regular file entries.
+struct TarBudget<R> {
+    inner: R,
+    remaining: u64,
+    deadline: std::time::Instant,
+}
+
+impl<R: std::io::Read> std::io::Read for TarBudget<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        check_extraction_deadline(self.deadline)?;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let limit = buf.len().min(self.remaining.saturating_add(1) as usize);
+        let read = self.inner.read(&mut buf[..limit])?;
+        if read as u64 > self.remaining {
+            return Err(std::io::Error::other("Runner tar exceeds decoded stream limit"));
+        }
+        self.remaining -= read as u64;
+        Ok(read)
+    }
+}
+
+fn tar_stream<R: std::io::Read>(
+    reader: R,
+    max_bytes: u64,
+    max_entries: usize,
+    deadline: std::time::Instant,
+) -> tar::Archive<TarBudget<flate2::read::MultiGzDecoder<R>>> {
+    // Include a bounded allowance for tar headers and extension metadata.
+    let overhead = (max_entries as u64).saturating_mul(2048).saturating_add(1024 * 1024);
+    tar::Archive::new(TarBudget {
+        inner: flate2::read::MultiGzDecoder::new(reader),
+        remaining: max_bytes.saturating_add(overhead),
+        deadline,
+    })
+}
+
+fn extract_tar<R: std::io::Read + std::io::Seek>(
+    mut reader: R,
+    destination: &Path,
+    max_bytes: u64,
+    max_entries: usize,
+) -> Result<()> {
+    use std::io::{Read, SeekFrom, Write};
+    let deadline = std::time::Instant::now() + EXTRACTION_TIMEOUT;
+
+    // Raw preflight prevents the parser from allocating arbitrarily large
+    // GNU long-name/PAX metadata and counts extension records as entries.
+    {
+        let mut archive = tar_stream(&mut reader, max_bytes, max_entries, deadline);
+        for (index, entry) in archive.entries()?.raw(true).enumerate() {
+            check_extraction_deadline(deadline)?;
+            if index >= max_entries {
+                anyhow::bail!("Runner tar contains too many entries");
+            }
+            let entry = entry?;
+            let kind = entry.header().entry_type();
+            if kind.is_gnu_longname() || kind.is_pax_local_extensions() {
+                if entry.size() > 1024 * 1024 {
+                    anyhow::bail!("Runner tar extension exceeds metadata limit");
+                }
+            } else if !(kind.is_file() || kind.is_dir()) {
+                anyhow::bail!("Unsupported runner tar entry type (links and special files are not allowed)");
+            }
+        }
+        // Consume the remainder to enforce the decoded-byte limit and gzip CRC.
+        std::io::copy(&mut archive.into_inner(), &mut std::io::sink())?;
+    }
+
+    reader.seek(SeekFrom::Start(0))?;
+    let mut archive = tar_stream(reader, max_bytes, max_entries, deadline);
+    let mut remaining = max_bytes;
+    for (index, entry) in archive.entries()?.enumerate() {
+        check_extraction_deadline(deadline)?;
+        if index >= max_entries {
+            anyhow::bail!("Runner tar contains too many entries");
+        }
+        let mut entry = entry?;
+        let relative = entry.path()?.into_owned();
+        if relative.components().any(|part| !matches!(
+            part, std::path::Component::Normal(_) | std::path::Component::CurDir
+        )) {
+            anyhow::bail!("Unsafe path in runner tar");
+        }
+        // Reject Windows path separators and drive prefixes on all hosts.
+        if relative.to_string_lossy().contains(['\\', ':']) {
+            anyhow::bail!("Nonportable path in runner tar");
+        }
+        let output = destination.join(relative);
+        let kind = entry.header().entry_type();
+        if kind.is_dir() {
+            if entry.size() != 0 {
+                anyhow::bail!("Nonempty directory record in runner tar");
+            }
+            std::fs::create_dir_all(output)?;
+            continue;
+        }
+        if !kind.is_file() || output == destination {
+            anyhow::bail!("Unsupported runner tar file");
+        }
+        let expected = entry.size();
+        if expected > remaining {
+            anyhow::bail!("Runner tar exceeds expanded size limit");
+        }
+        if let Some(parent) = output.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&output)?;
+        let mut written = 0u64;
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            check_extraction_deadline(deadline)?;
+            let count = entry.read(&mut chunk)?;
+            if count == 0 { break; }
+            written += count as u64;
+            if written > expected || written > remaining {
+                anyhow::bail!("Inconsistent runner tar size");
+            }
+            file.write_all(&chunk[..count])?;
+        }
+        if written != expected {
+            anyhow::bail!("Truncated runner tar file");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Keep executable bits, but never restore setuid/setgid/sticky bits.
+            file.set_permissions(std::fs::Permissions::from_mode(entry.header().mode()? & 0o777))?;
+        }
+        remaining -= written;
+    }
+    std::io::copy(&mut archive.into_inner(), &mut std::io::sink())?;
+    check_extraction_deadline(deadline)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn tar_expansion_limits_and_legacy_cache_marker() {
+    use std::io::Cursor;
+    let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o755);
+    header.set_size(5);
+    header.set_cksum();
+    archive.append_data(&mut header, "run.sh", &b"12345"[..]).unwrap();
+    let bytes = archive.into_inner().unwrap().finish().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    assert!(extract_tar(Cursor::new(&bytes), dir.path(), 4, 10).is_err());
+    assert!(extract_tar(Cursor::new(&bytes), dir.path(), 10, 0).is_err());
+    extract_tar(Cursor::new(bytes), dir.path(), 10, 10).unwrap();
+    assert_eq!(std::fs::read(dir.path().join("run.sh")).unwrap(), b"12345");
+    std::fs::write(dir.path().join("config.sh"), b"config").unwrap();
+    std::fs::write(dir.path().join(CACHE_READY_MARKER), b"ready\n").unwrap();
+    assert!(!cache_is_ready(dir.path(), "linux"));
+}
+
 #[derive(serde::Deserialize)]
 struct ReleaseAsset {
     name: String,
@@ -549,11 +708,7 @@ async fn download_and_extract(
 
     tracing::info!("Extracting runner archive to {:?}", runner_dir);
 
-    // Branch on the archive's actual format (`ext`, derived from the *target*
-    // os), not the host OS: container mode always downloads a Linux
-    // `tar.gz`, even when the daemon itself runs on Windows. Windows 10
-    // (1803+) ships `tar.exe` (bsdtar), so shelling out to `tar` works on
-    // both platforms for the `tar.gz` case.
+    // Select the target archive format, independently of the daemon host OS.
     if ext == "zip" {
         let archive_clone = archive_path.clone();
         let dir_clone = runner_dir.clone();
@@ -564,20 +719,14 @@ async fn download_and_extract(
         .await
         .context("Zip extraction task panicked")??;
     } else {
-        let status = tokio::time::timeout(std::time::Duration::from_secs(120), tokio::process::Command::new("tar")
-            .kill_on_drop(true)
-            .arg("xzf")
-            .arg(&archive_path)
-            .arg("-C")
-            .arg(&runner_dir)
-            .status())
-            .await
-            .context("Runner tar extraction timed out")?
-            .context("Failed to run tar to extract runner archive")?;
-
-        if !status.success() {
-            anyhow::bail!("tar extraction failed with status: {}", status);
-        }
+        let archive_clone = archive_path.clone();
+        let dir_clone = runner_dir.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let file = std::fs::File::open(archive_clone)?;
+            extract_tar(file, &dir_clone, MAX_EXPANDED_BYTES, MAX_ARCHIVE_ENTRIES)
+        })
+        .await
+        .context("Tar extraction task panicked")??;
     }
 
     tokio::fs::remove_file(&archive_path)
