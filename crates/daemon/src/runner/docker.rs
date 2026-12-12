@@ -307,14 +307,19 @@ async fn create_and_start(
     env: Vec<String>,
     cmd: Vec<String>,
 ) -> Result<String> {
-    pull_image(docker, image).await?;
+    let (image_id, arch) = resolve_runner_image(docker, image).await?;
+    let platform = match arch {
+        "x64" => "linux/amd64",
+        "arm64" => "linux/arm64",
+        _ => anyhow::bail!("Unsupported runner platform"),
+    };
 
     // Never remove an unrelated container solely because its name matches.
     stop_named_container(docker, container_name, work_dir).await?;
 
     let bind = format!("{}:{}", work_dir.to_string_lossy(), WORKSPACE);
     let body = ContainerCreateBody {
-        image: Some(image.to_string()),
+        image: Some(image_id),
         working_dir: Some(WORKSPACE.to_string()),
         entrypoint: Some(vec!["/bin/bash".to_string(), "-c".to_string()]),
         cmd: Some(cmd),
@@ -328,21 +333,31 @@ async fn create_and_start(
 
     let options = CreateContainerOptionsBuilder::new()
         .name(container_name)
+        .platform(platform)
         .build();
 
     let created = docker
         .create_container(Some(options), body)
         .await
-        .with_context(|| format!("Failed to create container '{container_name}'"))?;
+        .map_err(|error| safe_container_error("create", container_name, &error))?;
 
     if let Err(error) = docker.start_container(&created.id, None).await {
-        if let Err(cleanup) = remove_container(docker, &created.id).await {
-            tracing::error!(container_id = %created.id, %cleanup, "Cannot remove failed container");
+        if remove_container(docker, &created.id).await.is_err() {
+            tracing::error!(container_id = %created.id, "Cannot remove failed container");
         }
-        return Err(error).with_context(|| format!("Failed to start container '{container_name}'"));
+        return Err(safe_container_error("start", container_name, &error));
     }
 
     Ok(created.id)
+}
+
+// Engine error bodies may echo environment values from a create request.
+fn safe_container_error(operation: &str, name: &str, error: &bollard::errors::Error) -> anyhow::Error {
+    match error {
+        bollard::errors::Error::DockerResponseServerError { status_code, .. } =>
+            anyhow::anyhow!("Failed to {operation} container '{name}': HTTP {status_code}"),
+        _ => anyhow::anyhow!("Failed to {operation} container '{name}'"),
+    }
 }
 
 /// CPU/memory usage for a single container, shaped to match
@@ -514,7 +529,7 @@ async fn pull_image(docker: &Docker, image: &str) -> Result<()> {
 
     let options = CreateImageOptionsBuilder::new().from_image(image).build();
     let mut stream = docker.create_image(Some(options), None, None);
-    while let Some(next) = stream.next().await {
+    while let Some(next) = tokio::time::timeout(Duration::from_secs(300), stream.next()).await.context("Docker image pull stopped producing progress")? {
         next.with_context(|| {
             format!("Failed to pull image '{image}'. For private registries, authenticate using Docker CLI and pre-pull the image on the engine used by HomeRun")
         })?;
@@ -809,6 +824,17 @@ mod tests {
         let docker = broken_docker_client();
         let result = stop_container(&docker, "nonexistent-container", Duration::from_secs(1)).await;
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn container_errors_do_not_echo_secret_values() {
+        let engine_error = bollard::errors::Error::DockerResponseServerError {
+            status_code: 400,
+            message: "API_TOKEN=synthetic-secret".into(),
+        };
+        let message = format!("{:#}", safe_container_error("create", "runner", &engine_error));
+        assert!(message.contains("400"));
+        assert!(!message.contains("synthetic-secret"));
     }
 
     #[test]
