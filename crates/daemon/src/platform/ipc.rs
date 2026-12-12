@@ -29,6 +29,96 @@ pub async fn is_daemon_reachable(socket_path: &std::path::Path) -> bool {
     tokio::net::UnixStream::connect(socket_path).await.is_ok()
 }
 
+#[cfg(unix)]
+pub mod unix_socket {
+    use std::{io, time::Duration};
+    use tokio::net::{unix::SocketAddr, UnixListener, UnixStream};
+
+    /// Reject foreign-account peers before handing a connection to HTTP.
+    /// Directory/socket permissions are still required; checking the peer
+    /// provides an independent kernel-enforced account check.
+    pub struct SameUserUnixListener {
+        listener: UnixListener,
+        uid: u32,
+    }
+
+    fn verify_uid(expected: u32, actual: u32) -> io::Result<()> {
+        if actual != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "IPC connection is from another Unix account",
+            ));
+        }
+        Ok(())
+    }
+
+    impl SameUserUnixListener {
+        pub fn new(listener: UnixListener) -> Self {
+            Self {
+                listener,
+                uid: unsafe { libc::geteuid() },
+            }
+        }
+    }
+
+    impl axum::serve::Listener for SameUserUnixListener {
+        type Io = UnixStream;
+        type Addr = SocketAddr;
+
+        async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+            let mut delay = Duration::from_millis(50);
+            loop {
+                match self.listener.accept().await {
+                    Ok((stream, address)) => {
+                        match stream.peer_cred().and_then(|peer| verify_uid(self.uid, peer.uid())) {
+                            Ok(()) => return (stream, address),
+                            Err(error) => {
+                                // Do not expose HTTP handlers to an unverified peer.
+                                drop(stream);
+                                tracing::warn!(%error, "Rejected Unix IPC connection");
+                            }
+                        }
+                    }
+                    Err(error) => tracing::warn!(%error, "Unix IPC accept failed"),
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(2));
+            }
+        }
+
+        fn local_addr(&self) -> io::Result<Self::Addr> {
+            self.listener.local_addr()
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use axum::serve::Listener;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[tokio::test]
+        async fn same_account_is_accepted_and_mismatched_uid_is_rejected() {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("peer.sock");
+            let mut listener = SameUserUnixListener::new(UnixListener::bind(&path).unwrap());
+            assert!(verify_uid(listener.uid, listener.uid).is_ok());
+            assert_eq!(
+                verify_uid(listener.uid, listener.uid.wrapping_add(1)).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            let mut client = UnixStream::connect(&path).await.unwrap();
+            let (mut server, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .unwrap();
+            client.write_all(b"ping").await.unwrap();
+            let mut message = [0; 4];
+            server.read_exact(&mut message).await.unwrap();
+            assert_eq!(&message, b"ping");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Windows: NamedPipeListener that implements axum's `Listener` trait
 // ---------------------------------------------------------------------------

@@ -108,6 +108,25 @@ async fn drain_and_shutdown(state: &AppState, preserve_services: bool) -> anyhow
             }
         }
     };
+
+    // An install request admitted before shutdown could have committed
+    // after the initial service-status check. Recheck after draining all
+    // durable mutations, before stopping any runner.
+    if !preserve_services {
+        let service = state.service.installed().await;
+        let failure = match service {
+            Ok(false) => None,
+            Ok(true) => Some(anyhow::anyhow!("Daemon service was installed during shutdown admission; daemon remains running")),
+            Err(error) => Some(error.context("Cannot confirm daemon service state before shutdown")),
+        };
+        if let Some(error) = failure {
+            state.runner_manager.cancel_shutdown_operation().await;
+            state.reopen_mutation_admission();
+            drop(admitted);
+            return Err(error);
+        }
+    }
+
     let runners = state.runner_manager.list().await;
     let mut stop_futures = Vec::new();
     for runner in runners {
@@ -251,6 +270,28 @@ mod tests {
         let (status, _) = shutdown_with_service_status(state, false).await.unwrap();
         assert_eq!(status, StatusCode::ACCEPTED);
         tokio::time::timeout(std::time::Duration::from_secs(2), shutdown.cancelled())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn installed_service_after_initial_check_aborts_before_stopping_runners() {
+        let state = AppState::new_test();
+        assert!(!state.service.installed().await.unwrap());
+        state.runner_manager.begin_shutdown_operation().await.unwrap();
+        // Model an install admitted before the mutation barrier closed.
+        crate::api::service::install_service(State(state.clone())).await.unwrap();
+        let error = drain_and_shutdown(&state, false).await.unwrap_err();
+        assert!(error.to_string().contains("installed during shutdown"));
+        assert!(!state.shutdown.is_cancelled());
+        assert!(state.service.installed().await.unwrap());
+        // Both lifecycle and ordinary mutation admission must be reopened.
+        state.runner_manager.begin_shutdown_operation().await.unwrap();
+        state.runner_manager.cancel_shutdown_operation().await;
+        crate::api::service::uninstall_service(State(state.clone())).await.unwrap();
+        let (status, _) = shutdown_with_service_status(state.clone(), false).await.unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        tokio::time::timeout(std::time::Duration::from_secs(2), state.shutdown.cancelled())
             .await
             .unwrap();
     }

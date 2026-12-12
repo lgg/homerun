@@ -528,6 +528,7 @@ pub async fn serve(
     {
         tracing::info!("Listening on Unix socket: {}", socket_path.display());
 
+        let listener = crate::platform::ipc::unix_socket::SameUserUnixListener::new(listener);
         let server = axum::serve(listener, app);
 
         let mut sigterm =

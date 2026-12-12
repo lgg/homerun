@@ -6,11 +6,12 @@ use std::process::Stdio;
 use tokio::process::Command;
 
 use crate::platform::process::{
-    config_script, ensure_native_script_admission, ensure_script_containment_clear, run_script,
-    spawn_owned, spawn_owned_guarded_script, spawn_owned_runtime, OwnedChild, NATIVE_SCRIPT_PENDING,
+    config_script, ensure_native_script_admission, ensure_native_script_clear,
+    ensure_script_containment_clear, run_script, spawn_owned, spawn_owned_guarded_script,
+    spawn_owned_runtime, OwnedChild, NATIVE_SCRIPT_PENDING,
 };
-#[cfg(test)]
-use crate::platform::process::{ensure_native_script_clear, spawn_owned_scoped};
+#[cfg(all(test, target_os = "linux"))]
+use crate::platform::process::spawn_owned_scoped;
 use crate::platform::shell::SHELL_PATH;
 
 pub use crate::platform::process::{find_runner_pid, kill_orphaned_processes};
