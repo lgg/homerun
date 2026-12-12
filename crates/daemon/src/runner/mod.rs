@@ -549,6 +549,9 @@ impl RunnerManager {
     /// (these need to be restarted if the restore preference is enabled).
     pub async fn load_from_disk(&self) -> Result<Vec<String>> {
         self.load_from_disk_with_native(|config, was_running, may_have_process| async move {
+            // A pending configuration/removal must not be mistaken for an
+            // offline runner, or for a service that is safe to reattach.
+            crate::platform::process::ensure_native_script_clear(&config.work_dir)?;
             if config.mode == RunnerMode::Service {
                 match find_runner_pid(&config.work_dir).await? {
                     Some(pid) if was_running => return Ok((RunnerState::Online, Some(pid))),

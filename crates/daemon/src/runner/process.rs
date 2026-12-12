@@ -106,6 +106,16 @@ impl NativeScriptGuard {
     }
 }
 
+async fn run_guarded_script(
+    guard: NativeScriptGuard,
+    command: &mut Command,
+    deadline: Duration,
+) -> Result<ScriptOutput> {
+    let output = run_script_bounded(command, deadline).await?;
+    guard.complete()?;
+    Ok(output)
+}
+
 fn redact_detail(output: &ScriptOutput, token: &str) -> String {
     let detail = if !output.stderr.trim().is_empty() {
         output.stderr.trim()
@@ -157,8 +167,7 @@ pub async fn configure_runner(
             "--replace",
         ])
         .current_dir(runner_dir);
-    let output = run_script_bounded(&mut config_cmd, CONFIG_TIMEOUT).await?;
-    guard.complete()?;
+    let output = run_guarded_script(guard, &mut config_cmd, CONFIG_TIMEOUT).await?;
 
     if !output.status.success() {
         let detail = redact_detail(&output, token);
@@ -271,8 +280,7 @@ pub async fn remove_runner(runner_dir: &Path, token: &str) -> Result<()> {
     let mut command = Command::new(runner_dir.join(&script));
     command.args(["remove", "--token", token]).current_dir(runner_dir);
     let guard = NativeScriptGuard::begin(runner_dir)?;
-    let output = run_script_bounded(&mut command, CONFIG_TIMEOUT).await?;
-    guard.complete()?;
+    let output = run_guarded_script(guard, &mut command, CONFIG_TIMEOUT).await?;
 
     if !output.status.success() {
         let detail = redact_detail(&output, token);
@@ -308,6 +316,30 @@ mod tests {
         let _guard = NativeScriptGuard::begin(dir.path()).unwrap();
         assert!(kill_orphaned_processes(dir.path()).await.is_err());
         assert!(start_runner(dir.path()).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn guarded_script_retains_reservation_on_timeout_and_clears_after_nonzero_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = NativeScriptGuard::begin(dir.path()).unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", "exec sleep 30"]);
+        assert!(run_guarded_script(guard, &mut command, Duration::from_millis(100))
+            .await
+            .is_err());
+        assert!(ensure_native_script_clear(dir.path()).is_err());
+        // This fixture owns the process; production requires independent
+        // confirmation before the user removes a pending marker.
+        let other = tempfile::tempdir().unwrap();
+        let guard = NativeScriptGuard::begin(other.path()).unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 7"]);
+        let output = run_guarded_script(guard, &mut command, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(7));
+        assert!(ensure_native_script_clear(other.path()).is_ok());
     }
 
     #[tokio::test]
