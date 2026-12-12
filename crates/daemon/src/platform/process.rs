@@ -73,6 +73,7 @@ pub struct ProcessIdentity {
     pub pid: u32,
     started_at: u64,
     root_script: bool,
+    listener: bool,
 }
 
 fn is_shell(name: &str) -> bool {
@@ -124,11 +125,17 @@ async fn discover_runner_processes(runner_dir: &Path) -> Result<Vec<ProcessIdent
                     pid: pid.as_u32(),
                     started_at: process.start_time(),
                     root_script: is_script,
+                    listener: is_runner && process.exe().and_then(Path::file_name)
+                        .and_then(|name| name.to_str()).is_some_and(|name| {
+                            name.eq_ignore_ascii_case("Runner.Listener")
+                                || name.eq_ignore_ascii_case("Runner.Listener.exe")
+                        }),
                 });
             }
         }
-        // Prefer the root script to a worker when reattaching.
-        matches.sort_unstable_by_key(|identity| (!identity.root_script, identity.pid));
+        // A Worker alone is not a listening runner. Prefer the actual listener
+        // over the wrapper when selecting a reattachment monitor.
+        matches.sort_unstable_by_key(|identity| (!identity.listener, !identity.root_script, identity.pid));
         matches
     })
     .await
@@ -150,30 +157,42 @@ pub async fn find_runner_pid(runner_dir: &Path) -> Result<Option<u32>> {
     }
     let scope = read_native_run_scope(runner_dir)?
         .context("Legacy native runner has no confirmed ownership record; stop it and its jobs externally before retrying")?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
+        anyhow::ensure!(supports_live_native_reattachment(), "Identity-bound native reattachment is unavailable on this system");
         let mut first = None;
         for identity in identities {
             if !identity.is_current().await? {
                 continue;
             }
-            if !linux_scope_member(identity.pid, &scope)? {
+            if !native_scope_member(identity.pid, &scope)? {
                 if identity.is_current().await? {
                     anyhow::bail!("Cannot verify native runner ownership for PID {}", identity.pid);
                 }
                 continue;
             }
-            if identity.is_current().await? && first.is_none() {
+            if identity.listener && identity.is_current().await? && first.is_none() {
                 first = Some(identity.pid);
             }
         }
         Ok(first)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     {
         let _ = scope;
         anyhow::bail!("Native runner reattachment cannot confirm process-tree ownership on this platform; stop it and its jobs externally before retrying");
     }
+}
+
+/// A service may remain alive through daemon shutdown only on platforms where
+/// the next daemon can stop the recovered tree without PID-only signalling.
+pub fn supports_live_native_reattachment() -> bool {
+    #[cfg(target_os = "linux")]
+    { true }
+    #[cfg(target_os = "macos")]
+    { macos_identity::signal_api().is_some() }
+    #[cfg(windows)]
+    { false }
 }
 
 pub async fn runner_process_identity(
@@ -444,7 +463,13 @@ pub async fn supervise_owned_unix_group(
                     return Ok(false);
                 }
                 #[cfg(target_os = "macos")]
-                anyhow::bail!("Live processes in another group of owned session {pid}");
+                {
+                    let signal = if graceful_at.is_some_and(|start| start.elapsed() >= Duration::from_secs(5)) {
+                        libc::SIGKILL
+                    } else { libc::SIGTERM };
+                    tokio::task::spawn_blocking(move || macos_identity::signal_other_session_groups(pid, signal)).await??;
+                    return Ok(false);
+                }
             }
             if exited && !live {
                 // Cover members created during the process-table snapshot.
@@ -651,37 +676,227 @@ async fn cleanup_linux_scope(id: &str) -> Result<()> {
     }
 }
 
+// Darwin has no pidfd equivalent in its public POSIX interface. The
+// identity-bound libproc signal operation is available on recent macOS,
+// but is not a stable SDK contract. Resolve it at runtime and never fall
+// back to kill(numeric_pid) when a process is not our unreaped child.
 #[cfg(target_os = "macos")]
-async fn check_macos_scope(id: &str) -> Result<()> {
-    let id = id.to_owned();
-    tokio::task::spawn_blocking(move || {
-        use sysinfo::{ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
-        let expected = format!("{PROCESS_SCOPE_ENV}={id}");
+mod macos_identity {
+    use anyhow::{Context, Result};
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
+
+    // XNU bsd/sys/proc_info.h: PROC_PIDUNIQIDENTIFIERINFO (17).
+    // Only the unique ID and generation fields are consumed.
+    #[repr(C)]
+    struct UniqueInfo {
+        executable_uuid: [u8; 16],
+        unique_id: u64,
+        parent_unique_id: u64,
+        generation: i32,
+        reserved: u32,
+        reserved_tail: [u64; 2],
+    }
+
+    type SignalFn = unsafe extern "C" fn(*mut [u32; 8], libc::c_int) -> libc::c_int;
+
+    pub(super) fn signal_api() -> Option<SignalFn> {
+        let symbol = unsafe {
+            libc::dlsym(libc::RTLD_DEFAULT, c"proc_signal_with_audittoken".as_ptr())
+        };
+        if symbol.is_null() {
+            None
+        } else {
+            // The libproc wrapper takes audit_token_t* (eight uint32_t words)
+            // and returns zero or a positive errno value.
+            Some(unsafe { std::mem::transmute::<*mut libc::c_void, SignalFn>(symbol) })
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct Identity {
+        pid: u32,
+        unique_id: u64,
+        generation: u32,
+    }
+
+    impl Identity {
+        pub(super) fn read(pid: u32) -> Result<Option<Self>> {
+            let raw = i32::try_from(pid)?;
+            anyhow::ensure!(raw > 0, "Invalid native process ID");
+            let mut info: UniqueInfo = unsafe { std::mem::zeroed() };
+            let size = std::mem::size_of::<UniqueInfo>() as i32;
+            let received = unsafe {
+                libc::proc_pidinfo(raw, 17, 0, (&mut info as *mut UniqueInfo).cast(), size)
+            };
+            if received == size {
+                anyhow::ensure!(info.unique_id != 0, "Missing Darwin process unique ID");
+                return Ok(Some(Self {
+                    pid, unique_id: info.unique_id, generation: info.generation as u32,
+                }));
+            }
+            if received == 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::ESRCH) {
+                    return Ok(None);
+                }
+                return Err(error).context("Cannot inspect Darwin process generation");
+            }
+            anyhow::bail!("Unexpected Darwin process identity record size: {received}");
+        }
+
+        #[cfg(test)]
+        pub(super) fn with_wrong_generation_for_test(mut self) -> Self {
+            self.generation = self.generation.wrapping_add(1);
+            self
+        }
+
+        pub(super) fn signal(self, signal: i32) -> Result<bool> {
+            let send = signal_api().context("Identity-bound signalling is unavailable on this macOS version")?;
+            // XNU checks the PID and its generation while holding the target
+            // reference. Other audit-token words are not used for selection.
+            let mut token = [0_u32; 8];
+            token[5] = self.pid;
+            token[7] = self.generation;
+            let result = unsafe { send(&mut token, signal) };
+            match result {
+                0 => Ok(true),
+                libc::ESRCH => Ok(false),
+                code => Err(std::io::Error::from_raw_os_error(code))
+                    .context("Identity-bound Darwin signal failed"),
+            }
+        }
+    }
+
+    fn session_member(pid: u32, leader: u32) -> Result<bool> {
+        if pid == 0 || pid == leader || pid == std::process::id() {
+            return Ok(false);
+        }
+        let raw = i32::try_from(pid)?;
+        let session = unsafe { libc::getsid(raw) };
+        if session < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) { return Ok(false); }
+            return Err(error.into());
+        }
+        if session as u32 != leader {
+            return Ok(false);
+        }
+        let group = unsafe { libc::getpgid(raw) };
+        if group < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) { return Ok(false); }
+            return Err(error.into());
+        }
+        Ok(group as u32 != leader)
+    }
+
+    pub(super) fn signal_other_session_groups(leader: u32, signal: i32) -> Result<()> {
+        // The caller still owns the unreaped session leader. Check membership
+        // between two generation reads, then ask the kernel to signal exactly
+        // that generation, not a newly allocated numeric PID or group.
         let mut system = System::new();
         system.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
+            ProcessesToUpdate::All, true, ProcessRefreshKind::nothing(),
+        );
+        for (pid, process) in system.processes() {
+            let pid = pid.as_u32();
+            if process.status() == ProcessStatus::Zombie || !session_member(pid, leader)? {
+                continue;
+            }
+            let Some(identity) = Identity::read(pid)? else { continue; };
+            if !session_member(pid, leader)? || Identity::read(pid)? != Some(identity) {
+                continue;
+            }
+            identity.signal(signal)?;
+        }
+        Ok(())
+    }
+
+    fn marker_matches(process: &sysinfo::Process, scope: &str) -> bool {
+        let expected = format!("{}={scope}", super::PROCESS_SCOPE_ENV);
+        process.status() != ProcessStatus::Zombie
+            && process.environ().iter().any(|entry| entry == std::ffi::OsStr::new(&expected))
+    }
+
+    pub(super) fn scoped_identity(pid: u32, scope: &str) -> Result<Option<Identity>> {
+        if pid == 0 || pid == std::process::id() {
+            return Ok(None);
+        }
+        let Some(identity) = Identity::read(pid)? else { return Ok(None); };
+        let key = Pid::from_u32(pid);
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[key]), true,
             ProcessRefreshKind::nothing().with_environ(UpdateKind::Always),
         );
-        anyhow::ensure!(
-            !system.processes().values().any(|process| process.status() != ProcessStatus::Zombie
-                && process.environ().iter().any(|entry| entry == std::ffi::OsStr::new(&expected))),
-            "Native scope has a live process outside the supervised macOS group; cleanup requires confirmation"
+        if system.process(key).is_none_or(|process| !marker_matches(process, scope)) {
+            return Ok(None);
+        }
+        if Identity::read(pid)? != Some(identity) {
+            return Ok(None);
+        }
+        Ok(Some(identity))
+    }
+
+    pub(super) fn signal_scope(scope: &str, signal: i32) -> Result<bool> {
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::All, true,
+            ProcessRefreshKind::nothing().with_environ(UpdateKind::Always),
         );
-        Ok(())
-    }).await.context("Native macOS scope inspection failed")?
+        let mut found = false;
+        for (pid, process) in system.processes() {
+            if pid.as_u32() == std::process::id() || !marker_matches(process, scope) {
+                continue;
+            }
+            // Even a generation changed during lookup requires another pass.
+            found = true;
+            if let Some(identity) = scoped_identity(pid.as_u32(), scope)? {
+                identity.signal(signal)?;
+            }
+        }
+        Ok(found)
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn cleanup_macos_scope(id: &str) -> Result<()> {
+    use std::time::Duration;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut empty = 0;
+    loop {
+        let scope = id.to_owned();
+        let found = tokio::task::spawn_blocking(move || {
+            macos_identity::signal_scope(&scope, libc::SIGKILL)
+        }).await.context("Native macOS scope inspection failed")??;
+        empty = if found { 0 } else { empty + 1 };
+        if empty == 2 { return Ok(()); }
+        anyhow::ensure!(tokio::time::Instant::now() < deadline, "Native macOS scope cleanup remains unconfirmed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn native_scope_member(pid: u32, scope: &str) -> Result<bool> {
+    #[cfg(target_os = "linux")]
+    { linux_scope_member(pid, scope) }
+    #[cfg(target_os = "macos")]
+    { Ok(macos_identity::scoped_identity(pid, scope)?.is_some()) }
 }
 
 /// Called only during startup under the daemon instance lock. A recovered
 /// script's process cleanup is not proof that registration/removal succeeded.
 pub async fn recover_pending_native_script(runner_dir: &Path) -> Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let marker = runner_dir.join(NATIVE_SCRIPT_PENDING);
         if let Some(scope) = read_scope_record(&marker)
             .context("Pending native script ownership is not verifiable; inspect its processes before clearing the marker")?
         {
+            #[cfg(target_os = "linux")]
             cleanup_linux_scope(&scope).await?;
+            #[cfg(target_os = "macos")]
+            cleanup_macos_scope(&scope).await?;
         }
     }
     // Preserve the marker even after process cleanup. The caller must not
@@ -696,19 +911,24 @@ pub async fn kill_orphaned_processes(runner_dir: &Path) -> Result<()> {
         anyhow::ensure!(identities.is_empty(), "Legacy native processes remain in {}; ownership cannot be proven, stop the runner and its jobs externally before retrying", runner_dir.display());
         return Ok(());
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         // A path/name match alone never authorizes termination.
+        #[cfg(target_os = "macos")]
+        anyhow::ensure!(supports_live_native_reattachment(), "Previous macOS runtime ownership cannot be recovered on this system; independently confirm cleanup before clearing its record");
         for identity in identities {
-            if identity.is_current().await? && !linux_scope_member(identity.pid, &scope)? {
+            if identity.is_current().await? && !native_scope_member(identity.pid, &scope)? {
                 anyhow::bail!("Unverified legacy native process {} remains in {}", identity.pid, runner_dir.display());
             }
         }
+        #[cfg(target_os = "linux")]
         cleanup_linux_scope(&scope).await?;
+        #[cfg(target_os = "macos")]
+        cleanup_macos_scope(&scope).await?;
         anyhow::ensure!(discover_runner_processes(runner_dir).await?.is_empty(), "Runner processes remain in {}", runner_dir.display());
         NativeRunScope { path: runner_dir.join(NATIVE_RUN_SCOPE), id: scope }.complete()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     {
         let _ = (identities, scope);
         anyhow::bail!("Previous native runtime cleanup is unconfirmed in {}; stop remaining runner/job processes and explicitly clear {} before retrying", runner_dir.display(), NATIVE_RUN_SCOPE);
@@ -904,7 +1124,7 @@ impl OwnedChild {
             #[cfg(target_os = "linux")]
             cleanup_linux_scope(&self.scope).await?;
             #[cfg(target_os = "macos")]
-            check_macos_scope(&self.scope).await?;
+            cleanup_macos_scope(&self.scope).await?;
             status
         };
         #[cfg(windows)]
@@ -980,7 +1200,7 @@ mod tests {
         let _ = pid;
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn owned_session_cleans_member_in_another_process_group() {
         let dir = tempfile::tempdir().unwrap();
@@ -993,16 +1213,42 @@ mod tests {
         let stop = tokio::sync::Notify::new();
         let result = tokio::time::timeout(std::time::Duration::from_secs(15), supervise_owned_unix_group(&mut child, &stop, "fixture")).await;
         if result.is_err() {
+            #[cfg(target_os = "linux")]
             let _ = signal_other_session_groups(leader, libc::SIGKILL);
+            #[cfg(target_os = "macos")]
+            let _ = macos_identity::signal_other_session_groups(leader, libc::SIGKILL);
             let _ = signal_owned_unix_group(leader, libc::SIGKILL);
             let _ = child.wait().await;
         }
         assert!(result.unwrap().unwrap().success());
         let pid: u32 = std::fs::read_to_string(marker).unwrap().parse().unwrap();
+        #[cfg(target_os = "linux")]
         if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             let (live, _, session) = linux_stat_group(&stat).unwrap();
             assert!(!live || session != leader);
         }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(pid > 0);
+            assert!(!unix_session_live_members(leader).unwrap().1);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn darwin_generation_bound_signal_preserves_unrelated_process() {
+        let mut owned = tokio::process::Command::new("sleep").arg("30").kill_on_drop(true).spawn().unwrap();
+        let mut unrelated = tokio::process::Command::new("sleep").arg("30").kill_on_drop(true).spawn().unwrap();
+        assert!(macos_identity::signal_api().is_some(), "CI macOS must support identity-bound signals");
+        let wrong = macos_identity::Identity::read(unrelated.id().unwrap()).unwrap().unwrap()
+            .with_wrong_generation_for_test();
+        assert!(!wrong.signal(libc::SIGKILL).unwrap());
+        assert!(unrelated.try_wait().unwrap().is_none());
+        let current = macos_identity::Identity::read(owned.id().unwrap()).unwrap().unwrap();
+        assert!(current.signal(libc::SIGKILL).unwrap());
+        assert!(!owned.wait().await.unwrap().success());
+        assert!(unrelated.try_wait().unwrap().is_none());
+        unrelated.kill().await.unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -1025,7 +1271,7 @@ mod tests {
         assert_eq!(read_native_run_scope(directory.path()).unwrap(), Some(replacement));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn owned_runtime_cleans_descendant_that_creates_a_new_session() {
         let directory = tempfile::tempdir().unwrap();
@@ -1038,15 +1284,18 @@ mod tests {
         let stop = tokio::sync::Notify::new();
         let result = tokio::time::timeout(std::time::Duration::from_secs(15), child.supervise(&stop, "fixture")).await;
         if !matches!(&result, Ok(Ok(_))) {
+            #[cfg(target_os = "linux")]
             let _ = signal_linux_scope(&scope, libc::SIGKILL);
+            #[cfg(target_os = "macos")]
+            let _ = macos_identity::signal_scope(&scope, libc::SIGKILL);
         }
         assert!(result.unwrap().unwrap().success());
         let pid: u32 = std::fs::read_to_string(marker).unwrap().parse().unwrap();
-        assert!(!linux_scope_member(pid, &scope).unwrap());
+        assert!(!native_scope_member(pid, &scope).unwrap());
         assert!(read_native_run_scope(directory.path()).unwrap().is_none());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn persisted_scope_can_clean_after_owner_handle_is_lost() {
         let directory = tempfile::tempdir().unwrap();
@@ -1057,7 +1306,7 @@ mod tests {
         let scope = read_native_run_scope(directory.path()).unwrap().unwrap();
         // Wait until exec has made the inherited marker visible.
         let visible = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            while !linux_scope_member(pid, &scope).unwrap() {
+            while !native_scope_member(pid, &scope).unwrap() {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         }).await;
@@ -1117,6 +1366,7 @@ mod tests {
             pid,
             started_at,
             root_script: false,
+            listener: false,
         };
         assert!(identity.is_current().await.unwrap());
         assert!(!ProcessIdentity {
