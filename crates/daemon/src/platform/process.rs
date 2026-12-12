@@ -185,7 +185,8 @@ pub async fn find_runner_pid(runner_dir: &Path) -> Result<Option<u32>> {
                 }
                 continue;
             }
-            if identity.listener && identity.is_current().await? && first.is_none() {
+            if identity.listener && identity.is_current().await? {
+                anyhow::ensure!(first.is_none(), "Multiple native listeners in one runner scope");
                 first = Some(identity.pid);
             }
         }
@@ -687,12 +688,15 @@ fn read_native_run_scope(directory: &Path) -> Result<Option<String>> {
     let path = directory.join(NATIVE_RUN_SCOPE);
     #[cfg(windows)]
     {
-        return read_scope_record_with_prefix(&path, "windows-job-v1:");
+        read_scope_record_with_prefix(&path, "windows-job-v1:")
     }
     #[cfg(unix)]
-    read_scope_record(&path)
+    {
+        read_scope_record(&path)
+    }
 }
 
+#[cfg(unix)]
 fn read_scope_record(path: &Path) -> Result<Option<String>> {
     read_scope_record_with_prefix(path, "")
 }
@@ -1145,7 +1149,7 @@ mod windows_job {
     use anyhow::{Context, Result};
     use std::{os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle}, time::Duration};
     use windows_sys::Win32::{
-        Foundation::{HANDLE, INVALID_HANDLE_VALUE, ERROR_NO_MORE_FILES, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Foundation::{HANDLE, INVALID_HANDLE_VALUE, ERROR_NO_MORE_FILES, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, LocalFree, SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Security::{SECURITY_ATTRIBUTES, PSECURITY_DESCRIPTOR},
         Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
         System::{
@@ -1186,7 +1190,10 @@ mod windows_job {
             lpSecurityDescriptor: descriptor,
             bInheritHandle: 0,
         };
-        let raw = unsafe { CreateJobObjectW(&attributes, name.as_ptr()) };
+        let raw = unsafe {
+            SetLastError(0);
+            CreateJobObjectW(&attributes, name.as_ptr())
+        };
         let error = std::io::Error::last_os_error();
         unsafe { LocalFree(descriptor); }
         if raw.is_null() { return Err(error.into()); }

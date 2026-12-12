@@ -2,9 +2,9 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
-use std::io::Read;
-use std::os::fd::AsRawFd;
-use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::{ffi::OsStrExt, fs::{MetadataExt, OpenOptionsExt}};
 use std::path::{Path, PathBuf};
 
 const RECORD: &str = ".homerun-native-cgroup";
@@ -66,27 +66,89 @@ pub(super) fn ensure_no_record(directory: &Path) -> Result<()> {
     }
 }
 
+struct VerifiedGroup {
+    path: PathBuf,
+    directory: File,
+}
+
+impl VerifiedGroup {
+    fn open_control(&self, name: &str, write: bool) -> Result<File> {
+        let name = std::ffi::CString::new(name)?;
+        let mode = if write { libc::O_WRONLY } else { libc::O_RDONLY };
+        let fd = unsafe {
+            libc::openat(self.directory.as_raw_fd(), name.as_ptr(),
+                mode | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        };
+        if fd < 0 { return Err(std::io::Error::last_os_error().into()); }
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    fn populated(&self) -> Result<bool> {
+        let mut contents = String::new();
+        self.open_control("cgroup.events", false)?.take(4096).read_to_string(&mut contents)?;
+        parse_populated(&contents)
+    }
+
+    fn kill(&self) -> Result<()> {
+        self.open_control("cgroup.kill", true)?.write_all(b"1\n")?;
+        Ok(())
+    }
+
+    fn anchored_path(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.directory.as_raw_fd()))
+    }
+
+    fn remove_empty(&self) -> Result<()> {
+        anyhow::ensure!(!self.populated()?, "Refusing to remove a populated native cgroup");
+        let anchor = self.anchored_path();
+        // Nested cgroups are removed via the pinned directory, not through
+        // a possibly substituted textual path.
+        for path in group_dirs(&anchor)?.into_iter().skip(1).rev() {
+            std::fs::remove_dir(path)?;
+        }
+        let current = std::fs::symlink_metadata(&self.path)?;
+        let pinned = self.directory.metadata()?;
+        anyhow::ensure!(current.is_dir() && !current.file_type().is_symlink()
+            && current.dev() == pinned.dev() && current.ino() == pinned.ino(),
+            "Native cgroup path changed before removal");
+        std::fs::remove_dir(&self.path)?;
+        Ok(())
+    }
+}
+
 impl Record {
+    /// Pin the actual cgroup directory before opening control files.
     /// A vanished group on the same verified root cannot contain processes:
     /// the kernel only permits removing an empty cgroup.
-    fn verified_group(&self) -> Result<Option<PathBuf>> {
+    fn verified_group(&self) -> Result<Option<VerifiedGroup>> {
         if self.boot != boot_id()? {
             return Ok(None);
         }
         anyhow::ensure!(self.root.is_absolute() && self.root.canonicalize()? == self.root, "Native cgroup root changed");
         verify_cgroup_fs(&self.root)?;
-        let root = std::fs::metadata(&self.root)?;
-        anyhow::ensure!(root.dev() == self.root_dev && root.ino() == self.root_ino,
+        let root = OpenOptions::new().read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&self.root)?;
+        let meta = root.metadata()?;
+        anyhow::ensure!(meta.dev() == self.root_dev && meta.ino() == self.root_ino,
             "Native cgroup root identity changed");
-        let path = self.root.join(group_name(&self.scope)?);
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
+        let name = group_name(&self.scope)?;
+        let path = self.root.join(&name);
+        let name = std::ffi::CString::new(name)?;
+        let fd = unsafe {
+            libc::openat(root.as_raw_fd(), name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         };
-        anyhow::ensure!(meta.is_dir() && !meta.file_type().is_symlink() && meta.dev() == self.group_dev && meta.ino() == self.group_ino,
+        if fd < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::NotFound { return Ok(None); }
+            return Err(error.into());
+        }
+        let directory = unsafe { File::from_raw_fd(fd) };
+        let meta = directory.metadata()?;
+        anyhow::ensure!(meta.dev() == self.group_dev && meta.ino() == self.group_ino,
             "Native cgroup identity changed; refusing to signal");
-        Ok(Some(path))
+        Ok(Some(VerifiedGroup { path, directory }))
     }
 }
 
@@ -103,15 +165,16 @@ pub(super) fn prepare(command: &mut tokio::process::Command, directory: &Path, s
     std::fs::create_dir(&group).context("Cannot create delegated native runner cgroup")?;
     let prepared = (|| -> Result<File> {
         let group_meta = std::fs::metadata(&group)?;
-        let membership = OpenOptions::new().write(true).open(group.join("cgroup.procs"))?;
-        // Verify the exact kill primitive is available before starting work.
-        let _kill = OpenOptions::new().write(true).open(group.join("cgroup.kill"))?;
-        anyhow::ensure!(!read_populated(&group)?, "New native cgroup unexpectedly populated");
         let record = Record {
             scope: scope.to_owned(), boot: boot_id()?, root,
             root_dev: root_meta.dev(), root_ino: root_meta.ino(),
             group_dev: group_meta.dev(), group_ino: group_meta.ino(),
         };
+        let verified = record.verified_group()?.context("New cgroup vanished before admission")?;
+        anyhow::ensure!(!verified.populated()?, "New native cgroup unexpectedly populated");
+        // Verify actual kill permission while no process has been admitted.
+        verified.kill().context("Delegated cgroup.kill is not usable")?;
+        let membership = verified.open_control("cgroup.procs", true)?;
         crate::persistence::atomic_write(&directory.join(RECORD), &serde_json::to_vec(&record)?, Some(0o600))?;
         crate::persistence::sync_parent(&directory.join(RECORD))?;
         Ok(membership)
@@ -155,10 +218,6 @@ fn parse_populated(contents: &str) -> Result<bool> {
     result.context("Missing cgroup populated value")
 }
 
-fn read_populated(group: &Path) -> Result<bool> {
-    parse_populated(&std::fs::read_to_string(group.join("cgroup.events"))?)
-}
-
 fn group_dirs(root: &Path) -> Result<Vec<PathBuf>> {
     let mut groups = vec![root.to_owned()];
     let mut index = 0;
@@ -179,7 +238,7 @@ pub(super) fn member(directory: &Path, scope: &str, pid: u32) -> Result<Option<b
     let Some(record) = read_record(directory, scope)? else { return Ok(None); };
     let Some(group) = record.verified_group()? else { return Ok(Some(false)); };
     let expected = pid.to_string();
-    for path in group_dirs(&group)? {
+    for path in group_dirs(&group.anchored_path())? {
         let mut list = String::new();
         File::open(path.join("cgroup.procs"))?.take(16 * 1024 * 1024 + 1).read_to_string(&mut list)?;
         anyhow::ensure!(list.len() <= 16 * 1024 * 1024, "Native cgroup process list exceeds limit");
@@ -191,16 +250,13 @@ pub(super) fn member(directory: &Path, scope: &str, pid: u32) -> Result<Option<b
 pub(super) async fn cleanup(directory: &Path, scope: &str) -> Result<()> {
     let Some(record) = read_record(directory, scope)? else { return Ok(()); };
     if let Some(group) = record.verified_group()? {
-        std::fs::write(group.join("cgroup.kill"), b"1\n").context("Cannot kill owned native cgroup")?;
+        group.kill().context("Cannot kill owned native cgroup")?;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
-        while read_populated(&group)? {
+        while group.populated()? {
             anyhow::ensure!(tokio::time::Instant::now() < deadline, "Native cgroup remains populated");
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-        // Remove nested groups only after the entire tree is empty.
-        for path in group_dirs(&group)?.into_iter().rev() {
-            std::fs::remove_dir(path).context("Cannot remove empty native cgroup")?;
-        }
+        group.remove_empty().context("Cannot remove empty native cgroup")?;
     }
     std::fs::remove_file(directory.join(RECORD))?;
     crate::persistence::sync_parent(&directory.join(RECORD))?;
