@@ -988,7 +988,7 @@ impl RunnerManager {
                         }
                         manager.emit_state_event(runner_id, "busy");
                         step_watcher
-                            .start_watching_for_job(runner_id, &job_name, work_dir, Some(started_at))
+                            .start_watching_for_job(runner_id, &job_name, work_dir, Some(started_at), steps::reported_job_start(payload))
                             .await;
                         // Spawn step-watcher polling task
                         let sw = step_watcher.clone();
@@ -2546,7 +2546,7 @@ impl RunnerManager {
                             };
                             if let Some(work_dir) = work_dir {
                                 step_watcher
-                                    .start_watching_for_job(&rid, &job_name, &work_dir, Some(started_at))
+                                    .start_watching_for_job(&rid, &job_name, &work_dir, Some(started_at), steps::reported_job_start(&line))
                                     .await;
                                 // Spawn step-watcher polling task
                                 let sw = step_watcher.clone();
