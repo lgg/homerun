@@ -151,6 +151,31 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
+    async fn same_account_reconnects_and_second_owner_is_rejected() {
+        use axum::serve::Listener;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::windows::named_pipe::ClientOptions;
+        let name = format!(r"{}-test-{}", super::pipe_name().unwrap(), uuid::Uuid::new_v4());
+        let mut listener = super::named_pipe::NamedPipeListener::bind(&name).unwrap();
+        assert!(super::named_pipe::NamedPipeListener::bind(&name).is_err());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for _ in 0..2 {
+                let mut client = ClientOptions::new().open(&name).unwrap();
+                let (mut server, address) = listener.accept().await;
+                assert_eq!(address, name);
+                client.write_all(b"ping").await.unwrap();
+                let mut message = [0; 4];
+                server.read_exact(&mut message).await.unwrap();
+                assert_eq!(&message, b"ping");
+                server.write_all(b"pong").await.unwrap();
+                client.read_exact(&mut message).await.unwrap();
+                assert_eq!(&message, b"pong");
+            }
+        }).await.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
     async fn test_is_daemon_reachable_returns_false_when_no_daemon() {
         // A random pipe name that definitely isn't running
         let reachable =
