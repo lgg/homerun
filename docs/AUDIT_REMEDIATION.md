@@ -1,6 +1,6 @@
 # Audit remediation tracker — #50–#56
 
-Status: **in progress; do not merge or publish yet**. 12 implemented/unverified, 33 partial, 7 open; 0 verified complete.
+Status: **in progress; do not merge or publish yet**. 12 implemented/unverified, 34 partial, 6 open; 0 verified complete.
 
 Base: `8289bd9294b67b77b6df95ac1b7cb36ae977b275`.
 Working branch: `audit/fix-50-56`.
@@ -72,7 +72,7 @@ All 52 original acceptance items remain open in their Issues. This tracker recor
 - [ ] **56.1 — High — known vulnerable ZIP dependency** — Partial. ZIP 9.0.0 selected; direct dependency/lockfile changed using registry metadata, bounded extraction and regression added. Cargo resolution, build and advisory scans not run.
 - [ ] **56.2 — Medium — vulnerable TLS verification dependency** — Partial. rustls-webpki 0.103.16 selected using verified registry checksum and compatible dependency metadata. Cargo and active TLS path validation remain.
 - [ ] **56.3 — Medium — missing Rust dependency advisory gate** — Partial. Linux quality gate installs pinned cargo-audit 0.23.0 with locked dependencies and scans both Rust lockfiles. Container image audit and actual advisory results remain.
-- [ ] **56.4 — Medium — mutable build and release action references** — Open. Complete the original acceptance criteria.
+- [ ] **56.4 — Medium — mutable build and release action references** — Partial. All external workflow/composite references pinned to exact commits resolved from their existing upstream refs; explicit toolchain/tool inputs retained; regression guard added to existing Python discovery. Review upstream transitive behavior and execute final validation; permissions unchanged pending release-write scope review.
 - [ ] **56.5 — Medium — Docker floating image tags can regress or disagree** — Open. Complete the original acceptance criteria.
 - [ ] **56.6 — High — secret-bearing Docker environment is persisted and returned as ordinary config** — Partial. Registration token confined to short-lived helper; runtime receives no registration credential, reserved environment overrides rejected. Secret references/storage/redaction for ordinary extra_env remain.
 - [ ] **56.7 — Medium — container runner architecture follows application host, not Docker image** — Partial. Inspect actual Linux image architecture and immutable ID, use corresponding x64/arm64 cache, verify installed listener ELF architecture before launch; reject mismatches. Unit regressions added; real multi-architecture Docker and existing-runner migration verification remain.
