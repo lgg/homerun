@@ -63,7 +63,7 @@ describe("workflow reruns", () => {
       ]);
     });
     expect(mock.rerunWorkflow).toHaveBeenCalledTimes(1);
-    expect(mock.rerunWorkflow).toHaveBeenCalledWith("r1", run);
+    expect(mock.rerunWorkflow).toHaveBeenCalledWith("r1", run, 3);
     expect(result.current.tracked.get(run)).toEqual({ state: "queued", expectedAttempt: 4 });
     await act(async () => vi.advanceTimersByTimeAsync(10_000));
     expect(result.current.tracked.has(run)).toBe(true);

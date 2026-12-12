@@ -59,7 +59,7 @@ export function useRunReruns(
       ) {
         throw new Error("Cannot rerun until the current workflow attempt is confirmed completed");
       }
-      await api.rerunWorkflow(runnerId, runUrl);
+      await api.rerunWorkflow(runnerId, runUrl, baseline.run_attempt);
       if (!ownsReservation()) return;
       active.current.set(runUrl, {
         state: "queued",

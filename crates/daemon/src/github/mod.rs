@@ -386,12 +386,7 @@ impl GitHubClient {
             .send()
             .await?;
 
-        if !response.status().is_success() {
-            bail!(
-                "Failed to re-run workflow: HTTP {}",
-                response.status().as_u16()
-            );
-        }
+        response.error_for_status()?;
         Ok(())
     }
 

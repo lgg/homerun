@@ -79,8 +79,8 @@ export const api = {
   // History
   getRunnerHistory: (runnerId: string) =>
     invoke<JobHistoryEntry[]>("get_runner_history", { runner_id: runnerId }),
-  rerunWorkflow: (runnerId: string, runUrl: string) =>
-    invoke<void>("rerun_workflow", { runner_id: runnerId, run_url: runUrl }),
+  rerunWorkflow: (runnerId: string, runUrl: string, expectedAttempt: number) =>
+    invoke<void>("rerun_workflow", { runner_id: runnerId, run_url: runUrl, expected_attempt: expectedAttempt }),
   getRunStatus: (runnerId: string, runUrl: string) =>
     invoke<RunStatusResponse>("get_run_status", { runner_id: runnerId, run_url: runUrl }),
   clearRunnerHistory: (runnerId: string) =>

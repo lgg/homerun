@@ -425,9 +425,10 @@ pub async fn rerun_workflow(
     state: State<'_, AppState>,
     runner_id: String,
     run_url: String,
+    expected_attempt: u32,
 ) -> Result<(), String> {
     let client = state.client.lock().await.clone_connection();
-    client.rerun_workflow(&runner_id, &run_url).await
+    client.rerun_workflow(&runner_id, &run_url, expected_attempt).await
 }
 
 #[tauri::command(rename_all = "snake_case")]

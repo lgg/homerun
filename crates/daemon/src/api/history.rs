@@ -70,6 +70,85 @@ pub async fn delete_history_entry(
 #[derive(Debug, Deserialize)]
 pub struct RerunRequest {
     pub run_url: String,
+    #[serde(default)]
+    pub expected_attempt: Option<u32>,
+}
+
+type RunKey = (String, String, u64);
+type ApiError = (StatusCode, String);
+
+#[derive(Clone, Default)]
+pub(crate) struct RerunGate {
+    entries: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<RunKey, GateEntry>>>,
+}
+
+#[derive(Default)]
+struct GateEntry {
+    in_flight: bool,
+    last_submitted: Option<(u32, std::time::Instant)>,
+}
+
+struct RerunReservation {
+    gate: RerunGate,
+    key: RunKey,
+}
+
+impl RerunGate {
+    fn reserve(&self, key: RunKey, attempt: u32) -> Result<RerunReservation, ApiError> {
+        let mut entries = self.entries.lock().map_err(|_| (
+            StatusCode::INTERNAL_SERVER_ERROR, "Rerun admission unavailable".into(),
+        ))?;
+        // Bound memory; an uncertain/accepted submission blocks stale attempts
+        // for the lifetime of the normal reconciliation window.
+        let retention = std::time::Duration::from_secs(24 * 60 * 60);
+        entries.retain(|_, entry| entry.in_flight
+            || entry.last_submitted.is_some_and(|(_, at)| at.elapsed() < retention));
+        if !entries.contains_key(&key) && entries.len() >= 4096 {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "Rerun admission capacity reached".into()));
+        }
+        let entry = entries.entry(key.clone()).or_default();
+        if entry.in_flight || entry.last_submitted.is_some_and(|(previous, _)| attempt <= previous) {
+            return Err((StatusCode::CONFLICT, "Workflow attempt already submitted or being checked".into()));
+        }
+        entry.in_flight = true;
+        Ok(RerunReservation { gate: self.clone(), key })
+    }
+}
+
+impl RerunReservation {
+    fn mark_submitted(&self, attempt: u32) -> Result<(), ApiError> {
+        let mut entries = self.gate.entries.lock().map_err(|_| (
+            StatusCode::INTERNAL_SERVER_ERROR, "Rerun admission unavailable".into(),
+        ))?;
+        let entry = entries.get_mut(&self.key).ok_or_else(|| (
+            StatusCode::INTERNAL_SERVER_ERROR, "Rerun reservation lost".into(),
+        ))?;
+        entry.last_submitted = Some((attempt, std::time::Instant::now()));
+        Ok(())
+    }
+
+    fn reject_submission(&self, attempt: u32) {
+        if let Ok(mut entries) = self.gate.entries.lock() {
+            if let Some(entry) = entries.get_mut(&self.key) {
+                if entry.last_submitted.is_some_and(|(previous, _)| previous == attempt) {
+                    entry.last_submitted = None;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for RerunReservation {
+    fn drop(&mut self) {
+        if let Ok(mut entries) = self.gate.entries.lock() {
+            if let Some(entry) = entries.get_mut(&self.key) {
+                entry.in_flight = false;
+                if entry.last_submitted.is_none() {
+                    entries.remove(&self.key);
+                }
+            }
+        }
+    }
 }
 
 fn positive_decimal_id(value: &str) -> Option<u64> {
@@ -137,14 +216,28 @@ pub async fn rerun_workflow(
         )
     })?;
 
-    gh.rerun_workflow(&runner.config.repo_owner, &runner.config.repo_name, run_id)
+    let expected = req.expected_attempt.filter(|attempt| *attempt > 0).ok_or_else(|| (
+        StatusCode::BAD_REQUEST, "expected_attempt is required".into(),
+    ))?;
+    let key = (runner.config.repo_owner.to_ascii_lowercase(), runner.config.repo_name.to_ascii_lowercase(), run_id);
+    let reservation = state.rerun_gate.reserve(key, expected)?;
+    let (status, _, attempt) = gh.get_run_status(&runner.config.repo_owner, &runner.config.repo_name, run_id)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to re-run workflow: {e}"),
-            )
-        })?;
+        .map_err(|error| (StatusCode::BAD_GATEWAY, format!("Cannot confirm current workflow attempt: {error}")))?;
+    if status != "completed" || attempt != expected {
+        return Err((StatusCode::CONFLICT, "Workflow attempt changed or is not completed".into()));
+    }
+    // A lost transport response might have accepted the rerun. Record the
+    // submission before sending and only clear it for a definitive rejection.
+    reservation.mark_submitted(attempt)?;
+    if let Err(error) = gh.rerun_workflow(&runner.config.repo_owner, &runner.config.repo_name, run_id).await {
+        if error.downcast_ref::<reqwest::Error>().and_then(|e| e.status())
+            .is_some_and(|status| status.is_client_error() && status.as_u16() != 408)
+        {
+            reservation.reject_submission(attempt);
+        }
+        return Err((StatusCode::BAD_GATEWAY, format!("Failed to confirm re-run workflow: {error}")));
+    }
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -218,6 +311,30 @@ mod tests {
     use tower::ServiceExt;
 
     use super::parse_run_id;
+
+    #[test]
+    fn rerun_gate_serializes_clients_and_fences_stale_attempts() {
+        let gate = super::RerunGate::default();
+        let key = ("owner".into(), "repo".into(), 123);
+        let first = gate.reserve(key.clone(), 2).unwrap();
+        assert_eq!(gate.reserve(key.clone(), 2).err().unwrap().0, StatusCode::CONFLICT);
+        first.mark_submitted(2).unwrap();
+        drop(first);
+        assert_eq!(gate.reserve(key.clone(), 2).err().unwrap().0, StatusCode::CONFLICT);
+        let next = gate.reserve(key.clone(), 3).unwrap();
+        next.mark_submitted(3).unwrap();
+        next.reject_submission(3);
+        drop(next);
+        assert!(gate.reserve(key, 3).is_ok());
+    }
+
+    #[test]
+    fn cancelled_preflight_releases_admission() {
+        let gate = super::RerunGate::default();
+        let key = ("owner".into(), "repo".into(), 123);
+        drop(gate.reserve(key.clone(), 1).unwrap());
+        assert!(gate.reserve(key, 1).is_ok());
+    }
 
     #[test]
     fn status_response_includes_current_attempt() {

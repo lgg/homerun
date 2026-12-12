@@ -809,8 +809,8 @@ impl DaemonClient {
         serde_json::from_str(&body).map_err(|e| e.to_string())
     }
 
-    pub async fn rerun_workflow(&self, runner_id: &str, run_url: &str) -> Result<(), String> {
-        let payload = serde_json::json!({ "run_url": run_url }).to_string();
+    pub async fn rerun_workflow(&self, runner_id: &str, run_url: &str, expected_attempt: u32) -> Result<(), String> {
+        let payload = serde_json::json!({ "run_url": run_url, "expected_attempt": expected_attempt }).to_string();
         self.request(
             "POST",
             &format!("/runners/{runner_id}/rerun"),
