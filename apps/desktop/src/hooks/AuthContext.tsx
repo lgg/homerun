@@ -31,8 +31,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const operationGeneration = useRef(0);
+  const mutationInFlight = useRef(false);
 
   const refresh = useCallback(async () => {
+    if (mutationInFlight.current) return;
     const generation = ++operationGeneration.current;
     try {
       const status = await api.getAuthStatus();
@@ -70,31 +72,50 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [refresh]);
 
   const loginWithToken = useCallback(async (token: string) => {
+    if (mutationInFlight.current) throw new Error("Authentication operation already in progress");
+    mutationInFlight.current = true;
+    const generation = ++operationGeneration.current;
     try {
       setError(null);
       const status = await api.loginWithToken(token);
-      operationGeneration.current += 1;
-      setAuth(status);
+      if (generation === operationGeneration.current) setAuth(status);
       return status;
     } catch (e) {
       const msg = String(e);
-      setError(msg);
+      if (generation === operationGeneration.current) setError(msg);
       throw new Error(msg);
+    } finally {
+      mutationInFlight.current = false;
+      if (generation === operationGeneration.current) setLoading(false);
     }
   }, []);
 
   const logout = useCallback(async () => {
+    if (mutationInFlight.current) throw new Error("Authentication operation already in progress");
+    mutationInFlight.current = true;
+    const generation = ++operationGeneration.current;
     try {
       setError(null);
       await api.logout();
-      operationGeneration.current += 1;
-      setAuth({ authenticated: false, user: null });
+      if (generation === operationGeneration.current) {
+        setAuth({ authenticated: false, user: null });
+      }
     } catch (e) {
       const message = String(e);
-      operationGeneration.current += 1;
-      setAuth({ authenticated: false, user: null });
-      setError(message);
+      // A failed request does not prove that the daemon removed its credentials.
+      try {
+        const status = await api.getAuthStatus();
+        if (generation === operationGeneration.current) setAuth(status);
+      } catch {
+        // Keep the last confirmed state and surface the uncertainty.
+      }
+      if (generation === operationGeneration.current) {
+        setError(message + "; logout not confirmed");
+      }
       throw new Error(message);
+    } finally {
+      mutationInFlight.current = false;
+      if (generation === operationGeneration.current) setLoading(false);
     }
   }, []);
 

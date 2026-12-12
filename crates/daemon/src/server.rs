@@ -2,6 +2,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::api::{service as api_service, updates as api_updates};
+#[cfg(unix)]
+use anyhow::Context;
 use anyhow::Result;
 use axum::{
     routing::{delete, get, patch, post},
@@ -31,6 +33,10 @@ pub struct AppState {
     pub notifications: Arc<NotificationManager>,
     pub daemon_logs: DaemonLogState,
     pub scan_state: crate::api::scanner::ScanState,
+    pub(crate) service: api_service::ServiceController,
+    pub(crate) rerun_gate: crate::api::history::RerunGate,
+    #[cfg(test)]
+    pub(crate) rerun_fixture: Option<String>,
     pub daemon_start_time: std::time::Instant,
     pub daemon_pid: u32,
     pub shutdown: tokio_util::sync::CancellationToken,
@@ -56,6 +62,10 @@ impl AppState {
             notifications,
             daemon_logs,
             scan_state: crate::api::scanner::ScanState::new(),
+            service: api_service::ServiceController::default(),
+            rerun_gate: crate::api::history::RerunGate::default(),
+            #[cfg(test)]
+            rerun_fixture: None,
             daemon_start_time: std::time::Instant::now(),
             daemon_pid: std::process::id(),
             shutdown: tokio_util::sync::CancellationToken::new(),
@@ -78,10 +88,14 @@ impl AppState {
 
     #[cfg(test)]
     pub fn new_test() -> Self {
-        let config = Config::with_base_dir(tempfile::tempdir().unwrap().keep().join(".homerun"));
+        let directory = Arc::new(tempfile::tempdir().unwrap());
+        let config = Config::with_base_dir(directory.path().join(".homerun"));
         config.ensure_dirs().unwrap();
         let daemon_logs = DaemonLogState::new(&config.log_dir());
-        Self::new(config, daemon_logs)
+        let mut state = Self::new(config, daemon_logs);
+        state.runner_manager.retain_test_directory(directory);
+        state.service = api_service::ServiceController::test_default();
+        state
     }
 
     /// Create a test AppState with a pre-authenticated AuthManager.
@@ -190,6 +204,10 @@ pub fn create_router(state: AppState) -> Router {
             get(api::history::get_runner_history).delete(api::history::clear_runner_history),
         )
         .route(
+            "/runners/{id}/history/snapshot",
+            get(api::history::get_history_snapshot),
+        )
+        .route(
             "/runners/{id}/history/entry",
             delete(api::history::delete_history_entry),
         )
@@ -227,8 +245,15 @@ pub fn create_router(state: AppState) -> Router {
         .route("/updates/check", get(api_updates::check_updates))
         .route("/system/docker-status", get(api::system::docker_status))
         .route(
+            "/system/container-secrets/{name}",
+            axum::routing::put(api::system::put_container_secret)
+                .delete(api::system::delete_container_secret),
+        )
+        .route(
             "/preferences",
-            get(api::preferences::get_preferences).put(api::preferences::update_preferences),
+            get(api::preferences::get_preferences)
+                .put(api::preferences::update_preferences)
+                .patch(api::preferences::patch_preferences),
         )
         .route("/daemon/shutdown", post(api::shutdown::shutdown_daemon))
         .layer(axum::middleware::from_fn_with_state(
@@ -266,6 +291,143 @@ pub fn acquire_instance_lock(config: &Config) -> Result<DaemonInstanceLock> {
     Ok(DaemonInstanceLock { _file: daemon_lock })
 }
 
+#[cfg(unix)]
+fn socket_identity(path: &std::path::Path) -> Result<Option<(u64, u64)>> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            anyhow::ensure!(
+                meta.file_type().is_socket(),
+                "IPC path is not a Unix socket: {}",
+                path.display()
+            );
+            Ok(Some((meta.dev(), meta.ino())))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(unix)]
+fn remove_owned_socket(path: &std::path::Path, expected: (u64, u64)) -> Result<()> {
+    match socket_identity(path)? {
+        None => Ok(()),
+        Some(current) if current == expected => Ok(std::fs::remove_file(path)?),
+        Some(_) => anyhow::bail!("IPC socket identity changed; refusing removal"),
+    }
+}
+
+#[cfg(unix)]
+async fn prepare_unix_socket(path: &std::path::Path) -> Result<()> {
+    if let Some(identity) = socket_identity(path)? {
+        match tokio::net::UnixStream::connect(path).await {
+            Ok(_) => anyhow::bail!("Daemon IPC endpoint is already active"),
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                remove_owned_socket(path, identity)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
+/// Packaged-runtime acceptance check. The directory must be new and the
+/// endpoint is isolated from the real daemon, credential store and services.
+pub async fn package_smoke(directory: std::path::PathBuf) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    std::fs::create_dir(&directory)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let config = Config::with_base_dir(directory);
+    config.ensure_dirs()?;
+    let _instance = acquire_instance_lock(&config)?;
+    config.save(&config.config_path())?;
+    anyhow::ensure!(
+        Config::load(&config.config_path())? == config,
+        "Packaged configuration roundtrip failed"
+    );
+    let state = AppState::new(config.clone(), DaemonLogState::new(&config.log_dir()));
+    state.runner_manager.load_from_disk().await?;
+    anyhow::ensure!(
+        state.runner_manager.list().await.is_empty(),
+        "Isolated smoke runner state is not empty"
+    );
+    let router = Router::new().route("/health", get(health));
+    #[cfg(unix)]
+    let (listener, socket) = {
+        let path = config.socket_path();
+        let listener = UnixListener::bind(&path)?;
+        (listener, path)
+    };
+    #[cfg(windows)]
+    let (listener, pipe) = {
+        let name = format!(
+            "{}-package-smoke-{}",
+            config.pipe_name()?,
+            uuid::Uuid::new_v4()
+        );
+        (
+            crate::platform::ipc::named_pipe::NamedPipeListener::bind(&name)?,
+            name,
+        )
+    };
+    let stop = tokio_util::sync::CancellationToken::new();
+    let stop_server = stop.clone();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(stop_server.cancelled_owned())
+            .await
+    });
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        #[cfg(unix)]
+        let mut connection = tokio::net::UnixStream::connect(&socket).await?;
+        #[cfg(windows)]
+        let mut connection = tokio::net::windows::named_pipe::ClientOptions::new().open(&pipe)?;
+        connection
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await?;
+        let mut bytes = Vec::new();
+        (&mut connection)
+            .take(16 * 1024)
+            .read_to_end(&mut bytes)
+            .await?;
+        let response = String::from_utf8(bytes)?;
+        let (header, body) = response
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| anyhow::anyhow!("Invalid IPC response"))?;
+        anyhow::ensure!(
+            header.starts_with("HTTP/1.1 200 "),
+            "Packaged health request failed"
+        );
+        let body: serde_json::Value = serde_json::from_str(body)?;
+        anyhow::ensure!(
+            body["status"] == "ok"
+                && body["version"] == env!("CARGO_PKG_VERSION")
+                && body["pid"] == std::process::id(),
+            "Packaged health identity mismatch"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    stop.cancel();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
+    #[cfg(unix)]
+    std::fs::remove_file(socket)?;
+    result.map_err(|_| anyhow::anyhow!("Packaged smoke server did not stop"))???;
+    outcome.map_err(|_| anyhow::anyhow!("Packaged IPC health check timed out"))??;
+    println!(
+        "HomeRun package smoke passed: {}",
+        env!("CARGO_PKG_VERSION")
+    );
+    Ok(())
+}
+
 pub async fn serve(
     config: Config,
     daemon_logs: DaemonLogState,
@@ -277,29 +439,10 @@ pub async fn serve(
     let socket_path = config.socket_path();
 
     #[cfg(unix)]
-    {
-        if socket_path.try_exists()? {
-            match tokio::net::UnixStream::connect(&socket_path).await {
-                Ok(_) => {
-                    anyhow::bail!(
-                        "Daemon already running (socket {} is active). Stop the existing daemon first.",
-                        socket_path.display()
-                    );
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
-                    tracing::info!("Removing stale socket file: {}", socket_path.display());
-                    std::fs::remove_file(&socket_path)?;
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        if let Some(parent) = socket_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
+    prepare_unix_socket(&socket_path).await?;
 
     #[cfg(windows)]
-    let pipe_name = config.pipe_name();
+    let pipe_name = config.pipe_name()?;
 
     #[cfg(windows)]
     {
@@ -312,18 +455,19 @@ pub async fn serve(
     }
 
     #[cfg(unix)]
-    let listener = {
+    let (listener, owned_socket) = {
         use std::os::unix::fs::PermissionsExt;
         let listener = UnixListener::bind(&socket_path)?;
+        let identity = socket_identity(&socket_path)?.context("Bound IPC socket disappeared")?;
         if let Err(error) =
             std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
         {
-            if let Err(cleanup) = std::fs::remove_file(&socket_path) {
+            if let Err(cleanup) = remove_owned_socket(&socket_path, identity) {
                 tracing::warn!(%cleanup, "Cannot remove unsecured IPC socket");
             }
             return Err(error.into());
         }
-        listener
+        (listener, identity)
     };
     #[cfg(windows)]
     let listener = crate::platform::ipc::named_pipe::NamedPipeListener::bind(&pipe_name)?;
@@ -431,6 +575,7 @@ pub async fn serve(
     {
         tracing::info!("Listening on Unix socket: {}", socket_path.display());
 
+        let listener = crate::platform::ipc::unix_socket::SameUserUnixListener::new(listener);
         let server = axum::serve(listener, app);
 
         let mut sigterm =
@@ -462,10 +607,8 @@ pub async fn serve(
 
         server.with_graceful_shutdown(shutdown_signal).await?;
 
-        match tokio::fs::remove_file(&socket_path).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => tracing::warn!(%error, "Cannot remove daemon socket"),
+        if let Err(error) = remove_owned_socket(&socket_path, owned_socket) {
+            tracing::warn!(%error, "Cannot remove daemon socket");
         }
     }
 
@@ -511,6 +654,29 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stale_socket_cleanup_refuses_live_files_and_replaced_addresses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        std::fs::write(&path, "preserve").unwrap();
+        assert!(prepare_unix_socket(&path).await.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "preserve");
+        std::fs::remove_file(&path).unwrap();
+        let listener = UnixListener::bind(&path).unwrap();
+        let owned = socket_identity(&path).unwrap().unwrap();
+        assert!(prepare_unix_socket(&path).await.is_err());
+        assert_eq!(socket_identity(&path).unwrap(), Some(owned));
+        drop(listener);
+        prepare_unix_socket(&path).await.unwrap();
+        assert!(!path.exists());
+        let replacement = UnixListener::bind(&path).unwrap();
+        let actual = socket_identity(&path).unwrap().unwrap();
+        assert!(remove_owned_socket(&path, (actual.0, actual.1.wrapping_add(1))).is_err());
+        assert_eq!(socket_identity(&path).unwrap(), Some(actual));
+        drop(replacement);
+    }
 
     #[tokio::test]
     async fn closed_admission_rejects_mutations_without_invoking_handler() {
@@ -696,4 +862,17 @@ mod tests {
         let runners = state.runner_manager.list().await;
         assert!(runners.is_empty());
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn fixture_directory_lives_until_last_manager_clone() {
+    let state = AppState::new_test();
+    let base = state.config.read().await.base_dir().to_path_buf();
+    let manager = state.runner_manager.clone();
+    assert!(base.exists());
+    drop(state);
+    assert!(base.exists());
+    drop(manager);
+    assert!(!base.exists());
 }

@@ -389,7 +389,7 @@ async fn login_flow_with_mock_daemon() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("Authorization denied by user."));
-    assert!(error.to_string().contains("401"));
+    assert!(error.to_string().contains("403"));
 
     // Step 3: Check auth status — still unauthenticated
     let status = client.auth_status().await.unwrap();

@@ -21,6 +21,54 @@ fn temporary_path(path: &Path) -> Result<PathBuf> {
     )))
 }
 
+/// Replace a same-filesystem destination. Windows requests write-through
+/// rather than relying on std::fs::rename's default metadata flush policy.
+pub(crate) fn replace_path(source: &Path, destination: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let source: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
+        let destination: Vec<u16> = destination.as_os_str().encode_wide().chain([0]).collect();
+        anyhow::ensure!(
+            !source[..source.len() - 1].contains(&0)
+                && !destination[..destination.len() - 1].contains(&0),
+            "Invalid persistence path"
+        );
+        if unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    #[cfg(not(windows))]
+    std::fs::rename(source, destination)?;
+    Ok(())
+}
+
+/// Confirm directory metadata durability after a replacement or unlink.
+pub(crate) fn sync_parent(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .context("Persistence path has no parent directory")?;
+        File::open(parent)?
+            .sync_all()
+            .context("Cannot sync persistence directory")?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 /// Write a small state file without exposing a partially-written destination.
 ///
 /// Write and sync a unique sibling file before replacing the destination with
@@ -68,7 +116,7 @@ fn write_via_temporary(
             .with_context(|| format!("Failed to sync {}", temp.display()))?;
         drop(file);
 
-        std::fs::rename(temp, path)
+        replace_path(temp, path)
             .with_context(|| format!("Failed to replace {}", path.display()))?;
 
         // The replacement is already committed. A directory sync failure

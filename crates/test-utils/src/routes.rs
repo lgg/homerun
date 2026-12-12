@@ -70,7 +70,7 @@ async fn poll_device_flow(
     if s.device_flow_authorized {
         Ok(Json(s.auth.clone()))
     } else {
-        Err((StatusCode::UNAUTHORIZED, "Authorization denied by user."))
+        Err((StatusCode::FORBIDDEN, "Authorization denied by user."))
     }
 }
 

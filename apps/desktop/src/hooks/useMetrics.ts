@@ -5,6 +5,7 @@ import { api } from "../api/commands";
 export function useMetrics(pollInterval = 2000) {
   const [metrics, setMetrics] = useState<MetricsResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [sampledAt, setSampledAt] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const initialFetch = useRef(true);
   const inFlight = useRef(false);
@@ -19,8 +20,11 @@ export function useMetrics(pollInterval = 2000) {
     try {
       const data = await api.getMetrics();
       setMetrics(data);
+      setSampledAt(Date.now());
       setError(null);
     } catch (e) {
+      // Do not let any consumer interpret a previously successful sample as current.
+      setMetrics(null);
       setError(String(e));
     } finally {
       inFlight.current = false;
@@ -37,5 +41,5 @@ export function useMetrics(pollInterval = 2000) {
     return () => clearInterval(interval);
   }, [refresh, pollInterval]);
 
-  return { metrics, loading, error, refresh };
+  return { metrics, loading, error, refresh, sampledAt };
 }

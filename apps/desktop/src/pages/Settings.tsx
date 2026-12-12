@@ -50,6 +50,8 @@ export function Settings() {
   const [launchAtLoginSaving, setLaunchAtLoginSaving] = useState(false);
   const [launchAtLoginError, setLaunchAtLoginError] = useState<string | null>(null);
   const [preferencesLoading, setPreferencesLoading] = useState(true);
+  const [preferencesLoaded, setPreferencesLoaded] = useState(false);
+  const preferencesLoadedRef = useRef(false);
   const [preferencesSaving, setPreferencesSaving] = useState(false);
   const [preferencesError, setPreferencesError] = useState<string | null>(null);
   const [workspaceInput, setWorkspaceInput] = useState("");
@@ -66,7 +68,7 @@ export function Settings() {
 
   const desiredPreferencesRef = useRef(preferences);
   const persistedPreferencesRef = useRef(preferences);
-  const preferenceVersionRef = useRef(0);
+  const pendingPreferencesRef = useRef<Partial<Preferences>>({});
   const preferenceSavePromiseRef = useRef<Promise<void> | null>(null);
   const settingsMountedRef = useRef(true);
 
@@ -82,17 +84,32 @@ export function Settings() {
     invoke<boolean>("service_status")
       .then(setLaunchAtLogin)
       .catch((error) => setLaunchAtLoginError(String(error)));
-    api
-      .getPreferences()
-      .then((saved) => {
-        desiredPreferencesRef.current = saved;
-        persistedPreferencesRef.current = saved;
-        setPreferences(saved);
-        setWorkspaceInput(saved.workspace_path ?? "");
-      })
-      .catch((error) => setPreferencesError(String(error)))
-      .finally(() => setPreferencesLoading(false));
   }, []);
+
+  const loadPreferences = useCallback(async () => {
+    preferencesLoadedRef.current = false;
+    setPreferencesLoaded(false);
+    setPreferencesLoading(true);
+    setPreferencesError(null);
+    try {
+      const saved = await api.getPreferences();
+      if (!settingsMountedRef.current) return;
+      desiredPreferencesRef.current = saved;
+      persistedPreferencesRef.current = saved;
+      setPreferences(saved);
+      setWorkspaceInput(saved.workspace_path ?? "");
+      preferencesLoadedRef.current = true;
+      setPreferencesLoaded(true);
+    } catch (error) {
+      if (settingsMountedRef.current) setPreferencesError(String(error));
+    } finally {
+      if (settingsMountedRef.current) setPreferencesLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadPreferences();
+  }, [loadPreferences]);
 
   // Labels input local state (synced with preferences)
   const [labelsInput, setLabelsInput] = useState("");
@@ -111,22 +128,22 @@ export function Settings() {
         setPreferencesError(null);
       }
       try {
-        while (desiredPreferencesRef.current !== persistedPreferencesRef.current) {
-          const version = preferenceVersionRef.current;
-          const snapshot = desiredPreferencesRef.current;
-          const saved = await api.updatePreferences(snapshot);
+        while (Object.keys(pendingPreferencesRef.current).length > 0) {
+          const patch = pendingPreferencesRef.current;
+          pendingPreferencesRef.current = {};
+          const saved = await api.updatePreferences(patch);
           persistedPreferencesRef.current = saved;
-
-          if (version === preferenceVersionRef.current) {
-            desiredPreferencesRef.current = saved;
-            if (settingsMountedRef.current) {
-              setPreferences(saved);
-              setWorkspaceInput(saved.workspace_path ?? "");
-            }
+          const desired = { ...saved, ...pendingPreferencesRef.current };
+          desiredPreferencesRef.current = desired;
+          if (settingsMountedRef.current) {
+            setPreferences(desired);
+            setWorkspaceInput(desired.workspace_path ?? "");
           }
         }
       } catch (error) {
-        preferenceVersionRef.current += 1;
+        pendingPreferencesRef.current = {};
+        preferencesLoadedRef.current = false;
+        if (settingsMountedRef.current) setPreferencesLoaded(false);
         desiredPreferencesRef.current = persistedPreferencesRef.current;
         if (settingsMountedRef.current) {
           setPreferences(persistedPreferencesRef.current);
@@ -152,10 +169,10 @@ export function Settings() {
   }
 
   function updatePreferences(updates: Partial<Preferences>) {
-    if (preferencesLoading) return;
+    if (!preferencesLoadedRef.current) return;
     const updated = { ...desiredPreferencesRef.current, ...updates };
     desiredPreferencesRef.current = updated;
-    preferenceVersionRef.current += 1;
+    pendingPreferencesRef.current = { ...pendingPreferencesRef.current, ...updates };
     setPreferences(updated);
     void flushPreferences();
   }
@@ -239,6 +256,15 @@ export function Settings() {
       {(authError || preferencesError || launchAtLoginError) && (
         <div className="error-banner" style={{ marginBottom: 16 }}>
           {authError || preferencesError || launchAtLoginError}
+          {preferencesError && !preferencesLoaded && (
+            <button
+              className="btn"
+              disabled={preferencesLoading || preferencesSaving}
+              onClick={() => void loadPreferences()}
+            >
+              Retry loading preferences
+            </button>
+          )}
         </div>
       )}
 
@@ -604,7 +630,7 @@ export function Settings() {
             label="Restore runners on launch"
             description="Automatically start runners that were running when the daemon was last stopped."
             checked={preferences.start_runners_on_launch}
-            disabled={preferencesLoading || preferencesSaving}
+            disabled={!preferencesLoaded || preferencesLoading || preferencesSaving}
             onChange={(checked) => updatePreference("start_runners_on_launch", checked)}
           />
         </div>
@@ -618,7 +644,7 @@ export function Settings() {
             label="Runner status changes"
             description="Notify when a runner goes online, offline, or encounters an error."
             checked={preferences.notify_status_changes}
-            disabled={preferencesLoading || preferencesSaving}
+            disabled={!preferencesLoaded || preferencesLoading || preferencesSaving}
             onChange={(checked) => updatePreference("notify_status_changes", checked)}
           />
           <Divider />
@@ -626,7 +652,7 @@ export function Settings() {
             label="Job completions"
             description="Notify when a job completes or fails on a self-hosted runner."
             checked={preferences.notify_job_completions}
-            disabled={preferencesLoading || preferencesSaving}
+            disabled={!preferencesLoaded || preferencesLoading || preferencesSaving}
             onChange={(checked) => updatePreference("notify_job_completions", checked)}
           />
         </div>
@@ -640,7 +666,7 @@ export function Settings() {
             label="Hide offline runners in Mini View"
             description="Hide offline and error runners from the compact Mini View list. The main Runners page is unchanged."
             checked={preferences.hide_offline_runners_in_mini_view}
-            disabled={preferencesLoading || preferencesSaving}
+            disabled={!preferencesLoaded || preferencesLoading || preferencesSaving}
             onChange={(checked) => updatePreference("hide_offline_runners_in_mini_view", checked)}
           />
           <Divider />
@@ -648,7 +674,7 @@ export function Settings() {
             label="Sort runners by recent activity"
             description="Show currently busy and most recently active runners first in both the main and compact lists. Offline runners stay at the bottom."
             checked={preferences.sort_runners_by_activity}
-            disabled={preferencesLoading || preferencesSaving}
+            disabled={!preferencesLoaded || preferencesLoading || preferencesSaving}
             onChange={(checked) => updatePreference("sort_runners_by_activity", checked)}
           />
         </div>
@@ -674,7 +700,7 @@ export function Settings() {
                 type="text"
                 id="workspace-path"
                 value={workspaceInput}
-                disabled={preferencesLoading || preferencesSaving}
+                disabled={!preferencesLoaded || preferencesLoading || preferencesSaving}
                 onChange={(e) => setWorkspaceInput(e.target.value)}
                 onBlur={() => updatePreferences({ workspace_path: workspaceInput.trim() || null })}
                 onKeyDown={(event) => {
@@ -715,7 +741,7 @@ export function Settings() {
                 type="text"
                 id="runner-labels"
                 value={labelsInput}
-                disabled={preferencesLoading || preferencesSaving}
+                disabled={!preferencesLoaded || preferencesLoading || preferencesSaving}
                 onChange={(e) => setLabelsInput(e.target.value)}
                 onBlur={() => {
                   const labels = labelsInput
@@ -758,7 +784,7 @@ export function Settings() {
             label="Auto-scan on page load"
             description="Automatically scan when opening the Repositories page."
             checked={preferences.auto_scan}
-            disabled={preferencesLoading || preferencesSaving}
+            disabled={!preferencesLoaded || preferencesLoading || preferencesSaving}
             onChange={(checked) => updatePreferences({ auto_scan: checked })}
           />
         </div>

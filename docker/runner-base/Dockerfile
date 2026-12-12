@@ -6,9 +6,9 @@
 # image only needs to provide an OS plus the runner's runtime dependencies
 # and a general CI toolchain. Bring-your-own images only need to satisfy the
 # same two things — see docs/DOCKER_RUNNERS.md.
-FROM ubuntu:24.04
+FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     bash \
     ca-certificates \
     curl \

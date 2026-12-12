@@ -46,7 +46,7 @@ pub async fn fetch_latest_version() -> Result<String> {
     crate::runner::binary::get_latest_runner_version().await
 }
 
-fn parse_runner_version(version: &str) -> Option<[u64; 3]> {
+pub(crate) fn parse_runner_version(version: &str) -> Option<[u64; 3]> {
     let trimmed = version.trim();
     let mut parts = trimmed.strip_prefix('v').unwrap_or(trimmed).split('.');
     let mut version = [0; 3];
@@ -61,6 +61,41 @@ fn parse_runner_version(version: &str) -> Option<[u64; 3]> {
         return None;
     }
     Some(version)
+}
+
+/// Read the installed listener's project version without executing a binary.
+/// The runner publishes Runner.Listener with Version=RunnerVersion; its .NET
+/// dependency manifest identifies that project independently of the cache.
+pub fn installed_runner_version(work_dir: &Path) -> Result<Option<String>> {
+    use std::io::Read;
+
+    const MAX_METADATA_BYTES: u64 = 2 * 1024 * 1024;
+    let path = work_dir.join("bin").join("Runner.Listener.deps.json");
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_METADATA_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_METADATA_BYTES {
+        anyhow::bail!("Runner dependency manifest exceeds size limit");
+    }
+    let metadata: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let libraries = metadata["libraries"]
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("Runner dependency manifest has no libraries"))?;
+    let mut versions = libraries.iter().filter_map(|(name, entry)| {
+        let version = name.strip_prefix("Runner.Listener/")?;
+        (entry["type"].as_str() == Some("project")).then_some(version)
+    });
+    let Some(version) = versions.next() else {
+        anyhow::bail!("Runner dependency manifest has no listener project");
+    };
+    if versions.next().is_some() || parse_runner_version(version).is_none() {
+        anyhow::bail!("Runner dependency manifest has ambiguous or invalid listener version");
+    }
+    Ok(Some(version.to_owned()))
 }
 
 pub fn is_newer_runner_version(current: &str, latest: &str) -> bool {
@@ -96,6 +131,32 @@ pub async fn check_for_update(cache_dir: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_version_is_read_from_listener_project_not_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(installed_runner_version(dir.path()).unwrap(), None);
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let manifest = bin.join("Runner.Listener.deps.json");
+        std::fs::write(
+            &manifest,
+            r#"{"libraries":{"Other/99.0.0":{"type":"package"},"Runner.Listener/2.321.0":{"type":"project"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            installed_runner_version(dir.path()).unwrap().as_deref(),
+            Some("2.321.0")
+        );
+        std::fs::write(
+            &manifest,
+            r#"{"libraries":{"Runner.Listener/2.322.0":{"type":"project"},"Runner.Listener/2.321.0":{"type":"project"}}}"#,
+        )
+        .unwrap();
+        assert!(installed_runner_version(dir.path()).is_err());
+        std::fs::write(&manifest, b"{").unwrap();
+        assert!(installed_runner_version(dir.path()).is_err());
+    }
 
     #[test]
     fn test_runner_version_comparison_only_flags_newer_versions() {

@@ -19,7 +19,7 @@ export function useRunners() {
   const refreshGeneration = useRef(0);
   const refreshPromise = useRef<Promise<void> | null>(null);
   const refreshQueued = useRef(false);
-  const actionPromises = useRef(new Map<string, Promise<unknown>>());
+  const actionPromises = useRef(new Map<string, { action: string; promise: Promise<unknown> }>());
 
   const refresh = useCallback((): Promise<void> => {
     if (refreshPromise.current) {
@@ -67,21 +67,30 @@ export function useRunners() {
 
   const runPending = useCallback(function runPending<T>(
     id: string,
+    action: string,
     operation: () => Promise<T>,
   ): Promise<T> {
-    const existing = actionPromises.current.get(id) as Promise<T> | undefined;
-    if (existing) return existing;
+    const existing = actionPromises.current.get(id);
+    if (existing) {
+      if (existing.action === action) return existing.promise as Promise<T>;
+      return Promise.reject(
+        new Error(`Cannot ${action}: ${existing.action} is already in progress`),
+      );
+    }
 
     setPendingActions((previous) => new Set(previous).add(id));
-    const promise = operation().finally(() => {
-      actionPromises.current.delete(id);
-      setPendingActions((previous) => {
-        const next = new Set(previous);
-        next.delete(id);
-        return next;
+    // Reserve before invoking even a synchronously throwing operation.
+    const promise = Promise.resolve()
+      .then(operation)
+      .finally(() => {
+        actionPromises.current.delete(id);
+        setPendingActions((previous) => {
+          const next = new Set(previous);
+          next.delete(id);
+          return next;
+        });
       });
-    });
-    actionPromises.current.set(id, promise);
+    actionPromises.current.set(id, { action, promise });
     return promise;
   }, []);
 
@@ -101,7 +110,7 @@ export function useRunners() {
 
   const deleteRunner = useCallback(
     (id: string) =>
-      runPending(id, async () => {
+      runPending(id, "delete runner", async () => {
         await api.deleteRunner(id);
         await refresh();
       }),
@@ -110,7 +119,7 @@ export function useRunners() {
 
   const startRunner = useCallback(
     (id: string) =>
-      runPending(id, async () => {
+      runPending(id, "start runner", async () => {
         await api.startRunner(id);
         await refresh();
       }),
@@ -119,7 +128,7 @@ export function useRunners() {
 
   const stopRunner = useCallback(
     (id: string) =>
-      runPending(id, async () => {
+      runPending(id, "stop runner", async () => {
         await api.stopRunner(id);
         await refresh();
       }),
@@ -128,7 +137,7 @@ export function useRunners() {
 
   const restartRunner = useCallback(
     (id: string) =>
-      runPending(id, async () => {
+      runPending(id, "restart runner", async () => {
         await api.restartRunner(id);
         await refresh();
       }),
@@ -151,7 +160,7 @@ export function useRunners() {
 
   const startGroup = useCallback(
     (groupId: string): Promise<GroupActionResponse> =>
-      runPending(groupId, async () => {
+      runPending(groupId, "start group", async () => {
         const result = await api.startGroup(groupId);
         await refresh();
         return result;
@@ -161,7 +170,7 @@ export function useRunners() {
 
   const stopGroup = useCallback(
     (groupId: string): Promise<GroupActionResponse> =>
-      runPending(groupId, async () => {
+      runPending(groupId, "stop group", async () => {
         const result = await api.stopGroup(groupId);
         await refresh();
         return result;
@@ -171,7 +180,7 @@ export function useRunners() {
 
   const restartGroup = useCallback(
     (groupId: string): Promise<GroupActionResponse> =>
-      runPending(groupId, async () => {
+      runPending(groupId, "restart group", async () => {
         const result = await api.restartGroup(groupId);
         await refresh();
         return result;
@@ -181,7 +190,7 @@ export function useRunners() {
 
   const deleteGroup = useCallback(
     (groupId: string): Promise<GroupActionResponse> =>
-      runPending(groupId, async () => {
+      runPending(groupId, "delete group", async () => {
         const result = await api.deleteGroup(groupId);
         await refresh();
         return result;
@@ -191,7 +200,7 @@ export function useRunners() {
 
   const scaleGroup = useCallback(
     (groupId: string, count: number): Promise<ScaleGroupResponse> =>
-      runPending(groupId, async () => {
+      runPending(groupId, `scale group to ${count}`, async () => {
         const result = await api.scaleGroup(groupId, count);
         refreshGeneration.current += 1;
         const removed = new Set(result.removed);
@@ -230,5 +239,6 @@ export function useRunners() {
 
 export type RunnersContextType = ReturnType<typeof useRunners> & {
   daemonStarting: boolean;
+  daemonConnected: boolean | null;
   handleStartDaemon: () => Promise<void>;
 };

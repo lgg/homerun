@@ -24,6 +24,41 @@ pub struct ContainerConfig {
     pub image: String,
     #[serde(default)]
     pub extra_env: Vec<(String, String)>,
+    /// Environment name -> separately stored native credential reference.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_env: Vec<(String, String)>,
+}
+
+pub(crate) fn sensitive_environment_name(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    [
+        "TOKEN",
+        "PASSWORD",
+        "SECRET",
+        "API_KEY",
+        "PRIVATE_KEY",
+        "CREDENTIAL",
+        "AUTHORIZATION",
+    ]
+    .iter()
+    .any(|needle| name.contains(needle))
+}
+
+fn serialize_public_config<S: serde::Serializer>(
+    config: &RunnerConfig,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut public = config.clone();
+    if let Some(container) = &mut public.container {
+        // Old configurations may already contain plaintext credentials. Do
+        // not expose obvious legacy secret values through RunnerInfo.
+        for (name, value) in &mut container.extra_env {
+            if sensitive_environment_name(name) {
+                *value = "[redacted]".into();
+            }
+        }
+    }
+    public.serialize(serializer)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +94,8 @@ pub struct JobHistoryEntry {
     pub steps: Vec<StepInfo>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub latest_attempt: Option<RunAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_attempt: Option<u32>,
     /// Stable sequential number assigned when the job is recorded. Survives deletions.
     #[serde(default)]
     pub job_number: u32,
@@ -77,6 +114,8 @@ pub struct CompletedJob {
     pub error_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub latest_attempt: Option<RunAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_attempt: Option<u32>,
 }
 
 /// One attempt of a workflow run. Building block for re-run tracking.
@@ -100,10 +139,13 @@ pub struct JobContext {
     pub run_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub job_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_attempt: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunnerInfo {
+    #[serde(serialize_with = "serialize_public_config")]
     pub config: RunnerConfig,
     pub state: RunnerState,
     pub pid: Option<u32>,
@@ -358,6 +400,7 @@ mod tests {
             container: Some(ContainerConfig {
                 image: "ghcr.io/lgg/homerun-runner:ubuntu-24.04".to_string(),
                 extra_env: vec![],
+                secret_env: vec![],
             }),
         };
         let json = serde_json::to_string(&config).unwrap();

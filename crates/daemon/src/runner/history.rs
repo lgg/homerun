@@ -35,7 +35,8 @@ pub fn load_all(history_dir: &Path) -> Result<HashMap<String, Vec<JobHistoryEntr
         };
         let entries = serde_json::from_str::<Vec<JobHistoryEntry>>(&content);
         match entries {
-            Ok(entries) => {
+            Ok(mut entries) => {
+                sort_history(&mut entries);
                 result.insert(runner_id, entries);
             }
             Err(error) => {
@@ -69,6 +70,26 @@ pub fn save(history_dir: &Path, runner_id: &str, entries: &[JobHistoryEntry]) ->
     crate::persistence::atomic_write(&path, content.as_bytes(), Some(0o600))
 }
 
+/// Completion writes are retriable, so uncertain directory durability must
+/// remain dirty even when the new contents are already visible.
+fn save_completion(history_dir: &Path, runner_id: &str, entries: &[JobHistoryEntry]) -> Result<()> {
+    save(history_dir, runner_id, entries)?;
+    crate::persistence::sync_parent(&history_dir.join(format!("{runner_id}.json")))
+}
+
+pub async fn save_completion_async(
+    history_dir: &Path,
+    runner_id: &str,
+    entries: &[JobHistoryEntry],
+) -> Result<()> {
+    let directory = history_dir.to_path_buf();
+    let id = runner_id.to_string();
+    let entries = entries.to_vec();
+    tokio::task::spawn_blocking(move || save_completion(&directory, &id, &entries))
+        .await
+        .context("history completion persistence task failed")?
+}
+
 pub async fn save_async(
     history_dir: &Path,
     runner_id: &str,
@@ -92,11 +113,30 @@ pub async fn load_all_async(history_dir: &Path) -> Result<HashMap<String, Vec<Jo
 /// Delete a runner's history file.
 pub fn delete(history_dir: &Path, runner_id: &str) -> Result<()> {
     let path = history_dir.join(format!("{}.json", runner_id));
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
+    // Commit deletion as an empty snapshot first. A crash or failed unlink
+    // must not resurrect the previously acknowledged records.
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => anyhow::ensure!(metadata.is_file(), "History path is not a regular file"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if history_dir.try_exists()? {
+                crate::persistence::sync_parent(&path)?;
+            }
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
     }
+    save_completion(history_dir, runner_id, &[])?;
+    if let Err(error) = std::fs::remove_file(&path) {
+        // The empty snapshot has already committed; cleanup is not a
+        // failed deletion that would justify restoring the old records.
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(%error, "Empty history snapshot could not be removed");
+        }
+    }
+    if let Err(error) = crate::persistence::sync_parent(&path) {
+        tracing::warn!(%error, "Empty history committed; unlink durability uncertain");
+    }
+    Ok(())
 }
 
 /// Extract the numeric run ID from a GitHub Actions run URL.
@@ -112,43 +152,87 @@ pub fn extract_run_id_from_url(run_url: &str) -> Option<u64> {
     extract_run_id(run_url)
 }
 
-/// Append a history entry, keeping the list capped at MAX_HISTORY_PER_RUNNER.
-///
-/// When a workflow run is re-run, the new attempt shares the same `run_id` but
-/// gets a different `job_id`. If an existing entry matches on both `run_id`
-/// (extracted from `run_url`) and `job_name`, it is replaced with the new entry
-/// so that history reflects the latest result for each run. The replaced entry's
-/// info is preserved in `latest_attempt` so the UI can show re-run context.
-pub fn append(entries: &mut Vec<JobHistoryEntry>, entry: JobHistoryEntry, runner_name: &str) {
-    if let Some(new_run_id) = entry.run_url.as_deref().and_then(extract_run_id) {
-        if let Some(pos) = entries.iter().position(|e| {
-            e.job_name == entry.job_name
-                && e.run_url.as_deref().and_then(extract_run_id) == Some(new_run_id)
+/// Preserve existing unique nonzero IDs; repair legacy zero/duplicate IDs.
+pub(super) fn repair_legacy_numbers(entries: &mut [JobHistoryEntry]) -> Result<bool> {
+    let mut used = std::collections::HashSet::new();
+    let mut next = entries
+        .iter()
+        .map(|entry| entry.job_number)
+        .max()
+        .unwrap_or(0);
+    let mut changed = false;
+    for entry in entries {
+        if entry.job_number == 0 || !used.insert(entry.job_number) {
+            next = next
+                .checked_add(1)
+                .context("History job number exhausted")?;
+            entry.job_number = next;
+            used.insert(next);
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+pub(super) fn completed_job(entry: &JobHistoryEntry) -> super::types::CompletedJob {
+    super::types::CompletedJob {
+        job_name: entry.job_name.clone(),
+        succeeded: entry.succeeded,
+        completed_at: entry.completed_at,
+        duration_secs: (entry.completed_at - entry.started_at).num_seconds().max(0) as u64,
+        branch: entry.branch.clone(),
+        pr_number: entry.pr_number,
+        run_url: entry.run_url.clone(),
+        error_message: entry.error_message.clone(),
+        latest_attempt: None, // legacy guessed cross-job links are not verified
+        run_attempt: entry.run_attempt,
+    }
+}
+
+fn sort_history(entries: &mut [JobHistoryEntry]) {
+    entries.sort_by_key(|e| (e.completed_at, e.started_at, e.job_number));
+}
+
+/// Only an exact GitHub job URL plus observed start identifies a duplicate.
+/// A shared workflow ID or job name is not evidence of a rerun.
+fn job_identity(url: &str) -> Option<(&str, &str, u64, u64)> {
+    let path = url.strip_prefix("https://github.com/")?;
+    let parts: Vec<_> = path.split('/').collect();
+    match parts.as_slice() {
+        [owner, repo, "actions", "runs", run, "job", job]
+            if !owner.is_empty() && !repo.is_empty() =>
+        {
+            Some((owner, repo, run.parse().ok()?, job.parse().ok()?))
+        }
+        _ => None,
+    }
+}
+
+pub fn append(entries: &mut Vec<JobHistoryEntry>, mut entry: JobHistoryEntry, _runner_name: &str) {
+    if let Some(identity) = entry.run_url.as_deref().and_then(job_identity) {
+        if let Some(pos) = entries.iter().position(|old| {
+            old.started_at == entry.started_at
+                && old.run_url.as_deref().and_then(job_identity) == Some(identity)
         }) {
-            let old = &entries[pos];
-            let mut entry = entry;
-            // Keep the original job_number on re-run replacement
-            entry.job_number = old.job_number;
-            // Preserve the previous attempt's info so the UI can show re-run context
-            entry.latest_attempt = Some(crate::runner::types::RunAttempt {
-                attempt: 0,
-                succeeded: old.succeeded,
-                runner_name: runner_name.to_string(),
-                completed_at: old.completed_at,
-                run_url: old.run_url.clone(),
-            });
-            entries[pos] = entry;
+            if entry.completed_at >= entries[pos].completed_at {
+                entry.job_number = entries[pos].job_number;
+                entries[pos] = entry;
+                sort_history(entries);
+            }
             return;
         }
     }
 
-    // Assign next job_number (max existing + 1, or 1 if empty)
-    let next_number = entries.iter().map(|e| e.job_number).max().unwrap_or(0) + 1;
-    let mut entry = entry;
-    entry.job_number = next_number;
+    entry.job_number = entries
+        .iter()
+        .map(|e| e.job_number)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
     entries.push(entry);
+    sort_history(entries);
     if entries.len() > MAX_HISTORY_PER_RUNNER {
-        entries.remove(0);
+        entries.drain(..entries.len() - MAX_HISTORY_PER_RUNNER);
     }
 }
 
@@ -195,8 +279,22 @@ mod tests {
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         }
+    }
+
+    #[test]
+    fn completion_retry_preserves_observed_job_identity() {
+        let tmp = TempDir::new().unwrap();
+        let entry = make_entry("completed");
+        let mut entries = Vec::new();
+        append(&mut entries, entry, "runner");
+        save_completion(tmp.path(), "runner", &entries).unwrap();
+        save_completion(tmp.path(), "runner", &entries).unwrap();
+        let loaded = load_all(tmp.path()).unwrap();
+        assert_eq!(loaded["runner"].len(), 1);
+        assert_eq!(loaded["runner"][0].job_number, entries[0].job_number);
     }
 
     #[test]
@@ -315,6 +413,7 @@ mod tests {
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         }];
         assert_eq!(median_duration_secs(&entries, "build"), None);
@@ -334,6 +433,7 @@ mod tests {
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         }];
         assert_eq!(median_duration_secs(&entries, "build"), Some(300));
@@ -353,6 +453,7 @@ mod tests {
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         };
         let entries = vec![make(100), make(200), make(300)];
@@ -373,6 +474,7 @@ mod tests {
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         };
         let entries = vec![make(100), make(200), make(300), make(400)];
@@ -394,6 +496,7 @@ mod tests {
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         };
         let entries = vec![make("build", 100), make("test", 500), make("build", 300)];
@@ -416,6 +519,7 @@ mod tests {
                 error_message: None,
                 steps: vec![],
                 latest_attempt: None,
+                run_attempt: None,
                 job_number: 0,
             },
             JobHistoryEntry {
@@ -429,6 +533,7 @@ mod tests {
                 error_message: None,
                 steps: vec![],
                 latest_attempt: None,
+                run_attempt: None,
                 job_number: 0,
             },
             JobHistoryEntry {
@@ -442,6 +547,7 @@ mod tests {
                 error_message: None,
                 steps: vec![],
                 latest_attempt: None,
+                run_attempt: None,
                 job_number: 0,
             },
         ];
@@ -479,6 +585,7 @@ mod tests {
                 },
             ],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         };
 
@@ -525,7 +632,7 @@ mod tests {
     }
 
     #[test]
-    fn test_append_replaces_rerun_same_run_id_and_job_name() {
+    fn test_append_preserves_distinct_job_ids_with_same_name() {
         let now = Utc::now();
         let mut entries = vec![JobHistoryEntry {
             job_name: "build".to_string(),
@@ -538,6 +645,7 @@ mod tests {
             error_message: Some("Process completed with exit code 1.".to_string()),
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         }];
 
@@ -553,23 +661,17 @@ mod tests {
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         };
 
         append(&mut entries, rerun_entry, "test-runner");
 
-        // Should replace, not append
-        assert_eq!(entries.len(), 1);
-        assert!(entries[0].succeeded);
-        assert_eq!(
-            entries[0].run_url.as_deref(),
-            Some("https://github.com/owner/repo/actions/runs/100/job/999")
-        );
-        assert!(entries[0].error_message.is_none());
-        // Should preserve the old entry's info in latest_attempt
-        let prev = entries[0].latest_attempt.as_ref().unwrap();
-        assert!(!prev.succeeded);
-        assert_eq!(prev.runner_name, "test-runner");
+        assert_eq!(entries.len(), 2);
+        assert!(!entries[0].succeeded);
+        assert!(entries[1].succeeded);
+        assert!(entries[0].latest_attempt.is_none());
+        assert!(entries[1].latest_attempt.is_none());
     }
 
     #[test]
@@ -586,6 +688,7 @@ mod tests {
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         }];
 
@@ -601,6 +704,7 @@ mod tests {
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         };
 
@@ -626,6 +730,7 @@ mod tests {
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         }];
 
@@ -641,6 +746,7 @@ mod tests {
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         };
 
@@ -677,6 +783,7 @@ mod tests {
             run_url: Some("https://github.com/o/r/actions/runs/100/job/200".to_string()),
             error_message: Some("exit code 1".to_string()),
             steps: vec![],
+            run_attempt: None,
             latest_attempt: Some(crate::runner::types::RunAttempt {
                 attempt: 2,
                 succeeded: true,
@@ -694,6 +801,28 @@ mod tests {
         assert_eq!(attempt.attempt, 2);
         assert!(attempt.succeeded);
         assert_eq!(attempt.runner_name, "runner-2");
+    }
+
+    #[test]
+    fn legacy_backfill_preserves_unique_ids_and_repairs_collisions() {
+        let mut entries = vec![
+            make_entry("a"),
+            make_entry("b"),
+            make_entry("c"),
+            make_entry("d"),
+        ];
+        entries[0].job_number = 4;
+        entries[2].job_number = 4;
+        entries[3].job_number = 8;
+        assert!(repair_legacy_numbers(&mut entries).unwrap());
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.job_number)
+                .collect::<Vec<_>>(),
+            vec![4, 9, 10, 8]
+        );
+        assert!(!repair_legacy_numbers(&mut entries).unwrap());
     }
 
     #[test]
@@ -738,7 +867,7 @@ mod tests {
     }
 
     #[test]
-    fn test_append_rerun_keeps_original_job_number() {
+    fn test_distinct_job_attempt_gets_new_number() {
         let now = Utc::now();
         let mut entries = vec![];
 
@@ -754,12 +883,13 @@ mod tests {
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         };
         append(&mut entries, entry1, "runner-1");
         assert_eq!(entries[0].job_number, 1);
 
-        // Re-run of the same run_id keeps number 1
+        // A distinct job ID receives its own number
         let rerun = JobHistoryEntry {
             job_name: "build".to_string(),
             started_at: now - chrono::Duration::seconds(60),
@@ -771,14 +901,29 @@ mod tests {
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         };
         append(&mut entries, rerun, "runner-1");
-        assert_eq!(entries.len(), 1);
-        assert_eq!(
-            entries[0].job_number, 1,
-            "re-run should keep original job_number"
-        );
-        assert!(entries[0].succeeded);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].job_number, 1);
+        assert_eq!(entries[1].job_number, 2);
+        assert!(entries[1].succeeded);
+    }
+    #[test]
+    fn completion_order_and_exact_duplicate_identity() {
+        let mut late = make_entry("build");
+        late.run_url = Some("https://github.com/o/r/actions/runs/10/job/12".into());
+        let mut early = late.clone();
+        early.run_url = Some("https://github.com/o/r/actions/runs/10/job/11".into());
+        early.started_at -= chrono::Duration::minutes(2);
+        early.completed_at -= chrono::Duration::minutes(1);
+        let mut entries = vec![];
+        append(&mut entries, late.clone(), "");
+        append(&mut entries, early, "");
+        append(&mut entries, late, "");
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].completed_at < entries[1].completed_at);
+        assert_eq!(entries[1].job_number, 1);
     }
 }

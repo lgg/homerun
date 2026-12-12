@@ -1,9 +1,14 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { listen } from "@tauri-apps/api/event";
 import type { RunnerEvent } from "../api/types";
 
 export function useEvents(onEvent?: (event: RunnerEvent) => void) {
   const [lastEvent, setLastEvent] = useState<RunnerEvent | null>(null);
+
+  const callback = useRef(onEvent);
+  useEffect(() => {
+    callback.current = onEvent;
+  }, [onEvent]);
 
   useEffect(() => {
     let disposed = false;
@@ -15,7 +20,7 @@ export function useEvents(onEvent?: (event: RunnerEvent) => void) {
         const unlisten = await listen<RunnerEvent>("runner-event", (event) => {
           if (disposed) return;
           setLastEvent(event.payload);
-          onEvent?.(event.payload);
+          callback.current?.(event.payload);
         });
         if (disposed) unlisten();
         else removeListener = unlisten;
@@ -34,7 +39,7 @@ export function useEvents(onEvent?: (event: RunnerEvent) => void) {
       if (timer !== undefined) window.clearTimeout(timer);
       removeListener?.();
     };
-  }, [onEvent]);
+  }, []);
 
   return { lastEvent };
 }

@@ -1,6 +1,7 @@
 export interface ContainerConfig {
   image: string;
   extra_env?: [string, string][];
+  secret_env?: [string, string][];
 }
 
 export interface RunnerConfig {
@@ -49,6 +50,7 @@ export interface CompletedJob {
   run_url?: string | null;
   error_message?: string | null;
   latest_attempt?: RunAttempt | null;
+  run_attempt?: number | null;
 }
 
 export interface JobHistoryEntry {
@@ -62,6 +64,7 @@ export interface JobHistoryEntry {
   error_message?: string | null;
   steps: StepInfo[];
   latest_attempt?: RunAttempt | null;
+  run_attempt?: number | null;
   job_number: number;
 }
 
@@ -88,6 +91,7 @@ export interface JobContext {
   pr_url: string | null;
   run_url: string;
   job_id?: number | null;
+  run_attempt?: number | null;
 }
 
 export interface LogEntry {
@@ -112,6 +116,7 @@ export interface StepLogsResponse {
 export interface RunStatusResponse {
   status: string;
   conclusion: string | null;
+  run_attempt: number;
 }
 
 export interface GitHubUser {

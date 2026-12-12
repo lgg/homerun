@@ -110,7 +110,17 @@ async fn test_cmd_status_unauthenticated() {
 async fn test_cmd_scan_empty_results() {
     let mock = MockDaemon::builder().build().await;
     let client = DaemonClient::new(mock.socket_path().clone());
-    cli::cmd_scan(&client, None, false).await.unwrap();
+    cli::cmd_scan(&client, Some("/tmp/empty".to_string()), false)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_cmd_scan_requires_a_source() {
+    let mock = MockDaemon::builder().build().await;
+    let client = DaemonClient::new(mock.socket_path().clone());
+    let error = cli::cmd_scan(&client, None, false).await.unwrap_err();
+    assert_eq!(error.to_string(), "Specify a local path or --remote");
 }
 
 #[tokio::test]

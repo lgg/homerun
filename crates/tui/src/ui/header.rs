@@ -30,7 +30,7 @@ pub fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     } else {
         vec![
             Span::styled("User: ", Style::default().fg(Color::Blue)),
-            Span::styled("Not logged in", Style::default().fg(Color::Red)),
+            Span::styled("Auth unknown", Style::default().fg(Color::Yellow)),
         ]
     };
 
@@ -183,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn test_renders_not_logged_in_when_auth_none() {
+    fn test_renders_unknown_when_auth_none() {
         let app = App::new();
         let backend = TestBackend::new(120, 10);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -195,8 +195,8 @@ mod tests {
         let buffer = terminal.backend().buffer().clone();
         let content = buffer_to_string(&buffer);
         assert!(
-            content.contains("Not logged in"),
-            "should show 'Not logged in' when auth_status is None"
+            content.contains("Auth unknown"),
+            "should distinguish unavailable authentication status from logout"
         );
     }
 

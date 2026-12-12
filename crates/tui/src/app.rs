@@ -185,15 +185,86 @@ impl App {
         self.selected_runner_index = self.selected_runner_index.saturating_sub(1);
     }
 
+    fn clear_runner_details(&mut self) {
+        self.selected_runner_steps = None;
+        self.selected_runner_history.clear();
+        self.runner_logs.clear();
+        self.show_runner_logs = false;
+    }
+
     pub fn select_next(&mut self) {
+        let previous = self.selected_display_index;
         if !self.display_items.is_empty() {
             self.selected_display_index =
                 (self.selected_display_index + 1).min(self.display_items.len() - 1);
         }
+        if previous != self.selected_display_index {
+            self.clear_runner_details();
+        }
     }
 
     pub fn select_prev(&mut self) {
+        let previous = self.selected_display_index;
         self.selected_display_index = self.selected_display_index.saturating_sub(1);
+        if previous != self.selected_display_index {
+            self.clear_runner_details();
+        }
+    }
+
+    /// Keep a selected runner/group stable across reorder, insertion and
+    /// deletion. Row indices refer to the old list until the new list is built.
+    pub fn replace_runners(&mut self, runners: Vec<RunnerInfo>) {
+        let old_runner = self.selected_runner().cloned();
+        let old_group = match self.selected_display_item() {
+            Some(DisplayItem::GroupRow { group_id, .. }) => Some(group_id.clone()),
+            _ => None,
+        };
+        self.runners = runners;
+        self.selected_runner_index = self
+            .selected_runner_index
+            .min(self.runners.len().saturating_sub(1));
+        self.rebuild_display_items();
+
+        let selected = self.display_items.iter().position(|item| match item {
+            DisplayItem::RunnerRow { runner_index, .. } => old_runner
+                .as_ref()
+                .is_some_and(|old| self.runners[*runner_index].config.id == old.config.id),
+            DisplayItem::GroupRow { group_id, .. } => old_group.as_ref() == Some(group_id),
+        });
+        if let Some(index) = selected {
+            self.selected_display_index = index;
+        } else {
+            // If the old row disappeared, prefer its surviving parent group.
+            if let Some(group) = old_runner
+                .as_ref()
+                .and_then(|runner| runner.config.group_id.as_ref())
+            {
+                if let Some(index) = self.display_items.iter().position(|item| {
+                    matches!(item, DisplayItem::GroupRow { group_id, .. } if group_id == group)
+                }) {
+                    self.selected_display_index = index;
+                }
+            }
+        }
+
+        let same_runner = old_runner
+            .as_ref()
+            .zip(self.selected_runner())
+            .is_some_and(|(old, current)| old.config.id == current.config.id);
+        let same_job =
+            old_runner
+                .as_ref()
+                .zip(self.selected_runner())
+                .is_some_and(|(old, current)| {
+                    old.state == current.state
+                        && old.current_job == current.current_job
+                        && old.job_started_at == current.job_started_at
+                });
+        if !same_runner {
+            self.clear_runner_details();
+        } else if !same_job {
+            self.selected_runner_steps = None;
+        }
     }
 
     pub fn selected_display_item(&self) -> Option<&DisplayItem> {
@@ -244,7 +315,7 @@ impl App {
         sorted_groups.sort_by(|a, b| {
             let name_a = &self.runners[a.1[0]].config.name;
             let name_b = &self.runners[b.1[0]].config.name;
-            name_a.cmp(name_b)
+            name_a.cmp(name_b).then_with(|| a.0.cmp(&b.0))
         });
 
         for (group_id, indices) in &sorted_groups {
@@ -294,10 +365,9 @@ impl App {
 
         self.display_items = items;
         // Clamp selection
-        if self.selected_display_index >= self.display_items.len() && !self.display_items.is_empty()
-        {
-            self.selected_display_index = self.display_items.len() - 1;
-        }
+        self.selected_display_index = self
+            .selected_display_index
+            .min(self.display_items.len().saturating_sub(1));
     }
 
     /// Returns context-sensitive key hints for the active tab.
@@ -871,6 +941,30 @@ mod tests {
         assert_eq!(app.selected_display_index, 1);
         app.handle_key(KeyCode::Char('k'), KeyModifiers::NONE);
         assert_eq!(app.selected_display_index, 0);
+    }
+
+    #[test]
+    fn refresh_preserves_selected_runner_identity_after_reordering() {
+        let mut app = App::new();
+        app.replace_runners(vec![
+            make_test_runner("first", "online"),
+            make_test_runner("selected", "busy"),
+        ]);
+        app.select_next();
+        assert_eq!(app.selected_runner().unwrap().config.id, "selected");
+        app.replace_runners(vec![
+            make_test_runner("selected", "busy"),
+            make_test_runner("first", "online"),
+        ]);
+        assert_eq!(app.selected_display_index, 0);
+        assert_eq!(app.selected_runner().unwrap().config.id, "selected");
+        app.replace_runners(vec![make_test_runner("first", "online")]);
+        assert!(app.selected_runner_history.is_empty());
+        assert!(app.selected_runner_steps.is_none());
+        assert_eq!(app.selected_runner().unwrap().config.id, "first");
+        app.replace_runners(Vec::new());
+        assert_eq!(app.selected_display_index, 0);
+        assert!(app.selected_runner().is_none());
     }
 
     #[test]

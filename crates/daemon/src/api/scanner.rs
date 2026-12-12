@@ -17,8 +17,8 @@ use uuid::Uuid;
 use crate::github::GitHubClient;
 use crate::scanner::persistence::{self, ScanResults};
 use crate::scanner::{
-    merge_results, scan_local, scan_local_with_progress, scan_remote, scan_remote_with_progress,
-    DiscoveredRepo, ScanOutcome, ScanProgressEvent,
+    merge_results, scan_local_with_progress, scan_remote_with_progress, DiscoveredRepo,
+    ScanOutcome, ScanProgressEvent,
 };
 use crate::server::AppState;
 
@@ -98,6 +98,13 @@ impl ScanState {
         }
     }
 
+    /// A shutdown aborted after cancelling scans must reopen admission.
+    /// Keep cancelled/committing reservations until their original tasks exit;
+    /// otherwise an older task could remove a replacement with the same ID.
+    pub(crate) async fn reopen_after_aborted_shutdown(&self) {
+        self.active_scans.lock().await.closed = false;
+    }
+
     pub async fn wait_for_commits(&self) {
         // cancel_all closes admission before this barrier is used. Any commit
         // admitted earlier keeps the persistence guard until the atomic write
@@ -140,6 +147,46 @@ pub struct RemoteScanRequest {
     pub labels: Option<Vec<String>>,
 }
 
+async fn legacy_scan<F, Fut>(
+    registry: ScanState,
+    kind: &'static str,
+    scan: F,
+) -> Result<Json<Vec<DiscoveredRepo>>, (StatusCode, String)>
+where
+    F: FnOnce(String, CancellationToken) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = anyhow::Result<ScanOutcome>> + Send + 'static,
+{
+    let id = Uuid::new_v4().to_string();
+    let cancel = CancellationToken::new();
+    registry.register(id.clone(), kind, cancel.clone()).await?;
+    let (mut tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let work = scan(id.clone(), cancel.clone());
+        let result = tokio::select! {
+            result = work => match result {
+                Ok(outcome) if outcome.cancelled || cancel.is_cancelled() => {
+                    Err((StatusCode::SERVICE_UNAVAILABLE, "Scan cancelled".to_string()))
+                }
+                Ok(outcome) if outcome.checked != outcome.total || !outcome.failed_repos.is_empty() => {
+                    Err((StatusCode::INTERNAL_SERVER_ERROR, "Scan incomplete".to_string()))
+                }
+                Ok(outcome) => Ok(Json(outcome.results)),
+                Err(error) => Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string())),
+            },
+            _ = cancel.cancelled() => Err((StatusCode::SERVICE_UNAVAILABLE, "Scan cancelled".to_string())),
+            _ = tx.closed() => {
+                cancel.cancel();
+                registry.remove(&id).await;
+                return;
+            }
+        };
+        registry.remove(&id).await;
+        let _ = tx.send(result);
+    });
+    rx.await
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+}
+
 pub async fn scan_local_handler(
     State(state): State<AppState>,
     Json(body): Json<LocalScanRequest>,
@@ -148,10 +195,10 @@ pub async fn scan_local_handler(
         Some(l) if !l.is_empty() => l,
         _ => state.config.read().await.preferences.scan_labels.clone(),
     };
-    let repos = scan_local(&body.path, &labels)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(repos))
+    legacy_scan(state.scan_state, "local", move |id, cancel| async move {
+        scan_local_with_progress(&body.path, &labels, &id, cancel, |_| async { Ok(()) }).await
+    })
+    .await
 }
 
 pub async fn scan_remote_handler(
@@ -164,10 +211,10 @@ pub async fn scan_remote_handler(
         Some(l) => l,
         None => state.config.read().await.preferences.scan_labels.clone(),
     };
-    let repos = scan_remote(&client, &labels)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(repos))
+    legacy_scan(state.scan_state, "remote", move |id, cancel| async move {
+        scan_remote_with_progress(&client, &labels, &id, cancel, |_| async { Ok(()) }).await
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -442,6 +489,7 @@ mod tests {
     use crate::server::{create_router, AppState};
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use tokio_util::sync::CancellationToken;
     use tower::ServiceExt;
 
     #[tokio::test]
@@ -500,6 +548,72 @@ mod tests {
             )
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn aborted_shutdown_reopens_scan_admission_without_reusing_active_ids() {
+        let state = ScanState::new();
+        let token = tokio_util::sync::CancellationToken::new();
+        state
+            .register("old".into(), "local", token.clone())
+            .await
+            .unwrap();
+        state.cancel_all().await;
+        state.wait_for_commits().await;
+        state.reopen_after_aborted_shutdown().await;
+        assert!(token.is_cancelled());
+        assert!(!state.begin_commit("old").await);
+        assert!(state
+            .register(
+                "old".into(),
+                "remote",
+                tokio_util::sync::CancellationToken::new()
+            )
+            .await
+            .is_err());
+        assert!(state
+            .register(
+                "other".into(),
+                "local",
+                tokio_util::sync::CancellationToken::new()
+            )
+            .await
+            .is_err());
+        state.remove("old").await;
+        state
+            .register(
+                "new".into(),
+                "local",
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(state.begin_commit("new").await);
+    }
+
+    #[tokio::test]
+    async fn legacy_scan_shares_admission_and_shutdown_cancellation() {
+        let registry = ScanState::new();
+        let other = registry.clone();
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(super::legacy_scan(
+            registry.clone(),
+            "local",
+            move |_, _| async move {
+                entered.send(()).unwrap();
+                std::future::pending::<anyhow::Result<ScanOutcome>>().await
+            },
+        ));
+        ready.await.unwrap();
+        let rejected = other
+            .register("stream".to_string(), "local", CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(rejected.0, StatusCode::CONFLICT);
+        registry.cancel_all().await;
+        let result = task.await.unwrap().unwrap_err();
+        assert_eq!(result.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(registry.active_scans.lock().await.active.is_empty());
     }
 
     #[tokio::test]

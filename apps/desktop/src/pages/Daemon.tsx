@@ -54,10 +54,11 @@ function cpuColor(percent: number): string {
 }
 
 export function Daemon() {
-  const { daemonStarting, handleStartDaemon } = useOutletContext<RunnersContextType>();
+  const { daemonStarting, daemonConnected, handleStartDaemon } =
+    useOutletContext<RunnersContextType>();
   const { logs, level, setLevel, search, setSearch, follow, setFollow, loading, error } =
     useDaemonLogs();
-  const { metrics } = useMetrics();
+  const { metrics, error: metricsError, sampledAt } = useMetrics();
   const logContainerRef = useRef<HTMLDivElement>(null);
   const [childrenExpanded, setChildrenExpanded] = useState(true);
   const [actionLoading, setActionLoading] = useState<string | null>(null);
@@ -90,7 +91,7 @@ export function Daemon() {
     }
   };
 
-  const daemon = metrics?.daemon;
+  const daemon = metricsError ? undefined : metrics?.daemon;
 
   useEffect(() => {
     return () => {
@@ -112,26 +113,34 @@ export function Daemon() {
 
       {error && !error.includes("connect") && <div className="error-banner">{error}</div>}
 
+      {metricsError && (
+        <p role="status">
+          Metrics unavailable
+          {sampledAt ? ` (last sample ${new Date(sampledAt).toLocaleTimeString()})` : ""}:{" "}
+          {metricsError}
+        </p>
+      )}
+
       {/* Daemon controls */}
       <div style={{ display: "flex", gap: "8px", marginBottom: "16px" }}>
         <button
           className="btn btn-primary"
           onClick={handleStartDaemon}
-          disabled={actionLoading !== null || daemonStarting || !!metrics?.daemon}
+          disabled={actionLoading !== null || daemonStarting || daemonConnected === true}
         >
           {daemonStarting ? "Starting..." : "Start"}
         </button>
         <button
           className="btn btn-secondary"
           onClick={() => handleDaemonAction("stop")}
-          disabled={actionLoading !== null || !metrics?.daemon}
+          disabled={actionLoading !== null || daemonConnected !== true}
         >
           {actionLoading === "stop" ? "Stopping..." : "Stop"}
         </button>
         <button
           className="btn btn-secondary"
           onClick={() => handleDaemonAction("restart")}
-          disabled={actionLoading !== null || !metrics?.daemon}
+          disabled={actionLoading !== null || daemonConnected !== true}
         >
           {actionLoading === "restart" ? "Restarting..." : "Restart"}
         </button>
@@ -166,7 +175,9 @@ export function Daemon() {
             {daemon ? (
               <span style={{ color: "var(--accent-green)" }}>Running</span>
             ) : (
-              <span style={{ color: "var(--text-secondary)" }}>--</span>
+              <span style={{ color: "var(--text-secondary)" }}>
+                {daemonConnected === true ? "Connected; metrics unavailable" : "Unavailable"}
+              </span>
             )}
             {daemon && (
               <span
@@ -214,7 +225,7 @@ export function Daemon() {
           <div style={{ fontSize: 20, fontWeight: 600, marginBottom: 6 }}>
             {daemon ? formatBytes(daemon.memory_bytes) : "--"}
           </div>
-          {daemon && metrics?.system && (
+          {daemon && metrics?.system && metrics.system.memory_total_bytes > 0 && (
             <div className="glow-bar-track">
               <div
                 className="glow-bar-fill"

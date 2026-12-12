@@ -60,16 +60,17 @@ You don't need to install the runner itself, `git`, or anything runner-specific 
 
 Fields on a container runner's config (`container` object in the API; only `image` is currently exposed in the desktop wizard):
 
-| Field       | Type                    | Required | Notes                                                                                                  |
-| ----------- | ----------------------- | -------- | ------------------------------------------------------------------------------------------------------ |
-| `image`     | string                  | yes      | Any pullable registry ref, or a locally built/tagged image name.                                       |
-| `extra_env` | array of `[key, value]` | no       | Extra environment variables injected into the container. API-only for now — not yet in the desktop UI. |
+| Field        | Type                        | Required | Notes                                                                     |
+| ------------ | --------------------------- | -------- | ------------------------------------------------------------------------- |
+| `image`      | string                      | yes      | Any pullable registry ref, or a locally built/tagged image name.          |
+| `extra_env`  | array of `[key, value]`     | no       | Nonsecret environment variables only. API-only.                           |
+| `secret_env` | array of `[key, reference]` | no       | References to native credentials, resolved before registration. API-only. |
 
 Not yet configurable (planned, see [roadmap](../README.md#roadmap)): per-runner CPU/memory limits, ephemeral (per-job) lifecycle.
 
 ## How it works
 
-A container runner uses the same registration/lifecycle flow as a native runner — the daemon still gets a registration token from GitHub, still runs `config.sh` then `run.sh`, and still streams logs and job events the same way. The only thing that changes is _where_ those scripts execute.
+A container runner obtains a registration token and runs `config.sh` in a bounded, short-lived helper container. After successful configuration and helper removal, HomeRun starts the long-lived container without the registration token and waits for the runner's listening message. Docker engine administrators can inspect the helper while it exists. `extra_env` is currently ordinary configuration, not a secret store: do not place secrets there. `HOMERUN_*` and `RUNNER_ALLOW_RUNASROOT` names are reserved.
 
 The runner binary itself is **never baked into the image**. HomeRun downloads the Linux build of the [official runner](https://github.com/actions/runner) once (cached alongside the native runner cache), copies it into the runner's own work directory, and bind-mounts that directory into the container at `/workspace`. This means:
 
@@ -117,7 +118,7 @@ Check the runner's error message / logs in the runner detail view — it include
 <details>
 <summary><strong>Image pull fails for a private registry</strong></summary>
 
-HomeRun pulls images using the Docker daemon's own credential store — log in with `docker login <registry>` on the host first (Docker Desktop's usual auth flow), the same as you would for any other `docker run` against that registry.
+HomeRun does not read Docker CLI credential helpers or forward registry credentials. For private images, use `docker login <registry>` and `docker pull <image>` on the same Docker engine that HomeRun connects to. HomeRun reuses a locally present image; its automatic pull is unauthenticated. Do not put registry passwords into the runner image name or environment configuration.
 
 </details>
 
@@ -198,3 +199,15 @@ enter a **Custom** image). The runner registers with the `rust` label, and
 To run HomeRun's own CI you keep at least one **`rust`** runner and one base
 **`docker`** runner online — see `.github/workflows/ci.yml` for how jobs are
 routed.
+
+### Publishing first-party images
+
+The release workflow stages both architectures under run-specific candidate tags, builds Rust against the exact base index digest, and smoke-tests both images before moving release aliases. Only a canonical release tag on master history may create versioned aliases; only the newest such tag may move `ubuntu-24.04` and `rust`. Manual master dispatch publishes candidate tags only; arbitrary branches cannot publish registry candidates. Before promotion, checksum-pinned Trivy scans both immutable images on both architectures and blocks HIGH/CRITICAL findings (including unfixed findings) or scan failures. Existing versioned aliases are never overwritten; legacy Rust images without a verifiable base-digest label require manual inspection instead of automatic retagging. OCI tag updates are not atomic; the workflow attempts to restore previous floating aliases on failure and reports failure if recovery is needed. A first publication or forced cancellation can require a retry for the convenience aliases. For a consistent pair, resolve the authoritative `paired` tag **once** to its immutable Rust index digest. The Rust image label `org.opencontainers.image.base.digest` identifies the corresponding immutable base index; both platform variants are checked against this digest before the pointer moves. Pull both by digest, never independently resolve the two floating convenience aliases. The pointer is advanced only for the newest trusted release after both immutable version aliases, architecture smoke tests and advisory scans succeed. If the pointer does not yet exist (older releases), use explicitly verified versioned digests instead. A successful pointer move commits the pair even if the subsequent convenience alias update fails; this contract does not promise atomic updates to `ubuntu-24.04` and `rust`. An unavailable digest is an error, not a reason to fall back to an unrelated floating tag.
+
+### Container credentials
+
+Use `PUT /system/container-secrets/{name}` on the existing user-scoped daemon IPC with a JSON body containing `value` to provision a native credential, and `DELETE` to remove it. There is no GET/list operation for values. Send the body through a secure local client, not command-line arguments, logs, or shell history. Names contain only ASCII letters, digits, dot, underscore or hyphen (1–128 characters); values are single-line, nonempty, and at most 2048 UTF-8 bytes. Configure `secret_env: [["API_TOKEN", "my-build-token"]]` in the runner, using the reference name rather than the credential. Restart the runner after rotating the credential. Existing plaintext `extra_env` values are not automatically migrated: move secret-bearing entries to the native store, remove the original values and any plaintext backups, and rotate exposed credentials. Obvious sensitive variable names are rejected at creation/start and redacted in runner responses. Other `extra_env` values remain public configuration; the application cannot infer all secrets from names. Docker administrators and jobs running inside the configured container can still inspect its runtime environment; use only trusted jobs and scoped credentials.
+
+### Legacy plaintext environment migration
+
+At daemon startup, recognizable credential names in old `extra_env` configurations are moved to per-runner native credential references. HomeRun reads each saved credential back before replacing the JSON configuration atomically. A locked store or conflicting stored value leaves that runner's original configuration intact and prevents it from starting with plaintext secrets. Unlock the store and restart the daemon to retry. References are stable across retries; an existing different value is never overwritten by migration. Rotate previously exposed secrets using the local secret API; migration cannot erase copies in backups, old logs, filesystem snapshots or existing Docker container metadata. Arbitrarily named secrets cannot be identified automatically; move them explicitly to `secret_env`.

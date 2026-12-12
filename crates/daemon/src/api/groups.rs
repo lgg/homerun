@@ -350,7 +350,7 @@ pub async fn scale_group(
         ));
     }
 
-    let _scale_guard = state.runner_manager.group_scale_lock.lock().await;
+    let _group_guard = state.runner_manager.lock_group(&group_id).await;
     let existing = state.runner_manager.list_by_group(&group_id).await;
     if existing.is_empty() {
         return Err((
@@ -427,6 +427,7 @@ pub async fn delete_group(
     State(state): State<AppState>,
     Path(group_id): Path<String>,
 ) -> Result<Json<GroupActionResponse>, (StatusCode, String)> {
+    let _group_guard = state.runner_manager.lock_group(&group_id).await;
     let runners = state.runner_manager.list_by_group(&group_id).await;
     if runners.is_empty() {
         return Err((
@@ -461,13 +462,9 @@ pub async fn delete_group(
         let runner_id = id.clone();
         let token = token.clone();
         deletions.push(async move {
-            let result = if let Some(ref token) = token {
-                manager.full_delete(&runner_id, token).await
-            } else {
-                // Local deletion is allowed only for runners that were never
-                // configured; configured runners return a per-runner auth error.
-                manager.delete(&runner_id).await
-            };
+            let result = manager
+                .delete_with_group_reserved(&runner_id, token.as_deref())
+                .await;
             (runner_id, result)
         });
     }
@@ -761,6 +758,7 @@ mod tests {
             let container = (mode == RunnerMode::Container).then(|| ContainerConfig {
                 image: "ubuntu:24.04".to_string(),
                 extra_env: vec![("TEST_MODE".to_string(), "yes".to_string())],
+                secret_env: vec![],
             });
             for number in 1..=5 {
                 state
