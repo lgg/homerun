@@ -8,13 +8,42 @@ use tauri::menu::{AboutMetadata, MenuBuilder, MenuItem, SubmenuBuilder};
 use tauri::{Emitter, Manager};
 use tokio::sync::Mutex;
 
+struct PackageSmoke(Option<std::path::PathBuf>);
+
+#[tauri::command]
+fn package_smoke_ready(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, PackageSmoke>,
+) -> Result<(), String> {
+    let Some(marker) = &state.0 else { return Ok(()); };
+    if window.label() != "main" { return Err("Unexpected smoke window".into()); }
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(marker)
+        .map_err(|error| error.to_string())?;
+    file.write_all(env!("CARGO_PKG_VERSION").as_bytes()).map_err(|error| error.to_string())?;
+    file.sync_all().map_err(|error| error.to_string())?;
+    window.app_handle().exit(0);
+    Ok(())
+}
+
 pub struct AppState {
     pub client: Mutex<DaemonClient>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let client = match DaemonClient::default_socket() {
+    let args: Vec<_> = std::env::args_os().collect();
+    let smoke_marker = if args.get(1).is_some_and(|arg| arg == "--package-smoke") {
+        if args.len() != 3 { eprintln!("Expected --package-smoke MARKER"); std::process::exit(2); }
+        Some(std::path::PathBuf::from(&args[2]))
+    } else { None };
+    let smoke = smoke_marker.is_some();
+    let client = match if smoke {
+        #[cfg(unix)]
+        { Ok(DaemonClient::new(std::env::temp_dir().join(format!("hr-{}.sock", uuid::Uuid::new_v4())))) }
+        #[cfg(windows)]
+        { Ok(DaemonClient::new_pipe(format!(r"\\.\pipe\homerun-package-smoke-{}", uuid::Uuid::new_v4()))) }
+    } else { DaemonClient::default_socket() } {
         Ok(client) => client,
         Err(error) => {
             eprintln!("Failed to resolve HomeRun daemon connection: {error}");
@@ -29,6 +58,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_positioner::init())
+        .manage(PackageSmoke(smoke_marker))
         .manage(AppState {
             client: Mutex::new(client),
         })
@@ -135,6 +165,10 @@ pub fn run() {
                 }
             });
 
+            // The real packaged webview and React layout still initialize,
+            // but smoke mode cannot spawn or contact a user's daemon.
+            if smoke { return Ok(()); }
+
             // -- Spawn daemon sidecar if not running --
             let handle = app.handle().clone();
             let client = sidecar_client.clone_connection();
@@ -189,6 +223,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            package_smoke_ready,
             commands::health_check,
             commands::daemon_available,
             commands::start_daemon,

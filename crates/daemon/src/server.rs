@@ -321,6 +321,66 @@ async fn prepare_unix_socket(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// Packaged-runtime acceptance check. The directory must be new and the
+/// endpoint is isolated from the real daemon, credential store and services.
+pub async fn package_smoke(directory: std::path::PathBuf) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    std::fs::create_dir(&directory)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let config = Config::with_base_dir(directory);
+    config.ensure_dirs()?;
+    let _instance = acquire_instance_lock(&config)?;
+    config.save(&config.config_path())?;
+    anyhow::ensure!(Config::load(&config.config_path())? == config, "Packaged configuration roundtrip failed");
+    let state = AppState::new(config.clone(), DaemonLogState::new(&config.log_dir()));
+    state.runner_manager.load_from_disk().await?;
+    anyhow::ensure!(state.runner_manager.list().await.is_empty(), "Isolated smoke runner state is not empty");
+    let router = Router::new().route("/health", get(health));
+    #[cfg(unix)]
+    let (listener, socket) = {
+        let path = config.socket_path();
+        let listener = UnixListener::bind(&path)?;
+        (listener, path)
+    };
+    #[cfg(windows)]
+    let (listener, pipe) = {
+        let name = format!("{}-package-smoke-{}", config.pipe_name()?, uuid::Uuid::new_v4());
+        (crate::platform::ipc::named_pipe::NamedPipeListener::bind(&name)?, name)
+    };
+    let stop = tokio_util::sync::CancellationToken::new();
+    let stop_server = stop.clone();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router).with_graceful_shutdown(stop_server.cancelled_owned()).await
+    });
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        #[cfg(unix)]
+        let mut connection = tokio::net::UnixStream::connect(&socket).await?;
+        #[cfg(windows)]
+        let mut connection = tokio::net::windows::named_pipe::ClientOptions::new().open(&pipe)?;
+        connection.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await?;
+        let mut bytes = Vec::new();
+        (&mut connection).take(16 * 1024).read_to_end(&mut bytes).await?;
+        let response = String::from_utf8(bytes)?;
+        let (header, body) = response.split_once("\r\n\r\n").ok_or_else(|| anyhow::anyhow!("Invalid IPC response"))?;
+        anyhow::ensure!(header.starts_with("HTTP/1.1 200 "), "Packaged health request failed");
+        let body: serde_json::Value = serde_json::from_str(body)?;
+        anyhow::ensure!(body["status"] == "ok" && body["version"] == env!("CARGO_PKG_VERSION") && body["pid"] == std::process::id(), "Packaged health identity mismatch");
+        Ok::<_, anyhow::Error>(())
+    }).await;
+    stop.cancel();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
+    #[cfg(unix)]
+    std::fs::remove_file(socket)?;
+    result.map_err(|_| anyhow::anyhow!("Packaged smoke server did not stop"))???;
+    outcome.map_err(|_| anyhow::anyhow!("Packaged IPC health check timed out"))??;
+    println!("HomeRun package smoke passed: {}", env!("CARGO_PKG_VERSION"));
+    Ok(())
+}
+
 pub async fn serve(
     config: Config,
     daemon_logs: DaemonLogState,

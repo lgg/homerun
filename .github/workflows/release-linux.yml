@@ -55,7 +55,7 @@ jobs:
           cp target/release/homerun target/release/homerund cli-dist/
           tar --owner=0 --group=0 --numeric-owner -czf "ci-output/homerun-$GITHUB_REF_NAME-x86_64-unknown-linux-gnu.tar.gz" -C cli-dist .
       - name: Install Linux credential runtime prerequisite
-        run: sudo apt-get update && sudo apt-get install -y libsecret-tools
+        run: sudo apt-get update && sudo apt-get install -y libsecret-tools xvfb xauth
       - name: Build Tauri app (AppImage + DEB)
         working-directory: apps/desktop
         run: npx --no-install tauri build --bundles appimage,deb

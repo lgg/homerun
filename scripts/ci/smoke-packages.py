@@ -1,5 +1,6 @@
 """Smoke-check the actual desktop and CLI artifacts without accessing user data."""
 import shutil
+import os
 import plistlib
 import re
 import subprocess
@@ -63,11 +64,28 @@ def extract_cli_tar(archive, dest):
         source.extractall(dest, filter="data")
 
 
-def check_tree(root, expected, windows=False):
+def check_daemon_startup(binary, expected, temp):
+    directory = temp / ("daemon-" + str(len(list(temp.iterdir()))))
+    result = run(binary.resolve(), "--package-smoke", directory, timeout=30)
+    if f"HomeRun package smoke passed: {expected}" not in result.splitlines():
+        raise RuntimeError("Packaged daemon did not confirm isolated native IPC startup")
+
+
+def check_gui(executable, expected, temp, prefix=(), env=None):
+    marker = temp / ("gui-" + str(len(list(temp.iterdir()))) + ".ready")
+    command = [*map(str, prefix), str(executable.resolve()), "--package-smoke", str(marker)]
+    subprocess.run(command, timeout=90, check=True, env=env)
+    if not marker.is_file() or marker.read_text(encoding="utf-8") != expected:
+        raise RuntimeError("Packaged GUI did not confirm React/WebView startup")
+
+
+def check_tree(root, expected, windows=False, temp=None):
     extension = ".exe" if windows else ""
     daemon = one(root.rglob("homerund" + extension), "packaged daemon")
     check_version(daemon, expected)
     check_resources(root)
+    if temp is not None:
+        check_daemon_startup(daemon, expected, temp)
 
 
 def windows(expected, temp):
@@ -81,7 +99,8 @@ def windows(expected, temp):
     extract_zip(one(ROOT.glob("HomeRun_*_x64-portable.zip"), "portable ZIP"), portable)
     if not (portable / "HomeRun.exe").is_file() or not (portable / "HomeRun.exe").stat().st_size:
         raise RuntimeError("Missing portable desktop executable")
-    check_tree(portable, expected, windows=True)
+    check_tree(portable, expected, windows=True, temp=temp)
+    check_gui(portable / "HomeRun.exe", expected, temp)
     bundle = ROOT / "apps/desktop/src-tauri/target/release/bundle"
     msi = one((bundle / "msi").glob("*.msi"), "MSI")
     nsis = one((bundle / "nsis").glob("*.exe"), "NSIS installer")
@@ -94,11 +113,11 @@ def windows(expected, temp):
     )
     if result.returncode != 0:
         raise RuntimeError(f"MSI administrative extraction failed: {result.returncode}")
-    check_tree(admin, expected, windows=True)
+    check_tree(admin, expected, windows=True, temp=temp)
     # NSIS archive extraction is a content check, not an installed-runtime test.
     nsis_dir = temp / "nsis"
     run("7z", "x", "-y", f"-o{nsis_dir}", nsis, timeout=120)
-    check_tree(nsis_dir, expected, windows=True)
+    check_tree(nsis_dir, expected, windows=True, temp=temp)
     # Check that a WebView2 runtime is available on this runner.
     run("powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
         "$clients = @('HKLM:\\SOFTWARE\\Microsoft\\EdgeUpdate\\Clients',"
@@ -122,14 +141,17 @@ def linux(expected, temp):
         raise RuntimeError("DEB must declare the secret-tool prerequisite")
     deb_dir = temp / "deb"
     run("dpkg-deb", "-x", deb, deb_dir)
-    check_tree(deb_dir, expected)
+    check_tree(deb_dir, expected, temp=temp)
+    desktop = one((deb_dir / "usr/bin").glob("homerun-app"), "DEB desktop executable")
+    check_gui(desktop, expected, temp, prefix=("xvfb-run", "-a"))
     if shutil.which("secret-tool") is None:
         raise RuntimeError("Linux credential runtime prerequisite is missing")
     appimage = one(output.glob("*.AppImage"), "AppImage")
     image_dir = temp / "appimage"
     image_dir.mkdir()
     run(appimage.resolve(), "--appimage-extract", cwd=image_dir, timeout=120)
-    check_tree(image_dir / "squashfs-root", expected)
+    check_tree(image_dir / "squashfs-root", expected, temp=temp)
+    check_gui(appimage, expected, temp, prefix=("xvfb-run", "-a"), env={**os.environ, "APPIMAGE_EXTRACT_AND_RUN": "1"})
 
 
 def macos(expected, temp, target):
@@ -156,7 +178,8 @@ def macos(expected, temp, target):
             raise RuntimeError("Missing DMG application executable")
         arch = "arm64" if target.startswith("aarch64") else "x86_64"
         run("lipo", "-verify_arch", arch, executable)
-        check_tree(app, expected)
+        check_tree(app, expected, temp=temp)
+        check_gui(executable, expected, temp)
     finally:
         run("hdiutil", "detach", mount, timeout=60)
 
@@ -167,7 +190,7 @@ def main():
     expected = sys.argv[1].removeprefix("v")
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", expected):
         raise RuntimeError("Invalid expected release version")
-    with tempfile.TemporaryDirectory(prefix="homerun-package-smoke-") as directory:
+    with tempfile.TemporaryDirectory(prefix="hr-smoke-", dir="/tmp" if sys.platform == "darwin" else None) as directory:
         temp = Path(directory)
         if sys.platform == "win32":
             windows(expected, temp)

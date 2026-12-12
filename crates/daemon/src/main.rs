@@ -12,6 +12,9 @@ use tracing_subscriber::EnvFilter;
     version
 )]
 struct Cli {
+    /// Exercise isolated daemon state and native IPC without touching user data.
+    #[arg(long, value_name = "NEW_DIRECTORY")]
+    package_smoke: Option<std::path::PathBuf>,
     /// Remove the LaunchAgent from an external process, without running a daemon.
     #[cfg(target_os = "macos")]
     #[arg(long)]
@@ -25,6 +28,10 @@ async fn main() -> Result<()> {
     #[cfg(target_os = "macos")]
     if _cli.uninstall_service {
         return homerund::platform::service::uninstall_daemon_service();
+    }
+
+    if let Some(directory) = _cli.package_smoke {
+        return homerund::server::package_smoke(directory).await;
     }
 
     let mut config = homerund::config::Config::try_default()?;

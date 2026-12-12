@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 import { Outlet, useNavigate } from "react-router";
 import { listen } from "@tauri-apps/api/event";
+import { invoke } from "@tauri-apps/api/core";
 import { Sidebar } from "./Sidebar";
 import { api } from "../api/commands";
 import { useRunners } from "../hooks/useRunners";
@@ -12,6 +13,13 @@ const SIDEBAR_COLLAPSE_WIDTH = 900;
 
 export function Layout() {
   const navigate = useNavigate();
+  useEffect(() => {
+    // The native command is a no-op unless an explicit package smoke marker
+    // was requested. A committed layout proves the packaged JS actually ran.
+    if ("__TAURI_INTERNALS__" in window) {
+      void invoke("package_smoke_ready").catch((error) => console.error("Package readiness:", error));
+    }
+  }, []);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
     () => window.innerWidth < SIDEBAR_COLLAPSE_WIDTH,
   );
