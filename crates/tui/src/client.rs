@@ -907,6 +907,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("daemon.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let mut connections = Vec::new();
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                connections.push(stream);
+            }
+        });
         let client = DaemonClient::new(path.clone());
         assert!(!client.may_start_daemon().await);
         assert!(
@@ -916,8 +923,18 @@ mod tests {
         );
         assert!(!client.may_start_daemon().await);
         assert!(path.exists());
-        drop(listener);
-        assert!(client.may_start_daemon().await);
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        // Closing the listener and accepted peers can be observed
+        // asynchronously by the kernel. Require confirmed refusal without
+        // turning a transient connection error into permission to spawn.
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !client.may_start_daemon().await {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("closed listener must eventually permit a daemon start");
         assert!(path.exists(), "client must not unlink stale socket");
     }
 
