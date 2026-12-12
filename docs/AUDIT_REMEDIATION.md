@@ -1,6 +1,6 @@
 # Audit remediation tracker — #50–#56
 
-Status: **in progress; do not merge or publish yet**. 20 implemented/unverified, 32 partial, 0 open; 0 verified complete.
+Status: **in progress; do not merge or publish yet**. 21 implemented/unverified, 31 partial, 0 open; 0 verified complete.
 
 Base: `8289bd9294b67b77b6df95ac1b7cb36ae977b275`.
 Working branch: `audit/fix-50-56`.
@@ -47,7 +47,7 @@ All 52 original acceptance items remain open in their Issues. This tracker recor
 ## [Issue #54](https://github.com/lgg/homerun/issues/54)
 
 - [ ] **54.1 — High — Docker runner reports Online before registration/readiness** — Partial. Docker registration runs in a bounded helper; successful removal precedes token-free runtime start. Wait for listening readiness, remove failed startup; native readiness and Docker integration tests remain.
-- [ ] **54.2 — High — recovery can lose an immediate subsequent exit** — Partial. Recovery ownership handoff and intent/state recheck after reservation. Added ownership regression; deterministic immediate exit and explicit stop interleavings still needed.
+- [ ] **54.2 — High — recovery can lose an immediate subsequent exit** — Implemented, unverified. Atomic recovery ownership handoff and intent/state recheck after reservation; no-auth recovery state writes now also require the lifecycle reservation. Regressions cover exit before and after ownership release, duplicate scheduling and stop racing retry admission.
 - [ ] **54.3 — High — native process termination can leave non-runner descendants alive** — Partial. Linux monitor now preserves the unreaped child as a group-ID anchor, checks actual session/group membership, and escalates after root exit before reporting termination; isolated early-root-exit and TERM-resistant descendant regression added. Session-escaping descendants, macOS, Windows Job Objects, reattached runners and bounded configuration scripts still require owned-tree handling and native validation.
 - [ ] **54.4 — High — native configuration/removal scripts lack bounded lifecycle** — Partial. Native configuration/removal scripts use deadlines, bounded output and explicit cleanup uncertainty; Docker helper bounded. Add owned process-tree tracking and Windows descendant tests.
 - [ ] **54.5 — Medium — one native restore error aborts the entire daemon startup** — Partial. Native restore reports per-runner errors and continues. Need mixed-result restore and ownership/termination tests.

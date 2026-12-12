@@ -2954,6 +2954,19 @@ impl RunnerManager {
         true
     }
 
+    async fn reserve_recovery_start(&self, runner_id: &str) -> Result<bool> {
+        self.begin_start_operation(runner_id).await?;
+        if !self.is_desired_running(runner_id).await
+            || !self.get(runner_id).await.is_some_and(|runner| {
+                matches!(runner.state, RunnerState::Offline | RunnerState::Error)
+            })
+        {
+            self.finish_start_operation(runner_id).await;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     /// Keep retrying a runner that the user expects to be online. Retries are
     /// de-duplicated and back off to one attempt per minute. Explicit Stop or
     /// Delete clears `desired_running`, which cancels the loop.
@@ -2992,6 +3005,17 @@ impl RunnerManager {
                     | RunnerState::Creating | RunnerState::Deleting => continue,
                 }
 
+                // Reserve before *any* recovery write, including the no-token
+                // path: a concurrent Stop must not be overwritten with Error.
+                match manager.reserve_recovery_start(&runner_id).await {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => {
+                        tracing::debug!(runner = %runner_id, %error, "Recovery deferred by another lifecycle operation");
+                        continue;
+                    }
+                }
+
                 let Some(token) = manager.current_auth_token().await else {
                     {
                         let mut runners = manager.runners.write().await;
@@ -3008,28 +3032,10 @@ impl RunnerManager {
                     if let Err(error) = manager.save_to_disk().await {
                         tracing::error!(%error, "Runner state persistence failed");
                     }
-                    attempt += 1;
+                    manager.finish_start_operation(&runner_id).await;
+                    attempt = attempt.saturating_add(1);
                     continue;
                 };
-
-                if let Err(error) = manager.begin_start_operation(&runner_id).await {
-                    tracing::debug!(
-                        runner = %runner_id,
-                        error = %error,
-                        "Recovery deferred by another lifecycle operation"
-                    );
-                    continue;
-                }
-
-                // The user may have stopped this runner while recovery waited for admission.
-                if !manager.is_desired_running(&runner_id).await
-                    || !manager.get(&runner_id).await.is_some_and(|runner| {
-                        matches!(runner.state, RunnerState::Offline | RunnerState::Error)
-                    })
-                {
-                    manager.finish_start_operation(&runner_id).await;
-                    continue;
-                }
 
                 match manager.start_existing_reserved(&runner_id, &token).await {
                     Ok(()) => {
@@ -3481,6 +3487,47 @@ mod tests {
         assert_eq!(entry.line, "hello");
         assert_eq!(entry.runner_id, "test");
         assert_eq!(entry.stream, "stdout");
+    }
+
+    #[tokio::test]
+    async fn recovery_reservation_cannot_undo_explicit_stop() {
+        let manager = create_test_manager();
+        let runner = manager.create("owner/repo", None, None, None, None, None).await.unwrap();
+        let id = runner.config.id;
+        manager.set_desired_running(&id, true).await.unwrap();
+        manager.runners.write().await.get_mut(&id).unwrap().state = RunnerState::Offline;
+
+        // Stop is admitted after the retry has observed the runner as offline.
+        manager.begin_stop_operation(&id).await.unwrap();
+        assert!(manager.reserve_recovery_start(&id).await.is_err());
+        manager.set_desired_running(&id, false).await.unwrap();
+        manager.finish_stop_operation(&id).await;
+        assert!(!manager.reserve_recovery_start(&id).await.unwrap());
+        assert!(!manager.lifecycle_operations.lock().await.starting.contains(&id));
+        assert_eq!(manager.get(&id).await.unwrap().state, RunnerState::Offline);
+    }
+
+    #[tokio::test]
+    async fn recovery_handoff_preserves_exit_after_owner_release() {
+        let manager = create_test_manager();
+        let runner = manager.create("owner/repo", None, None, None, None, None).await.unwrap();
+        let id = runner.config.id;
+        manager.set_desired_running(&id, true).await.unwrap();
+        manager.recovering.lock().await.insert(id.clone());
+        manager.runners.write().await.get_mut(&id).unwrap().state = RunnerState::Online;
+        assert!(manager.finish_recovery_if_inactive(&id).await);
+        manager.runners.write().await.get_mut(&id).unwrap().state = RunnerState::Offline;
+        manager.schedule_recovery(id.clone());
+        manager.schedule_recovery(id.clone());
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if manager.recovering.lock().await.contains(&id) { break; }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert_eq!(manager.recovering.lock().await.len(), 1);
+        manager.set_desired_running(&id, false).await.unwrap();
+        assert!(manager.finish_recovery_if_inactive(&id).await);
     }
 
     #[tokio::test]
