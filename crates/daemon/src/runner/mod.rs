@@ -1198,6 +1198,10 @@ impl RunnerManager {
         group_id: Option<String>,
         container: Option<types::ContainerConfig>,
     ) -> Result<RunnerInfo> {
+        let _group = match group_id.as_deref() {
+            Some(id) => Some(self.lock_group(id).await),
+            None => None,
+        };
         self.create_with_intent(
             types::CreateRunnerRequest {
                 repo_full_name: repo_full_name.to_string(),
@@ -1391,6 +1395,7 @@ impl RunnerManager {
         container: Option<types::ContainerConfig>,
     ) -> Result<(String, Vec<RunnerInfo>, Vec<types::BatchCreateError>)> {
         let group_id = uuid::Uuid::new_v4().to_string();
+        let _group = self.lock_group(&group_id).await;
         let mut runners = Vec::new();
         let mut errors = Vec::new();
 
@@ -1893,9 +1898,23 @@ impl RunnerManager {
         Ok(())
     }
 
+    async fn lock_runner_group(&self, id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let group = self.runners.read().await.get(id)?.config.group_id.clone()?;
+        Some(self.lock_group(&group).await)
+    }
+
     pub async fn delete(&self, id: &str) -> Result<()> {
+        let _group = self.lock_runner_group(id).await;
+        self.delete_with_group_reserved(id, None).await
+    }
+
+    /// The caller already owns the immutable membership group's lock.
+    pub(crate) async fn delete_with_group_reserved(&self, id: &str, token: Option<&str>) -> Result<()> {
         self.begin_delete_operation(id).await?;
-        let result = self.delete_reserved(id).await;
+        let result = match token {
+            Some(token) => self.full_delete_reserved(id, token).await,
+            None => self.delete_reserved(id).await,
+        };
         self.finish_delete_operation(id).await;
         result
     }
@@ -3209,10 +3228,8 @@ impl RunnerManager {
 
     /// Full delete flow: stop process, deregister from GitHub, remove work dir.
     pub async fn full_delete(&self, id: &str, auth_token: &str) -> Result<()> {
-        self.begin_delete_operation(id).await?;
-        let result = self.full_delete_reserved(id, auth_token).await;
-        self.finish_delete_operation(id).await;
-        result
+        let _group = self.lock_runner_group(id).await;
+        self.delete_with_group_reserved(id, Some(auth_token)).await
     }
 
     async fn full_delete_reserved(&self, id: &str, auth_token: &str) -> Result<()> {
@@ -4339,6 +4356,30 @@ name"
         manager.delete(&id).await.unwrap();
         assert!(!manager.record_runner_log(entry).await);
         assert!(!manager.recent_logs.read().await.contains_key(&id));
+    }
+
+    #[tokio::test]
+    async fn member_delete_and_create_wait_for_group_transaction() {
+        let manager = create_test_manager();
+        let runner = manager.create("owner/repo", None, None, None, Some("group".into()), None).await.unwrap();
+        let guard = manager.lock_group("group").await;
+        let id = runner.config.id;
+        let m = manager.clone();
+        let member = id.clone();
+        let mut deletion = tokio::spawn(async move { m.delete(&member).await });
+        let m = manager.clone();
+        let mut creation = tokio::spawn(async move {
+            m.create("owner/repo", None, None, None, Some("group".into()), None).await
+        });
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(25), &mut deletion).await.is_err());
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(25), &mut creation).await.is_err());
+        assert_eq!(manager.list_by_group("group").await.len(), 1);
+        assert!(manager.get(&id).await.is_some());
+        drop(guard);
+        deletion.await.unwrap().unwrap();
+        let added = creation.await.unwrap().unwrap();
+        assert_eq!(manager.list_by_group("group").await.len(), 1);
+        assert!(manager.get(&added.config.id).await.is_some());
     }
 
     #[tokio::test]

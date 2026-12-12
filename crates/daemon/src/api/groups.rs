@@ -462,13 +462,7 @@ pub async fn delete_group(
         let runner_id = id.clone();
         let token = token.clone();
         deletions.push(async move {
-            let result = if let Some(ref token) = token {
-                manager.full_delete(&runner_id, token).await
-            } else {
-                // Local deletion is allowed only for runners that were never
-                // configured; configured runners return a per-runner auth error.
-                manager.delete(&runner_id).await
-            };
+            let result = manager.delete_with_group_reserved(&runner_id, token.as_deref()).await;
             (runner_id, result)
         });
     }
