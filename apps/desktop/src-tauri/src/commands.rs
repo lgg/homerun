@@ -421,6 +421,15 @@ pub async fn get_runner_history(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+pub async fn get_history_snapshot(
+    state: State<'_, AppState>,
+    runner_id: String,
+) -> Result<crate::client::HistorySnapshot, String> {
+    let client = state.client.lock().await.clone_connection();
+    client.get_history_snapshot(&runner_id).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
 pub async fn rerun_workflow(
     state: State<'_, AppState>,
     runner_id: String,

@@ -230,6 +230,7 @@ pub fn run() {
             commands::get_runner_steps,
             commands::get_step_logs,
             commands::get_runner_history,
+            commands::get_history_snapshot,
             commands::rerun_workflow,
             commands::get_run_status,
             commands::clear_runner_history,

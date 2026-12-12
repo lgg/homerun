@@ -197,6 +197,7 @@ pub fn create_router(state: AppState) -> Router {
             "/runners/{id}/history",
             get(api::history::get_runner_history).delete(api::history::clear_runner_history),
         )
+        .route("/runners/{id}/history/snapshot", get(api::history::get_history_snapshot))
         .route(
             "/runners/{id}/history/entry",
             delete(api::history::delete_history_entry),

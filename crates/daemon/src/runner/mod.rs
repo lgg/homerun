@@ -1968,7 +1968,8 @@ impl RunnerManager {
         self.processes.write().await.remove(id);
         self.recent_logs.write().await.remove(id);
         if let Err(error) = self.delete_job_history(id).await {
-            tracing::warn!(runner_id = %id, %error, "Deleted runner history cleanup failed");
+            self.dirty_history.lock().await.insert(id.to_string());
+            tracing::warn!(runner_id = %id, %error, "Deleted runner history cleanup failed; retry pending");
         }
         if let Some(runner) = removed {
             let work_dir = runner.config.work_dir;
@@ -3312,11 +3313,23 @@ impl RunnerManager {
     }
 
     pub(crate) async fn retry_dirty_history(&self) -> Result<()> {
-        let hist = self.job_history.read().await;
+        let mut hist = self.job_history.write().await;
         let mut dirty = self.dirty_history.lock().await;
         let pending: Vec<_> = dirty.iter().cloned().collect();
         let mut failures = Vec::new();
         for id in pending {
+            if !self.runners.read().await.contains_key(&id) {
+                // A failed post-delete cleanup must never turn into a save.
+                let directory = self.config.history_dir();
+                let deleted_id = id.clone();
+                let result = tokio::task::spawn_blocking(move || history::delete(&directory, &deleted_id)).await;
+                match result {
+                    Ok(Ok(())) => { hist.remove(&id); dirty.remove(&id); }
+                    Ok(Err(error)) => failures.push(format!("{id}: {error:#}")),
+                    Err(error) => failures.push(format!("{id}: {error}")),
+                }
+                continue;
+            }
             if let Some(entries) = hist.get(&id) {
                 if let Err(error) = history::save_async(&self.config.history_dir(), &id, entries).await {
                     failures.push(format!("{id}: {error:#}"));
@@ -3329,6 +3342,15 @@ impl RunnerManager {
             bail!("Unpersisted job history: {}", failures.join("; "));
         }
         Ok(())
+    }
+
+    /// A consistent view of observed history and whether it is durable.
+    pub(crate) async fn history_snapshot(&self, runner_id: &str) -> (Vec<types::JobHistoryEntry>, bool) {
+        let hist = self.job_history.read().await;
+        let dirty = self.dirty_history.lock().await;
+        let mut entries = hist.get(runner_id).cloned().unwrap_or_default();
+        entries.reverse();
+        (entries, dirty.contains(runner_id))
     }
 
     /// Get job history for a runner (newest first).
@@ -6022,6 +6044,9 @@ name"
 
         manager.record_job_history(runner_id, entry).await;
         assert!(manager.dirty_history.lock().await.contains(runner_id));
+        let (snapshot, pending) = manager.history_snapshot(runner_id).await;
+        assert!(pending);
+        assert_eq!(snapshot.len(), 1);
         {
             let hist = manager.job_history.read().await;
             let entries = hist.get(runner_id).unwrap();
@@ -6035,12 +6060,37 @@ name"
         manager.retry_dirty_history().await.unwrap();
         assert!(!manager.dirty_history.lock().await.contains(runner_id));
         let persisted = history::load_all(&history_dir).unwrap();
+        assert_eq!(manager.history_snapshot(runner_id).await.1, false);
         assert_eq!(persisted[runner_id].len(), 1);
         assert_eq!(persisted[runner_id][0].job_number, 1);
 
         manager.delete_job_history(runner_id).await.unwrap();
         manager.retry_dirty_history().await.unwrap();
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn dirty_history_cleanup_does_not_resurrect_deleted_runner() {
+        let manager = create_test_manager();
+        let runner = manager.create("owner/repo", None, None, None, None, None).await.unwrap();
+        let id = runner.config.id;
+        let directory = manager.config.history_dir();
+        let path = directory.join(format!("{id}.json"));
+        std::fs::create_dir_all(&path).unwrap();
+        manager.record_job_history(&id, types::JobHistoryEntry {
+            job_name: "build".into(), started_at: chrono::Utc::now(), completed_at: chrono::Utc::now(),
+            succeeded: true, branch: None, pr_number: None, run_url: None,
+            error_message: None, steps: vec![], latest_attempt: None, job_number: 0,
+        }).await;
+        assert!(manager.history_snapshot(&id).await.1);
+        manager.delete(&id).await.unwrap();
+        assert!(manager.get(&id).await.is_none());
+        assert!(manager.retry_dirty_history().await.is_err());
+        std::fs::remove_dir(&path).unwrap();
+        manager.retry_dirty_history().await.unwrap();
+        assert!(!path.exists());
+        assert!(manager.history_snapshot(&id).await.0.is_empty());
+        assert!(!manager.history_snapshot(&id).await.1);
     }
 
     #[tokio::test]

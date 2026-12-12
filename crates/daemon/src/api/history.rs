@@ -24,6 +24,22 @@ pub async fn get_runner_history(
     Ok(Json(history))
 }
 
+#[derive(serde::Serialize)]
+pub struct HistorySnapshot {
+    entries: Vec<JobHistoryEntry>,
+    persistence_pending: bool,
+}
+
+pub async fn get_history_snapshot(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<HistorySnapshot>, (StatusCode, String)> {
+    state.runner_manager.get(&id).await
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("Runner '{id}' not found")))?;
+    let (entries, persistence_pending) = state.runner_manager.history_snapshot(&id).await;
+    Ok(Json(HistorySnapshot { entries, persistence_pending }))
+}
+
 pub async fn clear_runner_history(
     State(state): State<AppState>,
     Path(id): Path<String>,

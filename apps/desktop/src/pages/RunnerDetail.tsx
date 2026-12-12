@@ -250,6 +250,7 @@ export function RunnerDetail() {
     loading: historyLoading,
     refresh: refreshHistory,
     error: historyError,
+    persistencePending: historyPersistencePending,
   } = useJobHistory(id);
   const { tracked: rerunningEntries, requestRerun, error: rerunStatusError } = useRunReruns(
     id,
@@ -440,6 +441,7 @@ export function RunnerDetail() {
       <div className="runner-detail-content">
         {actionError && <div className="error-banner">{actionError}</div>}
         {historyError && <div className="error-banner">Job history: {historyError}</div>}
+        {historyPersistencePending && <div className="error-banner" role="status">Job history contains unsaved records. The daemon is retrying persistence.</div>}
         {stepsError && <div className="error-banner">Job steps: {stepsError}</div>}
         {stepLogError && <div className="error-banner">Step logs: {stepLogError}</div>}
         {runnerLogsError && <div className="error-banner">Runner logs: {runnerLogsError}</div>}

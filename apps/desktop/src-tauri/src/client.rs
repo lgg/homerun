@@ -816,6 +816,11 @@ impl DaemonClient {
         serde_json::from_str(&body).map_err(|e| e.to_string())
     }
 
+    pub async fn get_history_snapshot(&self, runner_id: &str) -> Result<HistorySnapshot, String> {
+        let body = self.request("GET", &format!("/runners/{runner_id}/history/snapshot"), None).await?;
+        serde_json::from_str(&body).map_err(|e| e.to_string())
+    }
+
     pub async fn rerun_workflow(&self, runner_id: &str, run_url: &str, expected_attempt: u32) -> Result<(), String> {
         let payload = serde_json::json!({ "run_url": run_url, "expected_attempt": expected_attempt }).to_string();
         self.request(
@@ -1094,4 +1099,10 @@ fn shutdown_requires_confirmed_active_runner_count() {
     ] {
         assert!(parse_shutdown_response(invalid).is_err());
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistorySnapshot {
+    pub entries: Vec<JobHistoryEntry>,
+    pub persistence_pending: bool,
 }
