@@ -103,6 +103,70 @@ fn should_apply_job_context(
         && !has_context
 }
 
+/// Select the latest real Runner_*.log without interpreting inspection errors
+/// as an empty diagnostic directory. A missing directory is expected before
+/// the first native launch.
+async fn latest_runner_diag(directory: &std::path::Path) -> Result<Option<std::path::PathBuf>> {
+    let mut entries = match tokio::fs::read_dir(directory).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("Cannot enumerate runner diagnostic logs"),
+    };
+    let mut latest = None;
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        if !entry.file_name().to_string_lossy().starts_with("Runner_")
+            || path.extension().and_then(|value| value.to_str()) != Some("log")
+        {
+            continue;
+        }
+        let metadata = match tokio::fs::symlink_metadata(&path).await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).context("Cannot inspect runner diagnostic log"),
+        };
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            continue;
+        }
+        let candidate = (metadata.modified()?, path);
+        if latest.as_ref().is_none_or(|current| &candidate > current) {
+            latest = Some(candidate);
+        }
+    }
+    Ok(latest.map(|(_, path)| path))
+}
+
+/// Inspect until identity is known or Stop is requested. Stop does not
+/// authorize numeric PID termination: the caller still reconciles the
+/// durable ownership scope and waits for confirmed cleanup.
+async fn identify_reattached_or_stop<T, F, Fut>(
+    stop: &Notify,
+    runner_id: &str,
+    mut inspect: F,
+) -> Option<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<T>>>,
+{
+    loop {
+        let result = tokio::select! {
+            biased;
+            _ = stop.notified() => return None,
+            result = inspect() => result,
+        };
+        match result {
+            Ok(identity) => return identity,
+            Err(error) => {
+                tracing::warn!(%runner_id, %error, "Cannot identify reattached process");
+                tokio::select! {
+                    _ = stop.notified() => return None,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                }
+            }
+        }
+    }
+}
+
 /// Handle for communicating with a runner's monitoring task.
 /// The monitoring task owns the `Child` exclusively — no shared lock needed.
 #[derive(Clone)]
@@ -790,20 +854,11 @@ impl RunnerManager {
             }
 
             let mut stopping = false;
-            let identity = loop {
-                let Some(directory) = work_dir.as_ref() else {
-                    break None;
-                };
-                match crate::platform::process::runner_process_identity(directory, pid).await {
-                    Ok(identity) => break identity,
-                    Err(error) => {
-                        tracing::warn!(runner_id = %rid, %error, "Cannot identify reattached process");
-                        tokio::select! {
-                            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
-                            _ = kill_signal.notified() => { break None; }
-                        }
-                    }
-                }
+            let identity = match work_dir.as_ref() {
+                Some(directory) => identify_reattached_or_stop(&kill_signal, &rid, || {
+                    crate::platform::process::runner_process_identity(directory, pid)
+                }).await,
+                None => None,
             };
             while let Some(identity) = identity {
                 if stopping {
@@ -913,6 +968,7 @@ impl RunnerManager {
             None => (None, log_tail::TailCursor::default(), true),
         };
 
+        let mut last_scan_warning: Option<std::time::Instant> = None;
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
@@ -923,15 +979,16 @@ impl RunnerManager {
                 break;
             }
 
-            // Find the latest Runner_*.log
-            let latest = match std::fs::read_dir(diag_dir) {
-                Ok(entries) => entries
-                    .filter_map(|e| e.ok())
-                    .filter(|e| e.file_name().to_string_lossy().starts_with("Runner_"))
-                    .max_by_key(|e| e.metadata().ok().and_then(|m| m.modified().ok()))
-                    .map(|e| e.path()),
-                Err(_) => {
-                    // _diag dir doesn't exist yet — runner still starting, keep waiting
+            let latest = match latest_runner_diag(diag_dir).await {
+                Ok(latest) => {
+                    last_scan_warning = None;
+                    latest
+                }
+                Err(error) => {
+                    if last_scan_warning.is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(30)) {
+                        tracing::warn!(%runner_id, %error, "Cannot enumerate diagnostic logs; retaining cursor");
+                        last_scan_warning = Some(std::time::Instant::now());
+                    }
                     continue;
                 }
             };
@@ -2428,12 +2485,7 @@ impl RunnerManager {
 
             native_registration = Some(process::registered_runner_id(&config.work_dir, &config.name).await?);
             if use_diag {
-                let latest = std::fs::read_dir(config.work_dir.join("_diag")).ok().and_then(|entries|
-                    entries.filter_map(|entry| entry.ok())
-                        .filter(|entry| entry.file_name().to_string_lossy().starts_with("Runner_"))
-                        .max_by_key(|entry| entry.metadata().ok().and_then(|meta| meta.modified().ok()))
-                        .map(|entry| entry.path())
-                );
+                let latest = latest_runner_diag(&config.work_dir.join("_diag")).await?;
                 if let Some(path) = latest {
                     let cursor = log_tail::end_cursor(&path).await?;
                     initial_diag = Some((path, cursor));
@@ -3554,6 +3606,40 @@ mod tests {
         let mut manager = RunnerManager::new(config);
         manager.retain_test_directory(Arc::new(dir));
         manager
+    }
+
+    #[tokio::test]
+    async fn stop_interrupts_unavailable_reattachment_identity() {
+        let stop = Notify::new();
+        let attempted = Notify::new();
+        let inspect = || async {
+            attempted.notify_one();
+            Err::<Option<u32>, _>(anyhow::anyhow!("fixture inspection unavailable"))
+        };
+        let request = async {
+            attempted.notified().await;
+            stop.notify_one();
+        };
+        let (identity, ()) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            async { tokio::join!(identify_reattached_or_stop(&stop, "fixture", inspect), request) },
+        ).await.unwrap();
+        assert_eq!(identity, None);
+    }
+
+    #[tokio::test]
+    async fn diagnostic_selection_distinguishes_empty_and_invalid_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing");
+        assert!(latest_runner_diag(&missing).await.unwrap().is_none());
+        let invalid = directory.path().join("not-directory");
+        std::fs::write(&invalid, b"fixture").unwrap();
+        assert!(latest_runner_diag(&invalid).await.is_err());
+        let expected = directory.path().join("Runner_20261212.log");
+        std::fs::write(&expected, b"fixture").unwrap();
+        std::fs::create_dir(directory.path().join("Runner_directory.log")).unwrap();
+        std::fs::write(directory.path().join("Runner_wrong.txt"), b"fixture").unwrap();
+        assert_eq!(latest_runner_diag(directory.path()).await.unwrap(), Some(expected));
     }
 
     #[tokio::test]
