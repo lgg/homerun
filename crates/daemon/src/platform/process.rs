@@ -3,6 +3,8 @@ use std::path::Path;
 
 #[cfg(target_os = "linux")]
 mod native_cgroup;
+#[cfg(target_os = "macos")]
+mod macos_lineage;
 
 // ── Script name helpers ──────────────────────────────────────────────
 
@@ -519,12 +521,45 @@ pub async fn supervise_owned_unix_group(
     stop: &tokio::sync::Notify,
     runner_id: &str,
 ) -> Result<std::process::ExitStatus> {
+    supervise_owned_unix_group_with_runtime(child, stop, runner_id, None).await
+}
+
+#[cfg(unix)]
+async fn supervise_owned_unix_group_with_runtime(
+    child: &mut tokio::process::Child,
+    stop: &tokio::sync::Notify,
+    runner_id: &str,
+    runtime: Option<&NativeRunScope>,
+) -> Result<std::process::ExitStatus> {
     use std::time::{Duration, Instant};
+    #[cfg(target_os = "linux")]
+    let _ = runtime;
 
     let pid = child.id().context("Missing Unix child PID")?;
     let mut stopping = false;
     let mut graceful_at = None;
+    #[cfg(target_os = "macos")]
+    let mut last_lineage_scan: Option<Instant> = None;
     loop {
+        #[cfg(target_os = "macos")]
+        if let Some(ownership) = runtime {
+            if last_lineage_scan.is_none_or(|last| last.elapsed() >= Duration::from_secs(1)) {
+                let directory = ownership.path.parent().context("Missing native runtime directory")?.to_owned();
+                let scope = ownership.id.clone();
+                let observation = tokio::task::spawn_blocking(move || {
+                    macos_lineage::observe(&directory, &scope).map(|_| ())
+                }).await;
+                match observation {
+                    Ok(Ok(())) => {},
+                    Ok(Err(error)) => tracing::warn!(%runner_id, %error, "Darwin lineage observation unavailable"),
+                    Err(error) => tracing::warn!(%runner_id, %error, "Darwin lineage observation task failed"),
+                }
+                // A failed observation must not prevent signalling the
+                // directly owned session; later lineage cleanup still
+                // has to succeed before we release durable ownership.
+                last_lineage_scan = Some(Instant::now());
+            }
+        }
         let cleanup: Result<bool> = async {
             let exited = unix_child_exited_unreaped(pid)?;
             if !stopping && !exited {
@@ -651,6 +686,8 @@ impl NativeRunScope {
         ensure_legacy_native_clear(directory)?;
         #[cfg(target_os = "linux")]
         native_cgroup::ensure_no_record(directory)?;
+        #[cfg(target_os = "macos")]
+        macos_lineage::ensure_no_record(directory)?;
         let path = directory.join(NATIVE_RUN_SCOPE);
         let id = uuid::Uuid::new_v4().to_string();
         let mut file = std::fs::OpenOptions::new()
@@ -861,24 +898,38 @@ mod macos_identity {
     pub(super) struct Identity {
         pid: u32,
         unique_id: u64,
+        parent_unique_id: u64,
         generation: u32,
     }
 
     impl Identity {
         pub(super) fn unique_id(self) -> u64 { self.unique_id }
+        pub(super) fn parent_unique_id(self) -> u64 { self.parent_unique_id }
+        pub(super) fn pid(self) -> u32 { self.pid }
 
         pub(super) fn read(pid: u32) -> Result<Option<Self>> {
+            Self::read_impl(pid, false)
+        }
+
+        // Only the owner of the unreaped root uses this variant. Darwin's
+        // proc_pidinfo unique-identity flavor accepts arg=1 to find zombies.
+        pub(super) fn read_owned_root(pid: u32) -> Result<Option<Self>> {
+            Self::read_impl(pid, true)
+        }
+
+        fn read_impl(pid: u32, include_zombie: bool) -> Result<Option<Self>> {
             let raw = i32::try_from(pid)?;
             anyhow::ensure!(raw > 0, "Invalid native process ID");
             let mut info: UniqueInfo = unsafe { std::mem::zeroed() };
             let size = std::mem::size_of::<UniqueInfo>() as i32;
             let received = unsafe {
-                libc::proc_pidinfo(raw, 17, 0, (&mut info as *mut UniqueInfo).cast(), size)
+                libc::proc_pidinfo(raw, 17, u64::from(include_zombie), (&mut info as *mut UniqueInfo).cast(), size)
             };
             if received == size {
                 anyhow::ensure!(info.unique_id != 0, "Missing Darwin process unique ID");
                 return Ok(Some(Self {
-                    pid, unique_id: info.unique_id, generation: info.generation as u32,
+                    pid, unique_id: info.unique_id, parent_unique_id: info.parent_unique_id,
+                    generation: info.generation as u32,
                 }));
             }
             if received == 0 {
@@ -1062,7 +1113,9 @@ fn runtime_scope_member(directory: &Path, pid: u32, scope: &str) -> Result<bool>
         return Ok(member);
     }
     #[cfg(target_os = "macos")]
-    let _ = directory;
+    if macos_lineage::member(directory, scope, pid)? {
+        return Ok(true);
+    }
     native_scope_member(pid, scope)
 }
 
@@ -1073,6 +1126,8 @@ pub async fn kill_orphaned_processes(runner_dir: &Path) -> Result<()> {
     let Some(scope) = read_native_run_scope(runner_dir)? else {
         #[cfg(target_os = "linux")]
         native_cgroup::ensure_no_record(runner_dir)?;
+        #[cfg(target_os = "macos")]
+        macos_lineage::ensure_no_record(runner_dir)?;
         if !identities.is_empty() && migration_status(runner_dir)?.is_none() {
             crate::persistence::atomic_write(&runner_dir.join(NATIVE_LEGACY_MIGRATION), b"pending-v1\n", Some(0o600))?;
             ensure_legacy_native_clear(runner_dir)?;
@@ -1084,7 +1139,8 @@ pub async fn kill_orphaned_processes(runner_dir: &Path) -> Result<()> {
     {
         // A path/name match alone never authorizes termination.
         #[cfg(target_os = "macos")]
-        anyhow::ensure!(supports_live_native_reattachment(), "Previous macOS runtime ownership cannot be recovered on this system; independently confirm cleanup before clearing its record");
+        anyhow::ensure!(supports_live_native_reattachment() || macos_lineage::has_record(runner_dir)?,
+            "Previous macOS runtime ownership cannot be recovered on this system; independently confirm cleanup before clearing its record");
         for identity in identities {
             if identity.is_current().await? && !runtime_scope_member(runner_dir, identity.pid, &scope)? {
                 anyhow::bail!("Unverified legacy native process {} remains in {}", identity.pid, runner_dir.display());
@@ -1096,7 +1152,11 @@ pub async fn kill_orphaned_processes(runner_dir: &Path) -> Result<()> {
             cleanup_linux_scope(&scope).await?;
         }
         #[cfg(target_os = "macos")]
-        cleanup_macos_scope(&scope).await?;
+        {
+            macos_lineage::cleanup(runner_dir, &scope).await?;
+            cleanup_macos_scope(&scope).await?;
+            macos_lineage::finish(runner_dir, &scope)?;
+        }
         anyhow::ensure!(discover_runner_processes(runner_dir).await?.is_empty(), "Runner processes remain in {}", runner_dir.display());
         NativeRunScope { path: runner_dir.join(NATIVE_RUN_SCOPE), id: scope }.complete()
     }
@@ -1493,7 +1553,26 @@ pub async fn spawn_owned_runtime(
         let _ = preserve;
         #[cfg(target_os = "linux")]
         native_cgroup::prepare(command, directory, &ownership.id)?;
+        #[cfg(target_os = "macos")]
+        macos_lineage::prepare(directory, &ownership.id)?;
         let mut child = spawn_owned_scoped(command, &ownership.id)?;
+        #[cfg(target_os = "macos")]
+        {
+            let capture = child.id().context("Missing native runtime root")
+                .and_then(|pid| macos_lineage::capture_root(directory, &ownership.id, pid));
+            if let Err(error) = capture {
+                // A child has already been created. Stop the directly owned
+                // session and keep the incomplete lineage record for review.
+                let stop = tokio::sync::Notify::new();
+                stop.notify_one();
+                let cleanup = tokio::time::timeout(std::time::Duration::from_secs(12),
+                    supervise_owned_unix_group(&mut child.child, &stop, "native lineage admission")).await;
+                if !matches!(cleanup, Ok(Ok(_))) {
+                    tracing::warn!("Native lineage admission cleanup remains unconfirmed");
+                }
+                return Err(error.context("Cannot establish durable Darwin lineage; runtime ownership retained"));
+            }
+        }
         child.runtime = Some(ownership);
         Ok(child)
     }
@@ -1511,7 +1590,7 @@ impl OwnedChild {
             let status = if self.child.id().is_none() {
                 self.child.wait().await?
             } else {
-                supervise_owned_unix_group(&mut self.child, stop, runner_id).await?
+                supervise_owned_unix_group_with_runtime(&mut self.child, stop, runner_id, self.runtime.as_ref()).await?
             };
             // Retry scope cleanup even if a previous supervision call already
             // reaped the leader. Session membership alone misses setsid().
@@ -1523,7 +1602,16 @@ impl OwnedChild {
                 cleanup_linux_scope(&self.scope).await?;
             }
             #[cfg(target_os = "macos")]
-            cleanup_macos_scope(&self.scope).await?;
+            {
+                if let Some(ownership) = self.runtime.as_ref() {
+                    let directory = ownership.path.parent().context("Missing native runtime directory")?;
+                    macos_lineage::cleanup(directory, &self.scope).await?;
+                    cleanup_macos_scope(&self.scope).await?;
+                    macos_lineage::finish(directory, &self.scope)?;
+                } else {
+                    cleanup_macos_scope(&self.scope).await?;
+                }
+            }
             status
         };
         #[cfg(windows)]
@@ -1717,6 +1805,28 @@ mod tests {
         assert!(result.unwrap().unwrap().success());
         let pid: u32 = std::fs::read_to_string(marker).unwrap().parse().unwrap();
         assert!(!native_scope_member(pid, &scope).unwrap());
+        assert!(read_native_run_scope(directory.path()).unwrap().is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn darwin_owned_lineage_cleans_untagged_detached_child() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("detached");
+        let mut command = tokio::process::Command::new("python3");
+        command.arg("-c").arg("import os, sys, time\npid = os.fork()\nif pid == 0:\n os.setsid()\n os.environ.pop('HOMERUN_PROCESS_SCOPE', None)\n with open(sys.argv[1], 'w') as f: f.write(str(os.getpid()))\n os.execv('/bin/sleep', ['sleep', '20'])\nelse:\n while not os.path.exists(sys.argv[1]) or not os.path.getsize(sys.argv[1]): time.sleep(.01)\n time.sleep(.2)\n os._exit(0)").arg(&marker);
+        command.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        let mut child = spawn_owned_runtime(&mut command, directory.path(), false).await.unwrap();
+        let scope = read_native_run_scope(directory.path()).unwrap().unwrap();
+        let stop = tokio::sync::Notify::new();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(15), child.supervise(&stop, "fixture")).await;
+        if !matches!(&result, Ok(Ok(_))) {
+            let _ = macos_lineage::cleanup(directory.path(), &scope).await;
+        }
+        assert!(result.unwrap().unwrap().success());
+        let pid: u32 = std::fs::read_to_string(marker).unwrap().parse().unwrap();
+        assert!(!native_scope_member(pid, &scope).unwrap());
+        assert!(!macos_lineage::has_record(directory.path()).unwrap());
         assert!(read_native_run_scope(directory.path()).unwrap().is_none());
     }
 
