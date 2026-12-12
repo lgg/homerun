@@ -136,14 +136,42 @@ fn append_to_file(path: &Path, entry: &DaemonLogEntry) -> anyhow::Result<()> {
     }
     let mut record = serde_json::to_vec(entry)?;
     record.push(b'\n');
-    let start = repair_log_tail(&mut file)?;
-    if let Err(error) = file.write_all(&record) {
+    append_record(&mut file, &record, |file, record| file.write_all(record))
+}
+
+fn append_record(
+    file: &mut std::fs::File,
+    record: &[u8],
+    write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+) -> anyhow::Result<()> {
+    let start = repair_log_tail(file)?;
+    if let Err(error) = write(file, record) {
         file.set_len(start).map_err(|rollback| {
             anyhow::anyhow!("Log write failed: {error}; rollback failed: {rollback}")
         })?;
+        file.seek(SeekFrom::Start(start))?;
         return Err(error.into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn partial_write_rollback_preserves_previous_records_and_next_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("daemon.log");
+    let mut file = open_log(&path).unwrap();
+    let first = b"{\"message\":\"first\"}\n";
+    let next = b"{\"message\":\"next\"}\n";
+    append_record(&mut file, first, |f, b| f.write_all(b)).unwrap();
+    let error = append_record(&mut file, next, |f, b| {
+        f.write_all(&b[..5])?;
+        Err(std::io::Error::other("injected partial write"))
+    }).unwrap_err();
+    assert!(error.to_string().contains("injected partial write"));
+    assert_eq!(fs::read(&path).unwrap(), first);
+    append_record(&mut file, next, |f, b| f.write_all(b)).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), [first.as_slice(), next.as_slice()].concat());
 }
 
 /// Recover the final incomplete record, including after an interrupted write.

@@ -4,22 +4,63 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 const MAX_READ: u64 = 256 * 1024;
 
-/// Read only appended bytes, preserving incomplete lines between polls.
-pub(super) async fn read_appended(path: &Path, offset: &mut u64) -> std::io::Result<String> {
-    let mut file = tokio::fs::File::open(path).await?;
-    if file.metadata().await?.len() < *offset {
-        *offset = 0;
+/// Each poll reads a bounded chunk. Oversized records are discarded through
+/// their newline, never exposed as a synthetic complete job event.
+#[derive(Default)]
+pub(super) struct TailCursor {
+    pub offset: u64,
+    dropping_line: bool,
+}
+
+impl TailCursor {
+    pub fn reset(&mut self, offset: u64, dropping_line: bool) {
+        self.offset = offset;
+        self.dropping_line = dropping_line;
     }
-    file.seek(SeekFrom::Start(*offset)).await?;
+}
+
+pub(super) async fn read_appended(path: &Path, cursor: &mut TailCursor) -> std::io::Result<String> {
+    let mut file = tokio::fs::File::open(path).await?;
+    if file.metadata().await?.len() < cursor.offset {
+        cursor.reset(0, false);
+    }
+    file.seek(SeekFrom::Start(cursor.offset)).await?;
     let mut bytes = Vec::new();
     file.take(MAX_READ).read_to_end(&mut bytes).await?;
-    let consumed = match bytes.iter().rposition(|byte| *byte == b'\n') {
+    let mut start = 0;
+    if cursor.dropping_line {
+        if let Some(newline) = bytes.iter().position(|byte| *byte == b'\n') {
+            start = newline + 1;
+            cursor.dropping_line = false;
+        } else {
+            cursor.offset += bytes.len() as u64;
+            return Ok(String::new());
+        }
+    }
+    let rest = &bytes[start..];
+    let consumed = match rest.iter().rposition(|byte| *byte == b'\n') {
         Some(index) => index + 1,
-        None if bytes.len() as u64 == MAX_READ => bytes.len(),
+        None if bytes.len() as u64 == MAX_READ && start == 0 => {
+            cursor.dropping_line = true;
+            rest.len()
+        }
         None => 0,
     };
-    *offset += consumed as u64;
-    Ok(String::from_utf8_lossy(&bytes[..consumed]).into_owned())
+    cursor.offset += (start + consumed) as u64;
+    if cursor.dropping_line {
+        return Ok(String::new());
+    }
+    // Invalid UTF-8 is not a trusted event line.
+    Ok(String::from_utf8_lossy(&rest[..consumed]).into_owned())
+}
+
+pub(super) async fn ends_in_partial_line(path: &Path) -> std::io::Result<bool> {
+    let mut file = tokio::fs::File::open(path).await?;
+    if file.metadata().await?.len() == 0 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::End(-1)).await?;
+    Ok(file.read_u8().await? != b'\n')
 }
 
 #[cfg(test)]
@@ -28,13 +69,27 @@ mod tests {
     use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
+    async fn oversized_line_cannot_emit_a_forged_event_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runner.log");
+        let mut bytes = vec![b'x'; MAX_READ as usize * 2];
+        bytes.extend_from_slice(b"WRITE LINE: Running job: fake\nreal\n");
+        tokio::fs::write(&path, bytes).await.unwrap();
+        let mut cursor = TailCursor::default();
+        assert_eq!(read_appended(&path, &mut cursor).await.unwrap(), "");
+        assert_eq!(read_appended(&path, &mut cursor).await.unwrap(), "");
+        assert_eq!(read_appended(&path, &mut cursor).await.unwrap(), "real\n");
+        assert!(!cursor.dropping_line);
+    }
+
+    #[tokio::test]
     async fn reads_only_complete_lines_and_handles_truncation() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("runner.log");
         tokio::fs::write(&path, "first\npart").await.unwrap();
-        let mut offset = 0;
+        let mut offset = TailCursor::default();
         assert_eq!(read_appended(&path, &mut offset).await.unwrap(), "first\n");
-        assert_eq!(offset, 6);
+        assert_eq!(offset.offset, 6);
         assert!(read_appended(&path, &mut offset).await.unwrap().is_empty());
         let mut file = tokio::fs::OpenOptions::new()
             .append(true)

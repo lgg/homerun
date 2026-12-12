@@ -280,7 +280,9 @@ impl RunnerManager {
             loop {
                 interval.tick().await;
 
-                manager.retry_dirty_history().await;
+                if let Err(error) = manager.retry_dirty_history().await {
+                    tracing::warn!(%error, "Job history persistence retry failed");
+                }
 
                 // Collect busy runners missing job_context
                 let needs_context: Vec<(String, String, String, String, String, i64)> = {
@@ -847,7 +849,7 @@ impl RunnerManager {
         exited: watch::Receiver<bool>,
     ) {
         let mut current_log: Option<std::path::PathBuf> = None;
-        let mut file_offset: u64 = 0;
+        let mut file_offset = log_tail::TailCursor::default();
         // Start by skipping existing content so we only process new lines
         let mut needs_initial_seek = true;
 
@@ -883,11 +885,14 @@ impl RunnerManager {
             if current_log.as_ref() != Some(&log_path) {
                 if needs_initial_seek {
                     // First time: skip to end of existing file
-                    file_offset = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+                    let len = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+                    // If the previous file ended mid-line, discard the suffix.
+                    let incomplete = log_tail::ends_in_partial_line(&log_path).await.unwrap_or(true);
+                    file_offset.reset(len, incomplete);
                     needs_initial_seek = false;
                 } else {
                     // New log file appeared mid-run — read from the start
-                    file_offset = 0;
+                    file_offset.reset(0, false);
                 }
                 current_log = Some(log_path.clone());
             }
@@ -3243,8 +3248,7 @@ impl RunnerManager {
         });
     }
 
-    /// Record a completed job in history, then annotate other runners' entries
-    /// for the same workflow run with `latest_attempt`.
+    /// Record a completed job in history and retry a failed persistence write.
     pub async fn record_job_history(&self, runner_id: &str, entry: types::JobHistoryEntry) {
         let mut hist = self.job_history.write().await;
         if !self.runners.read().await.contains_key(runner_id) {
@@ -3262,18 +3266,24 @@ impl RunnerManager {
         }
     }
 
-    async fn retry_dirty_history(&self) {
+    pub(crate) async fn retry_dirty_history(&self) -> Result<()> {
         let hist = self.job_history.read().await;
         let mut dirty = self.dirty_history.lock().await;
         let pending: Vec<_> = dirty.iter().cloned().collect();
+        let mut failures = Vec::new();
         for id in pending {
             if let Some(entries) = hist.get(&id) {
-                if history::save_async(&self.config.history_dir(), &id, entries).await.is_err() {
+                if let Err(error) = history::save_async(&self.config.history_dir(), &id, entries).await {
+                    failures.push(format!("{id}: {error:#}"));
                     continue;
                 }
             }
             dirty.remove(&id);
         }
+        if !failures.is_empty() {
+            bail!("Unpersisted job history: {}", failures.join("; "));
+        }
+        Ok(())
     }
 
     /// Get job history for a runner (newest first).
@@ -5872,15 +5882,17 @@ name"
             assert_eq!(entries[0].job_number, 1);
         }
 
+        assert!(manager.retry_dirty_history().await.is_err());
+        assert!(manager.dirty_history.lock().await.contains(runner_id));
         std::fs::remove_dir(&path).unwrap();
-        manager.retry_dirty_history().await;
+        manager.retry_dirty_history().await.unwrap();
         assert!(!manager.dirty_history.lock().await.contains(runner_id));
         let persisted = history::load_all(&history_dir).unwrap();
         assert_eq!(persisted[runner_id].len(), 1);
         assert_eq!(persisted[runner_id][0].job_number, 1);
 
         manager.delete_job_history(runner_id).await.unwrap();
-        manager.retry_dirty_history().await;
+        manager.retry_dirty_history().await.unwrap();
         assert!(!path.exists());
     }
 
