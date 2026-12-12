@@ -204,9 +204,11 @@ async fn run_tui() -> Result<()> {
 
     // Set up terminal
     enable_raw_mode()?;
+    // Install rollback immediately: even failure to enter the alternate
+    // screen must restore the terminal's input mode.
+    let _terminal_restore = TerminalRestoreGuard;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
-    let _terminal_restore = TerminalRestoreGuard;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 

@@ -98,6 +98,13 @@ impl ScanState {
         }
     }
 
+    /// A shutdown aborted after cancelling scans must reopen admission.
+    /// Keep cancelled/committing reservations until their original tasks exit;
+    /// otherwise an older task could remove a replacement with the same ID.
+    pub(crate) async fn reopen_after_aborted_shutdown(&self) {
+        self.active_scans.lock().await.closed = false;
+    }
+
     pub async fn wait_for_commits(&self) {
         // cancel_all closes admission before this barrier is used. Any commit
         // admitted earlier keeps the persistence guard until the atomic write
@@ -539,6 +546,23 @@ mod tests {
             )
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn aborted_shutdown_reopens_scan_admission_without_reusing_active_ids() {
+        let state = ScanState::new();
+        let token = tokio_util::sync::CancellationToken::new();
+        state.register("old".into(), "local", token.clone()).await.unwrap();
+        state.cancel_all().await;
+        state.wait_for_commits().await;
+        state.reopen_after_aborted_shutdown().await;
+        assert!(token.is_cancelled());
+        assert!(!state.begin_commit("old").await);
+        assert!(state.register("old".into(), "remote", tokio_util::sync::CancellationToken::new()).await.is_err());
+        assert!(state.register("other".into(), "local", tokio_util::sync::CancellationToken::new()).await.is_err());
+        state.remove("old").await;
+        state.register("new".into(), "local", tokio_util::sync::CancellationToken::new()).await.unwrap();
+        assert!(state.begin_commit("new").await);
     }
 
     #[tokio::test]

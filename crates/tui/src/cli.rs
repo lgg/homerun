@@ -464,7 +464,9 @@ pub async fn cmd_scan(client: &DaemonClient, path: Option<String>, remote: bool)
     use crate::client::DiscoveredRepo;
     use std::collections::HashMap;
 
+    anyhow::ensure!(path.is_some() || remote, "Specify a local path or --remote");
     let mut all: HashMap<String, DiscoveredRepo> = HashMap::new();
+    let mut failures = Vec::new();
 
     if let Some(ref p) = path {
         println!("Scanning local workspace: {p}");
@@ -474,7 +476,7 @@ pub async fn cmd_scan(client: &DaemonClient, path: Option<String>, remote: bool)
                     all.insert(repo.full_name.clone(), repo);
                 }
             }
-            Err(e) => eprintln!("Local scan error: {e}"),
+            Err(error) => failures.push(format!("Local scan failed: {error:#}")),
         }
     }
 
@@ -492,17 +494,30 @@ pub async fn cmd_scan(client: &DaemonClient, path: Option<String>, remote: bool)
                                 }
                             }
                             existing.workflow_files.sort();
+                            existing.workflow_files.dedup();
+                            for label in &repo.matched_labels {
+                                if !existing.matched_labels.contains(label) {
+                                    existing.matched_labels.push(label.clone());
+                                }
+                            }
+                            existing.matched_labels.sort();
+                            existing.matched_labels.dedup();
                         })
                         .or_insert(repo);
                 }
             }
-            Err(e) => eprintln!("Remote scan error: {e}"),
+            Err(error) => failures.push(format!("Remote scan failed: {error:#}")),
         }
     }
 
     if all.is_empty() {
+        scan_completion(&failures)?;
         println!("No repos with self-hosted runners found.");
         return Ok(());
+    }
+
+    if !failures.is_empty() {
+        eprintln!("Partial results only; one or more requested scans failed.");
     }
 
     let mut sorted: Vec<&DiscoveredRepo> = all.values().collect();
@@ -520,12 +535,34 @@ pub async fn cmd_scan(client: &DaemonClient, path: Option<String>, remote: bool)
         }
     }
 
+    scan_completion(&failures)
+}
+
+fn scan_completion(failures: &[String]) -> Result<()> {
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("; "));
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_scan_is_not_empty_success() {
+        assert!(scan_completion(&[]).is_ok());
+        let error = scan_completion(&["Local scan failed".into(), "Remote scan failed".into()]).unwrap_err();
+        assert!(error.to_string().contains("Local scan failed"));
+        assert!(error.to_string().contains("Remote scan failed"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scan_without_source_or_daemon_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = DaemonClient::new(dir.path().join("missing.sock"));
+        assert!(cmd_scan(&client, None, false).await.is_err());
+        assert!(cmd_scan(&client, Some(dir.path().display().to_string()), false).await.is_err());
+    }
 
     #[test]
     fn test_normalize_cli_mode_accepts_native_modes() {

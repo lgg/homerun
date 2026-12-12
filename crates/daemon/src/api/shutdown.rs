@@ -186,6 +186,7 @@ async fn drain_and_shutdown(state: &AppState, preserve_services: bool) -> anyhow
         Ok(barrier) => barrier,
         Err(error) => {
             state.runner_manager.cancel_shutdown_operation().await;
+            state.scan_state.reopen_after_aborted_shutdown().await;
             state.reopen_mutation_admission();
             drop(admitted);
             for id in stopped {
