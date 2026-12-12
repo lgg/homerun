@@ -808,11 +808,16 @@ impl RunnerManager {
                     }
                     tracing::warn!(runner_id = %rid, "Orphan work directory unavailable; refusing termination");
                 } else {
-                    match identity.is_current().await {
+                    let current = match work_dir.as_ref() {
+                        Some(directory) => crate::platform::process::runner_process_identity(directory, pid)
+                            .await.map(|current| current == Some(identity)),
+                        None => Err(anyhow::anyhow!("Reattached runner work directory unavailable")),
+                    };
+                    match current {
                         Ok(false) => break,
                         Ok(true) => {}
                         Err(error) => {
-                            tracing::warn!(runner_id = %rid, %error, "Orphan status unavailable")
+                            tracing::warn!(runner_id = %rid, %error, "Orphan ownership unavailable")
                         }
                     }
                 }

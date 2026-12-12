@@ -71,9 +71,12 @@ fn matches_runner_script(arg: &std::ffi::OsStr, script: &Path) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessIdentity {
     pub pid: u32,
+    #[cfg(windows)]
     started_at: u64,
     root_script: bool,
     listener: bool,
+    #[cfg(unix)]
+    birth: u64,
 }
 
 fn is_shell(name: &str) -> bool {
@@ -121,10 +124,18 @@ async fn discover_runner_processes(runner_dir: &Path) -> Result<Vec<ProcessIdent
                     .is_some_and(runner_binary_name)
             });
             if is_script || is_runner {
+                #[cfg(unix)]
+                let birth = match native_process_birth(pid.as_u32())? {
+                    Some(birth) => birth,
+                    None => continue,
+                };
                 matches.push(ProcessIdentity {
                     pid: pid.as_u32(),
+                    #[cfg(windows)]
                     started_at: process.start_time(),
                     root_script: is_script,
+                    #[cfg(unix)]
+                    birth,
                     listener: is_runner && process.exe().and_then(Path::file_name)
                         .and_then(|name| name.to_str()).is_some_and(|name| {
                             name.eq_ignore_ascii_case("Runner.Listener")
@@ -136,10 +147,10 @@ async fn discover_runner_processes(runner_dir: &Path) -> Result<Vec<ProcessIdent
         // A Worker alone is not a listening runner. Prefer the actual listener
         // over the wrapper when selecting a reattachment monitor.
         matches.sort_unstable_by_key(|identity| (!identity.listener, !identity.root_script, identity.pid));
-        matches
+        Ok::<_, anyhow::Error>(matches)
     })
     .await
-    .context("Process discovery task failed")
+    .context("Process discovery task failed")?
 }
 
 pub async fn find_runner_pids(dir_str: &str) -> Result<Vec<u32>> {
@@ -199,14 +210,63 @@ pub async fn runner_process_identity(
     runner_dir: &Path,
     pid: u32,
 ) -> Result<Option<ProcessIdentity>> {
-    Ok(discover_runner_processes(runner_dir)
+    let identity = discover_runner_processes(runner_dir)
         .await?
         .into_iter()
-        .find(|identity| identity.pid == pid))
+        .find(|identity| identity.pid == pid && identity.listener);
+    #[cfg(unix)]
+    if let Some(identity) = identity {
+        let scope = read_native_run_scope(runner_dir)?
+            .context("Missing persisted ownership for the reattached listener")?;
+        if !identity.is_current().await? {
+            return Ok(None);
+        }
+        anyhow::ensure!(native_scope_member(pid, &scope)?, "Reattached listener ownership changed");
+        if !identity.is_current().await? {
+            return Ok(None);
+        }
+    }
+    Ok(identity)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_birth_from_stat(contents: &str) -> Result<Option<u64>> {
+    let (_, tail) = contents.rsplit_once(')').context("Invalid Linux process stat")?;
+    let mut fields = tail.split_whitespace();
+    let state = fields.next().context("Missing process state")?;
+    if matches!(state, "Z" | "X" | "x") {
+        return Ok(None);
+    }
+    // Field 22, starttime, is in kernel clock ticks, not wall-clock seconds.
+    Ok(Some(fields.nth(18).context("Missing process birth ticks")?.parse()?))
+}
+
+#[cfg(target_os = "linux")]
+fn native_process_birth(pid: u32) -> Result<Option<u64>> {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(contents) => linux_birth_from_stat(&contents),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            || error.raw_os_error() == Some(libc::ESRCH) => Ok(None),
+        Err(error) => Err(error).context("Cannot inspect Linux process birth"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn native_process_birth(pid: u32) -> Result<Option<u64>> {
+    Ok(macos_identity::Identity::read(pid)?.map(|identity| identity.unique_id()))
 }
 
 impl ProcessIdentity {
     pub async fn is_current(self) -> Result<bool> {
+        #[cfg(unix)]
+        {
+            tokio::task::spawn_blocking(move || {
+                Ok(native_process_birth(self.pid)? == Some(self.birth))
+            })
+            .await
+            .context("Native process birth inspection failed")?
+        }
+        #[cfg(windows)]
         let start = tokio::task::spawn_blocking(move || {
             use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
             let pid = Pid::from_u32(self.pid);
@@ -225,6 +285,7 @@ impl ProcessIdentity {
         })
         .await
         .context("Process identity inspection failed")?;
+        #[cfg(windows)]
         match start {
             Some((started_at, zombie)) => Ok(!zombie && started_at == self.started_at),
             None if process_is_alive(self.pid).await? => {
@@ -720,6 +781,8 @@ mod macos_identity {
     }
 
     impl Identity {
+        pub(super) fn unique_id(self) -> u64 { self.unique_id }
+
         pub(super) fn read(pid: u32) -> Result<Option<Self>> {
             let raw = i32::try_from(pid)?;
             anyhow::ensure!(raw > 0, "Invalid native process ID");
@@ -843,6 +906,10 @@ mod macos_identity {
         system.refresh_processes_specifics(
             ProcessesToUpdate::All, true,
             ProcessRefreshKind::nothing().with_environ(UpdateKind::Always),
+        );
+        anyhow::ensure!(
+            system.process(Pid::from_u32(std::process::id())).is_some(),
+            "Darwin process enumeration did not include the current daemon"
         );
         let mut found = false;
         for (pid, process) in system.processes() {
@@ -1253,6 +1320,15 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn linux_birth_uses_kernel_ticks_and_rejects_zombies() {
+        let fields = (1..=18).map(|n| n.to_string()).collect::<Vec<_>>().join(" ");
+        assert_eq!(linux_birth_from_stat(&format!("17 (name) S {fields} 123456 0")).unwrap(), Some(123456));
+        assert_eq!(linux_birth_from_stat("17 (name) Z").unwrap(), None);
+        assert!(linux_birth_from_stat("17 (name) S 1").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn native_scope_requires_exact_environment_entry() {
         assert!(environment_contains_scope(b"OTHER=x\0HOMERUN_PROCESS_SCOPE=fixture\0", "fixture"));
         assert!(!environment_contains_scope(b"OTHER=HOMERUN_PROCESS_SCOPE=fixture\0", "fixture"));
@@ -1349,6 +1425,9 @@ mod tests {
     #[tokio::test]
     async fn stale_identity_does_not_match_live_pid() {
         let pid = std::process::id();
+        #[cfg(unix)]
+        let birth = native_process_birth(pid).unwrap().unwrap();
+        #[cfg(windows)]
         let started_at = tokio::task::spawn_blocking(move || {
             use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
             let pid = Pid::from_u32(pid);
@@ -1364,13 +1443,19 @@ mod tests {
         .unwrap();
         let identity = ProcessIdentity {
             pid,
+            #[cfg(windows)]
             started_at,
+            #[cfg(unix)]
+            birth,
             root_script: false,
             listener: false,
         };
         assert!(identity.is_current().await.unwrap());
         assert!(!ProcessIdentity {
+            #[cfg(windows)]
             started_at: started_at.saturating_add(1),
+            #[cfg(unix)]
+            birth: birth.wrapping_add(1),
             ..identity
         }
         .is_current()
