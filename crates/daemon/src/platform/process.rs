@@ -340,13 +340,13 @@ fn linux_session_live_members(leader: u32) -> Result<(bool, bool)> {
         if pid == leader {
             continue;
         }
-        let contents = match std::fs::read_to_string(entry.path().join("stat")) {
+        let contents = match std::fs::read(entry.path().join("stat")) {
             Ok(contents) => contents,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound
                 || error.raw_os_error() == Some(libc::ESRCH) => continue,
             Err(error) => return Err(error.into()),
         };
-        let (live, group, session) = linux_stat_group(&contents)?;
+        let (live, group, session) = linux_stat_group(&String::from_utf8_lossy(&contents))?;
         if live && session == leader {
             if group == leader {
                 group_live = true;
@@ -381,9 +381,12 @@ pub async fn supervise_owned_linux_group(
             }
             let (live, outside_group) =
                 tokio::task::spawn_blocking(move || linux_session_live_members(pid)).await??;
+            if graceful_at.is_some_and(|start| start.elapsed() >= Duration::from_secs(5)) {
+                signal_owned_linux_group(pid, libc::SIGKILL)?;
+            }
             if outside_group {
-                // A descendant changed group within the session. Do not
-                // signal an unanchored numeric group that may have been reused.
+                // Clean up the anchored group, but do not claim termination
+                // or signal an unanchored numeric group.
                 anyhow::bail!("Live processes in another group of owned session {pid}");
             }
             if exited && !live {
@@ -392,9 +395,6 @@ pub async fn supervise_owned_linux_group(
                 let (live, outside_group) =
                     tokio::task::spawn_blocking(move || linux_session_live_members(pid)).await??;
                 return Ok(!live && !outside_group);
-            }
-            if graceful_at.is_some_and(|start| start.elapsed() >= Duration::from_secs(5)) {
-                signal_owned_linux_group(pid, libc::SIGKILL)?;
             }
             Ok(false)
         }.await;

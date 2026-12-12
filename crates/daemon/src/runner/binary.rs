@@ -71,10 +71,9 @@ pub async fn get_latest_runner_version() -> Result<String> {
 
     let tag = release.tag_name;
     let version = tag.strip_prefix('v').unwrap_or(&tag).to_string();
-    if version.split('.').count() != 3
-        || !version
-            .split('.')
-            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    if crate::updater::parse_runner_version(&version).is_none()
+        || version.trim() != version
+        || version.starts_with('v')
     {
         anyhow::bail!("Unexpected runner version tag");
     }

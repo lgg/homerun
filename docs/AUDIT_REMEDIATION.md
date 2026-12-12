@@ -93,3 +93,7 @@ All 52 original acceptance items remain open in their Issues. This tracker recor
 5. Validate complete branch with local tests and formatting where available, then use one final CI cycle per the repository policy. Merge only after required checks pass; close Issues only after their acceptance criteria are met. Preserve immutable v0.12.15.
 
 No actual coverage percentage is asserted.
+
+## Continuation checkpoint
+
+Starting revision: `e129ce22e82c1d9e3190476343564063a27a0b86` (12 implemented/unverified, 33 partial, 7 open). This continuation touched all seven previously open findings and added further implementation/test work on 51.3, 56.9 and 56.10. Only 56.9 moved from partial to implemented/unverified; the three isolated setup shell regressions passed locally using files whose Git blob IDs matched the branch. This is not a native daemon startup test. All other new regression suites remain unexecuted. The control review covered the changed source paths and release gates, not a complete independent whole-repository audit. Keep all original issue acceptance criteria open. No remote CI, release or image publication was triggered.
