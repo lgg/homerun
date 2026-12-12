@@ -3,7 +3,6 @@ description: Run all native application quality checks on the selected platform
 runs:
   using: composite
   steps:
-    - uses: ./.github/actions/setup-build
     - name: Verify versions and lockfiles
       shell: bash
       run: |
@@ -13,29 +12,42 @@ runs:
     - name: Release orchestration regression tests
       shell: bash
       run: python3 -m unittest discover -s scripts/ci -p 'test_*.py'
-    - name: Check formatting
-      shell: bash
-      run: |
-        cargo fmt --all -- --check
-        cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
     - name: Frontend tests and build
       shell: bash
       working-directory: apps/desktop
       run: |
         npm run test:coverage
         npm run build
-    - name: Dependency audit
+    - name: Install pinned coverage tool
       if: runner.os == 'Linux'
-      working-directory: apps/desktop
       shell: bash
-      run: npm audit --audit-level=high
-    - name: Repository checks
+      run: cargo install cargo-llvm-cov --version 0.9.4 --locked
+    - name: Run Rust tests and measure Linux workspace coverage
       if: runner.os == 'Linux'
       shell: bash
       run: |
-        pipx install pre-commit
-        SKIP=no-commit-to-branch,cargo-test,cargo-clippy pre-commit run --all-files --show-diff-on-failure
-    - name: Run Rust tests
+        mkdir -p "$RUNNER_TEMP/homerun-coverage"
+        cargo llvm-cov --locked --workspace --all-targets --no-fail-fast --lcov --output-path "$RUNNER_TEMP/homerun-coverage/"workspace.info
+    - name: Exercise delegated Linux process containment
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Run the actual ignored acceptance fixture inside a transient,
+        # delegated service as the runner account, not as root.
+        sudo systemd-run --wait --pipe --collect \
+          --property=Delegate=yes --property=User="$(id -un)" \
+          --property=WorkingDirectory="$GITHUB_WORKSPACE" \
+          --setenv="PATH=$PATH" --setenv="HOME=$HOME" \
+          --setenv="CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
+          --setenv="RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+          bash -c 'set -euo pipefail
+            cg=$(sed -n "s/^0:://p" /proc/self/cgroup)
+            test -n "$cg"
+            export HOMERUN_CGROUP_ROOT="/sys/fs/cgroup$cg"
+            cargo test --locked -p homerund linux_delegated_cgroup_ -- --ignored --nocapture'
+    - name: Run Rust tests on other platforms
+      if: runner.os != 'Linux'
       shell: bash
       run: cargo test --locked --workspace --all-targets --no-fail-fast
     - name: Run Rust clippy
@@ -48,18 +60,122 @@ runs:
       working-directory: apps/desktop
       shell: bash
       run: npm run prepare-sidecar
-    - name: Test Tauri crate
+    - name: Test Tauri crate and measure Linux bridge coverage
+      if: runner.os == 'Linux'
+      shell: bash
+      run: cargo llvm-cov --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --lcov --output-path "$RUNNER_TEMP/homerun-coverage/tauri.info"
+    - name: Test Tauri crate on other platforms
+      if: runner.os != 'Linux'
       shell: bash
       run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets
+    - name: Measure and compare independent coverage floors
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 scripts/ci/coverage-gate.py --workspace "$RUNNER_TEMP/homerun-coverage/"workspace.info --tauri "$RUNNER_TEMP/homerun-coverage/"tauri.info --frontend apps/desktop/coverage/lcov.info --baseline scripts/ci/coverage-baseline.json --candidate "$RUNNER_TEMP/homerun-coverage/"baseline-candidate.json --require-baseline --revision "$(git rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+    - name: Upload independent coverage measurements
+      if: runner.os == 'Linux'
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: measured-coverage
+        path: |
+          ${{ runner.temp }}/homerun-coverage/
+          apps/desktop/coverage/lcov.info
+        if-no-files-found: error
+        retention-days: 14
+        overwrite: true
     - name: Lint Tauri crate
       shell: bash
       run: cargo clippy --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --all-features -- -D warnings
     - name: Upload frontend coverage
       if: runner.os == 'Linux'
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: frontend-coverage
         path: apps/desktop/coverage/lcov.info
         if-no-files-found: error
         retention-days: 14
         overwrite: true
+
+    # Mandatory checks run even when an earlier build/test fails, so a
+    # formatting defect does not hide compiler or platform diagnostics.
+    - name: Check formatting
+      id: rust-format
+      if: always() && !cancelled()
+      shell: bash
+      run: |
+        status=0
+        cargo fmt --all -- --check || status=1
+        cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check || status=1
+        exit "$status"
+    - name: Capture Rust formatting remediation
+      if: always() && !cancelled() && runner.os == 'Linux' && steps.rust-format.outcome == 'failure'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Work on an isolated copy of the exact source revision. Never
+        # substitute formatted bytes for the revision being tested.
+        scratch=$(mktemp -d)
+        trap 'rm -rf "$scratch"' EXIT
+        git archive HEAD | tar -xf - -C "$scratch"
+        (
+          cd "$scratch"
+          cargo fmt --all
+          cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml
+        )
+        python3 - "$scratch" "$RUNNER_TEMP/homerun-rust-format.patch" <<'PY'
+        import difflib
+        from pathlib import Path
+        import subprocess
+        import sys
+
+        root = Path(sys.argv[1])
+        output = Path(sys.argv[2])
+        paths = subprocess.check_output(["git", "ls-files", "-z", "--", "*.rs"])
+        with output.open("w", encoding="utf-8", newline="") as patch:
+            for name in paths.decode("utf-8").split("\0"):
+                if not name:
+                    continue
+                old = subprocess.check_output(["git", "show", f"HEAD:{name}"]).decode("utf-8")
+                new = (root / name).read_bytes().decode("utf-8")
+                if old != new:
+                    patch.writelines(difflib.unified_diff(
+                        old.splitlines(keepends=True),
+                        new.splitlines(keepends=True),
+                        fromfile=f"a/{name}",
+                        tofile=f"b/{name}",
+                    ))
+        PY
+        test -s "$RUNNER_TEMP/homerun-rust-format.patch"
+    - name: Upload Rust formatting remediation
+      if: always() && !cancelled() && runner.os == 'Linux' && steps.rust-format.outcome == 'failure'
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: rust-format-remediation
+        path: ${{ runner.temp }}/homerun-rust-format.patch
+        if-no-files-found: error
+        retention-days: 14
+        overwrite: true
+    - name: Repository checks
+      if: always() && !cancelled() && runner.os == 'Linux'
+      shell: bash
+      run: |
+        pipx install pre-commit
+        # The workspace formatter already ran as a mandatory check above.
+        SKIP=no-commit-to-branch,cargo-test,cargo-clippy,cargo-fmt pre-commit run --all-files --show-diff-on-failure
+    - name: Dependency audit
+      if: always() && !cancelled() && runner.os == 'Linux'
+      working-directory: apps/desktop
+      shell: bash
+      run: npm audit --audit-level=high
+    - name: Rust dependency advisory audit
+      if: always() && !cancelled() && runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo install cargo-audit --version 0.23.0 --locked
+        status=0
+        cargo audit --file Cargo.lock || status=1
+        cargo audit --file apps/desktop/src-tauri/Cargo.lock || status=1
+        exit "$status"

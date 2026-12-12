@@ -160,7 +160,7 @@ async fn test_login_poll_denial_is_terminal() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("Authorization denied by user."));
-    assert!(error.to_string().contains("401"));
+    assert!(error.to_string().contains("(403)"));
 }
 
 #[tokio::test]
@@ -179,11 +179,13 @@ async fn test_login_poll_returns_authorized_user_and_rejects_wrong_code() {
         .await;
     let client = DaemonClient::new(mock.socket_path().clone());
     let flow = client.start_device_flow().await.unwrap();
-    let wrong = client.poll_device_flow("wrong-code", flow.interval).await;
-    assert!(wrong
+    let wrong = client
+        .poll_device_flow("wrong-code", flow.interval)
+        .await
         .unwrap_err()
-        .to_string()
-        .contains("Invalid device code"));
+        .to_string();
+    assert!(wrong.contains("Invalid device code"));
+    assert!(wrong.contains("(401)"));
     let auth = client
         .poll_device_flow(&flow.device_code, flow.interval)
         .await

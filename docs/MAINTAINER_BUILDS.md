@@ -55,8 +55,12 @@ another platform is building.
 
 Open the affected run and choose **Re-run failed jobs**. Retry every cancelled
 allocation; leave queued and running jobs alone, and preserve successful runs.
-A successful platform's artifacts are reused by the publisher. If an artifact
-has expired, dispatch only the affected platform workflow against the same tag.
+Recovery inspects all matching successful runs and reuses one with every required
+artifact retained. If no eligible artifact remains, it dispatches only the affected
+platform against the same tag, unless a matching run is already active. The publisher
+serializes across tags and rechecks newer published releases before promoting Latest.
+GitHub may replace a pending concurrency-group run; use manual publication recovery
+for a tag whose trigger was superseded.
 
 For example, to retry a completed failed or cancelled ARM64 workflow run:
 

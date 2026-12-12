@@ -201,7 +201,7 @@ fn show_mini_window(app: &AppHandle, win: &WebviewWindow) -> Result<(), String> 
     // and successfully shown. This prevents a failed mini activation from
     // leaving the user with no visible application window.
     if let Some(main_win) = app.get_webview_window(MAIN_LABEL) {
-        let _ = main_win.hide();
+        main_win.hide().map_err(|e| e.to_string())?;
     }
 
     Ok(())
@@ -210,7 +210,7 @@ fn show_mini_window(app: &AppHandle, win: &WebviewWindow) -> Result<(), String> 
 /// Toggle the mini always-on-top window. Creates it on first call.
 pub fn toggle_mini_window(app: &AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window(MINI_LABEL) {
-        if win.is_visible().unwrap_or(false) {
+        if win.is_visible().map_err(|e| e.to_string())? {
             // If the OS still reports an off-screen window as visible (for
             // example after disconnecting a monitor), recover it instead of
             // toggling back to the main window. One click should make the mini
@@ -220,17 +220,12 @@ pub fn toggle_mini_window(app: &AppHandle) -> Result<(), String> {
                 win.unminimize().map_err(|e| e.to_string())?;
                 win.set_focus().map_err(|e| e.to_string())?;
                 if let Some(main_win) = app.get_webview_window(MAIN_LABEL) {
-                    let _ = main_win.hide();
+                    main_win.hide().map_err(|e| e.to_string())?;
                 }
                 return Ok(());
             }
 
-            win.hide().map_err(|e| e.to_string())?;
-            if let Some(main_win) = app.get_webview_window(MAIN_LABEL) {
-                let _ = main_win.show();
-                let _ = main_win.unminimize();
-                let _ = main_win.set_focus();
-            }
+            show_main_window(app)?;
         } else {
             show_mini_window(app, &win)?;
         }
@@ -265,24 +260,32 @@ pub fn toggle_mini_window(app: &AppHandle) -> Result<(), String> {
 
 /// Hide all windows (main + mini) so only the tray icon remains.
 pub fn hide_all_windows(app: &AppHandle) -> Result<(), String> {
-    if let Some(main) = app.get_webview_window(MAIN_LABEL) {
-        let _ = main.hide();
+    let mut failures = Vec::new();
+    for label in [MAIN_LABEL, MINI_LABEL, TRAY_PANEL_LABEL] {
+        if let Some(window) = app.get_webview_window(label) {
+            if let Err(error) = window.hide() {
+                failures.push(format!("{label}: {error}"));
+            }
+        }
     }
-    if let Some(mini) = app.get_webview_window(MINI_LABEL) {
-        let _ = mini.hide();
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
     }
-    if let Some(tray) = app.get_webview_window(TRAY_PANEL_LABEL) {
-        let _ = tray.hide();
-    }
-    Ok(())
+}
+
+/// Keep the source visible unless activation of the destination succeeded.
+fn switch_visible_window(
+    activate: impl FnOnce() -> Result<(), String>,
+    hide_source: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    activate()?;
+    hide_source()
 }
 
 /// Show and focus the main window, recreating it if the user closed it.
 pub fn show_main_window(app: &AppHandle) -> Result<(), String> {
-    if let Some(mini) = app.get_webview_window(MINI_LABEL) {
-        let _ = mini.hide();
-    }
-
     let main = match app.get_webview_window(MAIN_LABEL) {
         Some(main) => main,
         None => {
@@ -297,10 +300,23 @@ pub fn show_main_window(app: &AppHandle) -> Result<(), String> {
         }
     };
 
-    main.show().map_err(|e| e.to_string())?;
-    main.unminimize().map_err(|e| e.to_string())?;
-    main.set_focus().map_err(|e| e.to_string())?;
-    Ok(())
+    switch_visible_window(
+        || {
+            main.show().map_err(|e| e.to_string())?;
+            main.unminimize().map_err(|e| e.to_string())?;
+            main.set_focus().map_err(|e| e.to_string())?;
+            if !main.is_visible().map_err(|e| e.to_string())? {
+                return Err("Main window is not visible".into());
+            }
+            Ok(())
+        },
+        || {
+            if let Some(mini) = app.get_webview_window(MINI_LABEL) {
+                mini.hide().map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        },
+    )
 }
 
 /// Toggle the tray dropdown panel. Position it below the tray icon.
@@ -317,9 +333,12 @@ pub fn toggle_tray_panel_window(
         if win.is_visible().unwrap_or(false) {
             let _ = win.hide();
         } else {
-            let _ = position_near_tray(&win, tray_center_x, tray_top_y, tray_bottom_y);
-            let _ = win.show();
-            let _ = win.set_focus();
+            if let Err(error) = position_near_tray(&win, tray_center_x, tray_top_y, tray_bottom_y)
+                .and_then(|_| win.show().map_err(|e| e.to_string()))
+                .and_then(|_| win.set_focus().map_err(|e| e.to_string()))
+            {
+                eprintln!("Cannot activate tray panel: {error}");
+            }
         }
         return;
     }
@@ -338,8 +357,11 @@ pub fn toggle_tray_panel_window(
         .visible(false); // start hidden, position first
 
     if let Ok(win) = builder.build() {
-        let _ = position_near_tray(&win, tray_center_x, tray_top_y, tray_bottom_y);
-        let _ = win.show();
+        if let Err(error) = position_near_tray(&win, tray_center_x, tray_top_y, tray_bottom_y)
+            .and_then(|_| win.show().map_err(|e| e.to_string()))
+        {
+            eprintln!("Cannot activate tray panel: {error}");
+        }
 
         // Hide on blur
         let app_handle = app.clone();
@@ -356,39 +378,84 @@ pub fn toggle_tray_panel_window(
 /// Position the tray panel near the tray icon.
 /// On macOS (top menu bar): panel appears below the icon.
 /// On Windows (bottom taskbar): panel appears above the icon.
+fn tray_position(
+    area: ScreenRect,
+    panel: PhysicalSize<u32>,
+    center_x: i32,
+    top_y: i32,
+    bottom_y: i32,
+) -> PhysicalPosition<i32> {
+    let center_y = (i64::from(top_y) + i64::from(bottom_y)) / 2;
+    let above = i64::from(top_y) - i64::from(panel.height);
+    let below = i64::from(bottom_y);
+    // Prefer the side of the icon that has more available work area.
+    let available_above = i64::from(top_y) - i64::from(area.y);
+    let available_below = area.bottom() - i64::from(bottom_y);
+    let y = if center_y >= area.bottom() || available_above > available_below {
+        above
+    } else {
+        below
+    };
+    // Side taskbars place the icon outside the horizontal work-area
+    // boundary. Anchor vertically at the icon rather than above/below it.
+    let (x, y) = if i64::from(center_x) < i64::from(area.x) {
+        (i64::from(area.x), center_y - i64::from(panel.height) / 2)
+    } else if i64::from(center_x) >= area.right() {
+        (
+            area.right() - i64::from(panel.width),
+            center_y - i64::from(panel.height) / 2,
+        )
+    } else {
+        (i64::from(center_x) - i64::from(panel.width) / 2, y)
+    };
+    PhysicalPosition::new(
+        clamp_axis(
+            x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            panel.width,
+            area.x,
+            area.width,
+            0,
+        ),
+        clamp_axis(
+            y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            panel.height,
+            area.y,
+            area.height,
+            0,
+        ),
+    )
+}
+
+fn tray_panel_size(area: ScreenRect, scale: f64) -> PhysicalSize<u32> {
+    PhysicalSize::new(
+        ((TRAY_PANEL_WIDTH * scale).round() as u32).min(area.width),
+        ((TRAY_PANEL_HEIGHT * scale).round() as u32).min(area.height),
+    )
+}
+
 fn position_near_tray(
     win: &tauri::WebviewWindow,
     tray_center_x: i32,
     tray_top_y: i32,
     tray_bottom_y: i32,
-) -> Result<(), tauri::Error> {
-    let scale = win.scale_factor().unwrap_or(1.0);
-    let panel_width = (TRAY_PANEL_WIDTH * scale) as i32;
-    let panel_height = (TRAY_PANEL_HEIGHT * scale) as i32;
-    let x = tray_center_x - panel_width / 2;
-
-    // Get actual window size in physical pixels (accounts for DPI scaling)
-    let actual_height = win
-        .outer_size()
-        .map(|s| s.height as i32)
-        .unwrap_or(panel_height);
-
-    // Determine if tray icon is in the bottom half of the screen.
-    // If so, position the panel above the tray icon instead of below.
-    let y = if let Ok(Some(monitor)) = win.primary_monitor() {
-        let screen_height = monitor.size().height as i32;
-        if tray_top_y > screen_height / 2 {
-            // Bottom taskbar — panel above the tray icon
-            tray_top_y - actual_height
-        } else {
-            // Top menu bar — panel below the tray icon
-            tray_bottom_y
-        }
-    } else {
-        tray_bottom_y
-    };
-
-    win.set_position(PhysicalPosition::new(x, y))?;
+) -> Result<(), String> {
+    let center_y = (f64::from(tray_top_y) + f64::from(tray_bottom_y)) / 2.0;
+    let monitor = win
+        .monitor_from_point(f64::from(tray_center_x), center_y)
+        .map_err(|e| e.to_string())?
+        .or(win.primary_monitor().map_err(|e| e.to_string())?)
+        .ok_or_else(|| "No monitor available for tray panel".to_string())?;
+    let area = work_area_rect(&monitor);
+    let panel = tray_panel_size(area, monitor.scale_factor());
+    win.set_size(panel).map_err(|e| e.to_string())?;
+    win.set_position(tray_position(
+        area,
+        panel,
+        tray_center_x,
+        tray_top_y,
+        tray_bottom_y,
+    ))
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -457,5 +524,81 @@ mod tests {
     fn clamp_axis_supports_valid_negative_origin_monitors() {
         assert_eq!(clamp_axis(-1500, 280, -1920, 1920, 12), -1500);
         assert_eq!(clamp_axis(-2500, 280, -1920, 1920, 12), -1908);
+    }
+}
+
+#[cfg(test)]
+mod transition_regressions {
+    use super::*;
+
+    #[test]
+    fn failed_activation_does_not_hide_source() {
+        let hidden = std::cell::Cell::new(false);
+        assert!(switch_visible_window(
+            || Err("focus failed".into()),
+            || {
+                hidden.set(true);
+                Ok(())
+            },
+        )
+        .is_err());
+        assert!(!hidden.get());
+        switch_visible_window(
+            || Ok(()),
+            || {
+                hidden.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(hidden.get());
+    }
+
+    #[test]
+    fn side_taskbars_anchor_panel_at_icon_height_and_inside_work_area() {
+        let area = ScreenRect {
+            x: -1800,
+            y: -100,
+            width: 1680,
+            height: 1000,
+        };
+        let panel = tray_panel_size(area, 1.5);
+        assert_eq!(panel, PhysicalSize::new(450, 300));
+        assert_eq!(
+            tray_position(area, panel, -1850, 400, 440),
+            PhysicalPosition::new(-1800, 270)
+        );
+        assert_eq!(
+            tray_position(area, panel, -60, 400, 440),
+            PhysicalPosition::new(-570, 270)
+        );
+        assert_eq!(tray_panel_size(area, 1.0), PhysicalSize::new(300, 200));
+        assert_eq!(
+            tray_panel_size(
+                ScreenRect {
+                    x: 0,
+                    y: 0,
+                    width: 100,
+                    height: 80
+                },
+                2.0
+            ),
+            PhysicalSize::new(100, 80)
+        );
+    }
+
+    #[test]
+    fn tray_panel_clamps_to_monitor_work_area() {
+        let area = ScreenRect {
+            x: -1920,
+            y: -100,
+            width: 1920,
+            height: 1040,
+        };
+        let panel = PhysicalSize::new(450, 300);
+        let bottom = tray_position(area, panel, -10, 940, 980);
+        assert_eq!(bottom, PhysicalPosition::new(-450, 640));
+        let top = tray_position(area, panel, -1910, -140, -100);
+        assert_eq!(top, PhysicalPosition::new(-1920, -100));
     }
 }

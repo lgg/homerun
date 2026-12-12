@@ -1,7 +1,10 @@
+#[cfg(windows)]
+#[path = "../../../../crates/ipc_identity.rs"]
+mod ipc_identity;
+#[path = "../../../../crates/ipc_probe.rs"]
+mod ipc_probe;
 use futures::{stream::SplitStream, StreamExt};
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
-use std::path::Path;
 use std::path::PathBuf;
 use tokio_tungstenite::WebSocketStream;
 
@@ -33,6 +36,8 @@ pub struct ContainerConfig {
     pub image: String,
     #[serde(default)]
     pub extra_env: Vec<(String, String)>,
+    #[serde(default)]
+    pub secret_env: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,6 +145,8 @@ pub struct CompletedJob {
     pub error_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub latest_attempt: Option<RunAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_attempt: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,6 +163,8 @@ pub struct JobHistoryEntry {
     pub steps: Vec<StepInfo>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub latest_attempt: Option<RunAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_attempt: Option<u32>,
     #[serde(default)]
     pub job_number: u32,
 }
@@ -248,6 +257,7 @@ pub struct DockerStatusResponse {
 pub struct RunStatusResponse {
     pub status: String,
     pub conclusion: Option<String>,
+    pub run_attempt: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -374,7 +384,7 @@ impl tower::Service<hyper::Uri> for UnixConnector {
     fn call(&mut self, _uri: hyper::Uri) -> Self::Future {
         let path = self.socket_path.clone();
         Box::pin(async move {
-            let stream = tokio::net::UnixStream::connect(path).await?;
+            let stream = ipc_probe::connect_verified(&path).await?;
             Ok(hyper_util::rt::TokioIo::new(stream))
         })
     }
@@ -405,7 +415,7 @@ impl tower::Service<hyper::Uri> for NamedPipeConnector {
     fn call(&mut self, _uri: hyper::Uri) -> Self::Future {
         let pipe_name = self.pipe_name.clone();
         Box::pin(async move {
-            let client = tokio::net::windows::named_pipe::ClientOptions::new().open(&pipe_name)?;
+            let client = ipc_identity::open_verified_pipe(&pipe_name)?;
             Ok(hyper_util::rt::TokioIo::new(client))
         })
     }
@@ -446,7 +456,21 @@ impl DaemonClient {
         }
         #[cfg(windows)]
         {
-            Ok(Self::new_pipe(r"\\.\pipe\homerun-daemon".to_string()))
+            Ok(Self::new_pipe(
+                ipc_identity::pipe_name().map_err(|error| error.to_string())?,
+            ))
+        }
+    }
+
+    /// A stalled health response does not imply the endpoint is absent.
+    pub async fn may_start_daemon(&self) -> bool {
+        #[cfg(unix)]
+        {
+            ipc_probe::may_start(&self.socket_path).await
+        }
+        #[cfg(windows)]
+        {
+            ipc_probe::may_start(&self.pipe_name).await
         }
     }
 
@@ -454,20 +478,18 @@ impl DaemonClient {
     pub fn socket_exists(&self) -> bool {
         #[cfg(unix)]
         {
-            self.socket_path.exists()
+            match std::fs::symlink_metadata(&self.socket_path) {
+                Ok(_) => true,
+                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+            }
         }
         #[cfg(windows)]
         {
-            tokio::net::windows::named_pipe::ClientOptions::new()
-                .open(&self.pipe_name)
-                .is_ok()
+            match ipc_identity::open_verified_pipe(&self.pipe_name) {
+                Ok(_) => true,
+                Err(error) => !ipc_probe::windows_pipe_absent(&error),
+            }
         }
-    }
-
-    /// Return the socket path.
-    #[cfg(unix)]
-    pub fn socket_path(&self) -> &Path {
-        &self.socket_path
     }
 
     /// Create a new client with the same connection parameters.
@@ -531,25 +553,44 @@ impl DaemonClient {
         path: &str,
         body: Option<String>,
     ) -> Result<String, String> {
-        // Bound read-only requests without cancelling lifecycle mutations
-        // whose outcome might otherwise become ambiguous to the user.
+        let seconds = if method == "GET" || path.ends_with("/run-status") {
+            15
+        } else {
+            360
+        };
+        self.request_with_timeout(method, path, body, std::time::Duration::from_secs(seconds))
+            .await
+    }
+
+    async fn request_with_timeout(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<String>,
+        timeout: std::time::Duration,
+    ) -> Result<String, String> {
+        // A timed-out mutation may have been accepted by the daemon.
+        // Never retry it automatically: reconcile state with a subsequent read.
         let read = async {
             let response = self.send_request(method, path, body).await?;
             let status = response.status();
-            let collected = response
-                .into_body()
+            let collected = http_body_util::Limited::new(response.into_body(), 64 * 1024 * 1024)
                 .collect()
                 .await
                 .map_err(|e| format!("Failed to read response body: {e}"))?;
             Ok::<_, String>((status, collected))
         };
-        let (status, collected) = if method == "GET" {
-            tokio::time::timeout(std::time::Duration::from_secs(15), read)
+        let read_only = method == "GET" || path.ends_with("/run-status");
+        let (status, collected) =
+            tokio::time::timeout(timeout, read)
                 .await
-                .map_err(|_| format!("Daemon request timed out: {path}"))??
-        } else {
-            read.await?
-        };
+                .map_err(|_| {
+                    if read_only {
+                        format!("Daemon request timed out: {path}")
+                    } else {
+                        format!("Daemon request timed out: {path}; outcome unknown, refresh state before retrying")
+                    }
+                })??;
         let text = String::from_utf8_lossy(&collected.to_bytes()).to_string();
 
         if !status.is_success() && status.as_u16() != 204 {
@@ -569,7 +610,12 @@ impl DaemonClient {
     where
         F: FnMut(String) + Send,
     {
-        let response = self.send_request("POST", path, Some(body)).await?;
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            self.send_request("POST", path, Some(body)),
+        )
+        .await
+        .map_err(|_| "Timed out waiting for scan response headers".to_string())??;
         let status = response.status();
         if !status.is_success() {
             let collected = tokio::time::timeout(
@@ -765,6 +811,7 @@ impl DaemonClient {
         Ok(())
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub async fn uninstall_service(&self) -> Result<(), String> {
         self.request("POST", "/service/uninstall", None).await?;
         Ok(())
@@ -802,8 +849,26 @@ impl DaemonClient {
         serde_json::from_str(&body).map_err(|e| e.to_string())
     }
 
-    pub async fn rerun_workflow(&self, runner_id: &str, run_url: &str) -> Result<(), String> {
-        let payload = serde_json::json!({ "run_url": run_url }).to_string();
+    pub async fn get_history_snapshot(&self, runner_id: &str) -> Result<HistorySnapshot, String> {
+        let body = self
+            .request(
+                "GET",
+                &format!("/runners/{runner_id}/history/snapshot"),
+                None,
+            )
+            .await?;
+        serde_json::from_str(&body).map_err(|e| e.to_string())
+    }
+
+    pub async fn rerun_workflow(
+        &self,
+        runner_id: &str,
+        run_url: &str,
+        expected_attempt: u32,
+    ) -> Result<(), String> {
+        let payload =
+            serde_json::json!({ "run_url": run_url, "expected_attempt": expected_attempt })
+                .to_string();
         self.request(
             "POST",
             &format!("/runners/{runner_id}/rerun"),
@@ -839,8 +904,10 @@ impl DaemonClient {
         &self,
         runner_id: &str,
         started_at: &str,
+        job_number: Option<u32>,
     ) -> Result<(), String> {
-        let payload = serde_json::json!({ "started_at": started_at }).to_string();
+        let payload =
+            serde_json::json!({ "started_at": started_at, "job_number": job_number }).to_string();
         self.request(
             "DELETE",
             &format!("/runners/{runner_id}/history/entry"),
@@ -911,9 +978,12 @@ impl DaemonClient {
         serde_json::from_str(&body).map_err(|e| e.to_string())
     }
 
-    pub async fn update_preferences(&self, prefs: &Preferences) -> Result<Preferences, String> {
+    pub async fn update_preferences(
+        &self,
+        prefs: &serde_json::Value,
+    ) -> Result<Preferences, String> {
         let body = serde_json::to_string(prefs).map_err(|e| e.to_string())?;
-        let text = self.request("PUT", "/preferences", Some(body)).await?;
+        let text = self.request("PATCH", "/preferences", Some(body)).await?;
         serde_json::from_str(&text).map_err(|e| e.to_string())
     }
 
@@ -931,8 +1001,7 @@ impl DaemonClient {
     /// Returns the number of active runners being stopped during shutdown.
     pub async fn shutdown(&self) -> Result<usize, String> {
         let body = self.request("POST", "/daemon/shutdown", None).await?;
-        let json: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
-        Ok(json["active_runners"].as_u64().unwrap_or(0) as usize)
+        parse_shutdown_response(&body)
     }
 
     pub async fn get_scan_results(&self) -> Result<Option<ScanResults>, String> {
@@ -978,7 +1047,7 @@ impl DaemonClient {
     pub async fn connect_events(
         &self,
     ) -> Result<SplitStream<WebSocketStream<tokio::net::UnixStream>>, String> {
-        let stream = tokio::net::UnixStream::connect(&self.socket_path)
+        let stream = ipc_probe::connect_verified(&self.socket_path)
             .await
             .map_err(|e| format!("Failed to connect to daemon event stream: {e}"))?;
         let (ws_stream, _) = tokio_tungstenite::client_async("ws://localhost/events", stream)
@@ -996,8 +1065,7 @@ impl DaemonClient {
         SplitStream<WebSocketStream<tokio::net::windows::named_pipe::NamedPipeClient>>,
         String,
     > {
-        let stream = tokio::net::windows::named_pipe::ClientOptions::new()
-            .open(&self.pipe_name)
+        let stream = ipc_identity::open_verified_pipe(&self.pipe_name)
             .map_err(|e| format!("Failed to connect to daemon event stream: {e}"))?;
         let (ws_stream, _) = tokio_tungstenite::client_async("ws://localhost/events", stream)
             .await
@@ -1013,6 +1081,57 @@ mod tests {
     use super::*;
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn request_deadline_covers_headers_and_body_without_replaying_mutations() {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Darwin's sockaddr_un has a 104-byte path limit. Its default
+        // TMPDIR may already consume most of that limit on CI.
+        #[cfg(target_os = "macos")]
+        let temp_root = std::path::PathBuf::from("/tmp");
+        #[cfg(not(target_os = "macos"))]
+        let temp_root = std::env::temp_dir();
+        for send_headers in [false, true] {
+            let directory = temp_root.join(format!("homerun-ipc-{}", uuid::Uuid::new_v4()));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&directory)
+                .unwrap();
+            let socket = directory.join("fixture.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = accepted.clone();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                assert!(request.starts_with(b"POST /mutation "));
+                if send_headers {
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial")
+                        .await
+                        .unwrap();
+                }
+                std::future::pending::<()>().await;
+            });
+            let client = DaemonClient::new(socket);
+            let error = client
+                .request_with_timeout("POST", "/mutation", None, Duration::from_millis(250))
+                .await
+                .unwrap_err();
+            assert!(error.contains("outcome unknown"));
+            assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+            server.abort();
+            let _ = server.await;
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn test_default_socket_reports_missing_home() {
         let error = match DaemonClient::default_socket_from_home(None) {
@@ -1021,4 +1140,35 @@ mod tests {
         };
         assert!(error.contains("Cannot determine home directory"));
     }
+}
+
+fn parse_shutdown_response(body: &str) -> Result<usize, String> {
+    let json: serde_json::Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
+    let count = json["active_runners"]
+        .as_u64()
+        .ok_or_else(|| "Invalid shutdown response: missing active_runners".to_string())?;
+    usize::try_from(count).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn shutdown_requires_confirmed_active_runner_count() {
+    assert_eq!(
+        parse_shutdown_response(r#"{"active_runners":0}"#).unwrap(),
+        0
+    );
+    for invalid in [
+        "{}",
+        "not json",
+        r#"{"active_runners":-1}"#,
+        r#"{"active_runners":"0"}"#,
+    ] {
+        assert!(parse_shutdown_response(invalid).is_err());
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistorySnapshot {
+    pub entries: Vec<JobHistoryEntry>,
+    pub persistence_pending: bool,
 }

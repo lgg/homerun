@@ -11,20 +11,50 @@ use tracing_subscriber::EnvFilter;
     about = "HomeRun daemon — manages GitHub Actions self-hosted runners",
     version
 )]
-struct Cli {}
+struct Cli {
+    /// Exercise isolated daemon state and native IPC without touching user data.
+    #[arg(long, value_name = "NEW_DIRECTORY")]
+    package_smoke: Option<std::path::PathBuf>,
+    /// Remove the LaunchAgent from an external process, without running a daemon.
+    #[cfg(target_os = "macos")]
+    #[arg(long)]
+    uninstall_service: bool,
+    #[cfg(windows)]
+    #[arg(long, hide = true, num_args = 2, value_names = ["SCOPE", "PID"])]
+    native_job_guardian: Option<Vec<String>>,
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
     // Parse CLI args (handles --version and --help automatically)
-    Cli::parse();
+    let _cli = Cli::parse();
+    #[cfg(target_os = "macos")]
+    if _cli.uninstall_service {
+        return homerund::platform::service::uninstall_daemon_service();
+    }
+
+    #[cfg(windows)]
+    if let Some(args) = _cli.native_job_guardian.as_ref() {
+        let pid = args[1].parse::<u32>()?;
+        return homerund::platform::process::run_native_job_guardian(&args[0], pid).await;
+    }
+
+    if let Some(directory) = _cli.package_smoke {
+        return homerund::server::package_smoke(directory).await;
+    }
 
     let mut config = homerund::config::Config::try_default()?;
+    // Secure the default state directory before reading any existing
+    // configuration or binding an IPC endpoint within it.
+    config.ensure_private_base_dir()?;
     let config_path = config.config_path();
-    if config_path.try_exists()? {
-        match homerund::config::Config::load(&config_path) {
+    match std::fs::symlink_metadata(&config_path) {
+        Ok(_) => match homerund::config::Config::load(&config_path) {
             Ok(saved) => config = saved,
             Err(error) => return Err(error.context("Cannot load existing configuration")),
-        }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
     config.ensure_dirs()?;
 

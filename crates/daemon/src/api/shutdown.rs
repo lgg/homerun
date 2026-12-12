@@ -6,20 +6,12 @@ use crate::server::AppState;
 pub async fn shutdown_daemon(
     State(state): State<AppState>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
-    let installed = tokio::task::spawn_blocking(crate::platform::service::try_is_daemon_installed)
-        .await
-        .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("Cannot inspect daemon service: {error}") })),
-            )
-        })?
-        .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("Cannot inspect daemon service: {error}") })),
-            )
-        })?;
+    let installed = state.service.installed().await.map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Cannot inspect daemon service: {error}") })),
+        )
+    })?;
     shutdown_with_service_status(state, installed).await
 }
 
@@ -116,11 +108,39 @@ async fn drain_and_shutdown(state: &AppState, preserve_services: bool) -> anyhow
             }
         }
     };
+
+    // An install request admitted before shutdown could have committed
+    // after the initial service-status check. Recheck after draining all
+    // durable mutations, before stopping any runner.
+    if !preserve_services {
+        let service = state.service.installed().await;
+        let failure = match service {
+            Ok(false) => None,
+            Ok(true) => Some(anyhow::anyhow!(
+                "Daemon service was installed during shutdown admission; daemon remains running"
+            )),
+            Err(error) => {
+                Some(error.context("Cannot confirm daemon service state before shutdown"))
+            }
+        };
+        if let Some(error) = failure {
+            state.runner_manager.cancel_shutdown_operation().await;
+            state.reopen_mutation_admission();
+            drop(admitted);
+            return Err(error);
+        }
+    }
+
     let runners = state.runner_manager.list().await;
     let mut stop_futures = Vec::new();
     for runner in runners {
         use crate::runner::{state::RunnerState, types::RunnerMode};
-        if preserve_services && runner.config.mode == RunnerMode::Service {
+        // Only preserve a live runner when the next daemon can reattach
+        // and terminate its persisted scope with identity-bound signals.
+        if preserve_services
+            && runner.config.mode == RunnerMode::Service
+            && crate::platform::process::supports_live_native_reattachment()
+        {
             continue;
         }
         let active = matches!(
@@ -170,12 +190,45 @@ async fn drain_and_shutdown(state: &AppState, preserve_services: bool) -> anyhow
     state.scan_state.cancel_all().await;
     state.scan_state.wait_for_commits().await;
     state.auth.cancel_pending_attempts().await;
+    // Finish producers that already observed completions, including service
+    // mode runners that survive shutdown. Hold the barrier until cancellation.
+    let history = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        state.runner_manager.drain_history_producers(),
+    )
+    .await;
+    let history = match history {
+        Ok(mut barrier) => match state.runner_manager.retry_dirty_history().await {
+            Ok(()) => {
+                *barrier = true;
+                Ok(barrier)
+            }
+            Err(error) => Err(error.context("Cannot persist job history; daemon remains running")),
+        },
+        Err(_) => Err(anyhow::anyhow!(
+            "Timed out draining history producers; daemon remains running"
+        )),
+    };
+    let _history_barrier = match history {
+        Ok(barrier) => barrier,
+        Err(error) => {
+            state.runner_manager.cancel_shutdown_operation().await;
+            state.scan_state.reopen_after_aborted_shutdown().await;
+            state.reopen_mutation_admission();
+            drop(admitted);
+            for id in stopped {
+                state.runner_manager.schedule_recovery(id);
+            }
+            return Err(error);
+        }
+    };
     state.shutdown.cancel();
     Ok(())
 }
 
-/// OS signals and API shutdown share the admission barrier. Service-mode
-/// runners survive an OS-managed daemon restart, unlike app/container runners.
+/// OS signals and API shutdown share the admission barrier. Service runners
+/// may survive an OS-managed restart when identity-bound reattachment is
+/// supported. Otherwise stop them cleanly and preserve desired-running intent.
 pub(crate) async fn shutdown_from_signal(state: &AppState) -> bool {
     if state.shutdown.is_cancelled() {
         return true;
@@ -230,6 +283,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn installed_service_after_initial_check_aborts_before_stopping_runners() {
+        let state = AppState::new_test();
+        assert!(!state.service.installed().await.unwrap());
+        state
+            .runner_manager
+            .begin_shutdown_operation()
+            .await
+            .unwrap();
+        // Model an install admitted before the mutation barrier closed.
+        let axum::Json(installed) = crate::api::service::install_service(State(state.clone()))
+            .await
+            .unwrap();
+        assert_eq!(installed["status"], "installed");
+        let error = drain_and_shutdown(&state, false).await.unwrap_err();
+        assert!(error.to_string().contains("installed during shutdown"));
+        assert!(!state.shutdown.is_cancelled());
+        assert!(state.service.installed().await.unwrap());
+        // Both lifecycle and ordinary mutation admission must be reopened.
+        state
+            .runner_manager
+            .begin_shutdown_operation()
+            .await
+            .unwrap();
+        state.runner_manager.cancel_shutdown_operation().await;
+        let axum::Json(uninstalled) = crate::api::service::uninstall_service(State(state.clone()))
+            .await
+            .unwrap();
+        assert_eq!(uninstalled["status"], "uninstalled");
+        let (status, _) = shutdown_with_service_status(state.clone(), false)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            state.shutdown.cancelled(),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn duplicate_shutdown_cannot_acquire_lifecycle_admission() {
         let state = AppState::new_test();
         state
@@ -250,11 +344,7 @@ mod tests {
         use axum::{body::Body, http::Request};
         use tower::ServiceExt;
         let state = AppState::new_test();
-        let installed =
-            tokio::task::spawn_blocking(crate::platform::service::try_is_daemon_installed)
-                .await
-                .unwrap()
-                .unwrap();
+        let installed = state.service.installed().await.unwrap();
         let response = crate::server::create_router(state)
             .oneshot(
                 Request::builder()

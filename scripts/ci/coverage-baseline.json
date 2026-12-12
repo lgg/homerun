@@ -1,0 +1,44 @@
+{
+  "workspace": {
+    "lines": [
+      20785,
+      26868
+    ],
+    "functions": [
+      2313,
+      2872
+    ],
+    "branches": [
+      0,
+      0
+    ]
+  },
+  "tauri": {
+    "lines": [
+      393,
+      2068
+    ],
+    "functions": [
+      45,
+      448
+    ],
+    "branches": [
+      0,
+      0
+    ]
+  },
+  "frontend": {
+    "lines": [
+      1180,
+      2114
+    ],
+    "functions": [
+      278,
+      649
+    ],
+    "branches": [
+      825,
+      2043
+    ]
+  }
+}

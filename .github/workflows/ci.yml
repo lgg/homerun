@@ -38,7 +38,21 @@ jobs:
           - platform: macOS Intel
             runner: macos-15-intel
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-build
       - uses: ./.github/actions/quality
+      - name: Record verified revision and environment
+        shell: bash
+        env:
+          QUALITY_PLATFORM: ${{ matrix.runner }}
+        run: python3 scripts/ci/quality-receipt.py record
+      - name: Upload quality receipt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: quality-receipt-${{ matrix.runner }}
+          path: ${{ runner.temp }}/homerun-quality-receipt.json
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true

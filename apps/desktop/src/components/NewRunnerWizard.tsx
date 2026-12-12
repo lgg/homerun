@@ -639,7 +639,7 @@ function StepConfigure({
                   {m === "app"
                     ? "Runs as a foreground process. Stops with daemon."
                     : m === "service"
-                      ? "Runs persistently and can be reattached after daemon crashes."
+                      ? "Linux, Windows and supported macOS can reattach a live service runner when ownership is verified. Other systems restore stopped runners on launch when enabled."
                       : disabled
                         ? "Docker isn't reachable right now."
                         : "Runs inside a Docker container for isolation."}

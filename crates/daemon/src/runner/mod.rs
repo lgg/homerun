@@ -1,4 +1,5 @@
 pub mod binary;
+mod bounded_logs;
 pub mod docker;
 pub mod history;
 mod log_tail;
@@ -31,7 +32,7 @@ use tokio::sync::{broadcast, watch, Mutex, Notify, RwLock};
 /// Docker container. `RunnerManager`'s state machine, log streaming, and
 /// stop/monitor plumbing operate on either uniformly past this point.
 enum RunningProcess {
-    Native(tokio::process::Child),
+    Native(Box<crate::platform::process::OwnedChild>),
     Container {
         docker: bollard::Docker,
         container_id: String,
@@ -69,6 +70,36 @@ pub struct LogEntry {
 
 const RECENT_LOGS_MAX: usize = 500;
 
+fn unique_log_section<'a>(
+    sections: &'a [(String, String)],
+    name: &str,
+) -> Result<Option<&'a (String, String)>> {
+    let mut matching = sections.iter().filter(|(candidate, _)| candidate == name);
+    let first = matching.next();
+    if matching.next().is_some() {
+        bail!("Multiple log sections match the requested step");
+    }
+    Ok(first)
+}
+
+#[cfg(test)]
+#[test]
+fn ambiguous_step_sections_do_not_select_first_match() {
+    let sections = vec![
+        ("Build".into(), "first".into()),
+        ("Build".into(), "second".into()),
+    ];
+    assert!(unique_log_section(&sections, "Build").is_err());
+    assert!(unique_log_section(&sections, "Test").unwrap().is_none());
+    assert_eq!(
+        unique_log_section(&sections[..1], "Build")
+            .unwrap()
+            .unwrap()
+            .1,
+        "first"
+    );
+}
+
 fn should_apply_job_context(
     state: &RunnerState,
     current_job: Option<&str>,
@@ -82,6 +113,70 @@ fn should_apply_job_context(
         && current_job_started_at.map(|started_at| started_at.timestamp_micros())
             == Some(expected_job_started_at_micros)
         && !has_context
+}
+
+/// Select the latest real Runner_*.log without interpreting inspection errors
+/// as an empty diagnostic directory. A missing directory is expected before
+/// the first native launch.
+async fn latest_runner_diag(directory: &std::path::Path) -> Result<Option<std::path::PathBuf>> {
+    let mut entries = match tokio::fs::read_dir(directory).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("Cannot enumerate runner diagnostic logs"),
+    };
+    let mut latest = None;
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        if !entry.file_name().to_string_lossy().starts_with("Runner_")
+            || path.extension().and_then(|value| value.to_str()) != Some("log")
+        {
+            continue;
+        }
+        let metadata = match tokio::fs::symlink_metadata(&path).await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).context("Cannot inspect runner diagnostic log"),
+        };
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            continue;
+        }
+        let candidate = (metadata.modified()?, path);
+        if latest.as_ref().is_none_or(|current| &candidate > current) {
+            latest = Some(candidate);
+        }
+    }
+    Ok(latest.map(|(_, path)| path))
+}
+
+/// Inspect until identity is known or Stop is requested. Stop does not
+/// authorize numeric PID termination: the caller still reconciles the
+/// durable ownership scope and waits for confirmed cleanup.
+async fn identify_reattached_or_stop<T, F, Fut>(
+    stop: &Notify,
+    runner_id: &str,
+    mut inspect: F,
+) -> Option<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<T>>>,
+{
+    loop {
+        let result = tokio::select! {
+            biased;
+            _ = stop.notified() => return None,
+            result = inspect() => result,
+        };
+        match result {
+            Ok(identity) => return identity,
+            Err(error) => {
+                tracing::warn!(%runner_id, %error, "Cannot identify reattached process");
+                tokio::select! {
+                    _ = stop.notified() => return None,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                }
+            }
+        }
+    }
 }
 
 /// Handle for communicating with a runner's monitoring task.
@@ -128,11 +223,19 @@ pub struct RunnerManager {
     /// a save concurrently, and unsynchronized writes can truncate runners.json.
     persistence_lock: Arc<Mutex<()>>,
     /// Serialize group resizing requests across desktop and CLI clients.
-    pub(crate) group_scale_lock: Arc<Mutex<()>>,
+    group_mutation_locks: Arc<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
     auth_manager: Option<AuthManager>,
+    pub(crate) container_secrets: crate::auth::keychain::ContainerSecretStore,
     step_watcher: WorkerLogWatcher,
     pub step_log_cache: step_log_cache::StepLogCache,
     job_history: Arc<RwLock<HashMap<String, Vec<types::JobHistoryEntry>>>>,
+    dirty_history: Arc<Mutex<HashSet<String>>>,
+    /// A completion holds a read permit from observation through persistence.
+    /// Shutdown takes the write permit after stops, then closes the gate only
+    /// after every admitted completion has committed or entered the dirty set.
+    history_producers: Arc<RwLock<bool>>,
+    #[cfg(test)]
+    _test_directory: Option<Arc<tempfile::TempDir>>,
 }
 
 /// Recursively copy the contents of `src` directory into `dst` directory.
@@ -214,12 +317,22 @@ impl RunnerManager {
             lifecycle_operations: Arc::new(Mutex::new(LifecycleOperations::default())),
             update_lock: Arc::new(Mutex::new(())),
             persistence_lock: Arc::new(Mutex::new(())),
-            group_scale_lock: Arc::new(Mutex::new(())),
+            group_mutation_locks: Arc::new(Mutex::new(HashMap::new())),
             auth_manager: None,
+            container_secrets: crate::auth::keychain::ContainerSecretStore::default(),
             step_watcher: WorkerLogWatcher::new(),
             step_log_cache: step_log_cache::StepLogCache::new(),
             job_history: Arc::new(RwLock::new(HashMap::new())),
+            dirty_history: Arc::new(Mutex::new(HashSet::new())),
+            history_producers: Arc::new(RwLock::new(false)),
+            #[cfg(test)]
+            _test_directory: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retain_test_directory(&mut self, directory: Arc<tempfile::TempDir>) {
+        self._test_directory = Some(directory);
     }
 
     /// Attach an `AuthManager` so the runner manager can invalidate auth
@@ -249,6 +362,10 @@ impl RunnerManager {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
             loop {
                 interval.tick().await;
+
+                if let Err(error) = manager.retry_dirty_history().await {
+                    tracing::warn!(%error, "Job history persistence retry failed");
+                }
 
                 // Collect busy runners missing job_context
                 let needs_context: Vec<(String, String, String, String, String, i64)> = {
@@ -292,7 +409,13 @@ impl RunnerManager {
                     needs_context
                 {
                     match gh
-                        .get_active_run_for_runner(&owner, &repo, &runner_name, &job_name)
+                        .get_active_run_for_runner(
+                            &owner,
+                            &repo,
+                            &runner_name,
+                            &job_name,
+                            job_started_at_micros,
+                        )
                         .await
                     {
                         Ok(Some(ctx)) => {
@@ -345,105 +468,6 @@ impl RunnerManager {
         });
     }
 
-    /// After recording a job completion, check all OTHER runners' history for
-    /// entries with the same `run_id`. If found, annotate them with
-    /// `latest_attempt` so the UI shows the re-run result.
-    async fn annotate_cross_runner_reruns(
-        &self,
-        source_runner_id: &str,
-        entry: &types::JobHistoryEntry,
-    ) {
-        let run_id = match entry
-            .run_url
-            .as_deref()
-            .and_then(history::extract_run_id_from_url)
-        {
-            Some(id) => id,
-            None => return,
-        };
-
-        let source_runner_name = {
-            let map = self.runners.read().await;
-            match map.get(source_runner_id) {
-                Some(r) => r.config.name.clone(),
-                None => return,
-            }
-        };
-
-        let attempt = types::RunAttempt {
-            attempt: 0, // not available from local data; displayed as "re-run"
-            succeeded: entry.succeeded,
-            runner_name: source_runner_name,
-            completed_at: entry.completed_at,
-            run_url: entry.run_url.clone(),
-        };
-
-        // Phase 1: annotate history entries and collect affected runner IDs
-        let mut annotated_runners: Vec<String> = Vec::new();
-        {
-            let mut hist = self.job_history.write().await;
-            for (other_id, other_entries) in hist.iter_mut() {
-                if other_id == source_runner_id {
-                    continue;
-                }
-                let mut changed = false;
-                for e in other_entries.iter_mut() {
-                    if e.job_name == entry.job_name
-                        && e.run_url
-                            .as_deref()
-                            .and_then(history::extract_run_id_from_url)
-                            == Some(run_id)
-                    {
-                        e.latest_attempt = Some(attempt.clone());
-                        changed = true;
-                    }
-                }
-                if changed {
-                    if let Err(e) =
-                        history::save_async(&self.config.history_dir(), other_id, other_entries)
-                            .await
-                    {
-                        tracing::warn!("Failed to save rerun annotation for {other_id}: {e}");
-                    }
-                    annotated_runners.push(other_id.clone());
-                }
-            }
-        }
-
-        // Phase 2: update last_completed_job and emit events for affected runners
-        if !annotated_runners.is_empty() {
-            let mut runners = self.runners.write().await;
-            for other_id in &annotated_runners {
-                if let Some(r) = runners.get_mut(other_id) {
-                    if let Some(ref mut lc) = r.last_completed_job {
-                        if lc
-                            .run_url
-                            .as_deref()
-                            .and_then(history::extract_run_id_from_url)
-                            == Some(run_id)
-                        {
-                            lc.latest_attempt = Some(attempt.clone());
-                        }
-                    }
-                }
-                tracing::info!(
-                    source = %source_runner_id,
-                    target = %other_id,
-                    run_id,
-                    job = %entry.job_name,
-                    succeeded = entry.succeeded,
-                    "Annotated cross-runner re-run"
-                );
-                let _ = self.event_tx.send(RunnerEvent {
-                    runner_id: other_id.clone(),
-                    event_type: "state_changed".to_string(),
-                    data: serde_json::json!({"rerun_updated": true}),
-                    timestamp: chrono::Utc::now(),
-                });
-            }
-        }
-    }
-
     async fn next_runner_number(&self, repo_name: &str) -> u32 {
         // Find existing numbers for this repo to pick the next available one
         let runners = self.runners.read().await;
@@ -486,6 +510,20 @@ impl RunnerManager {
 
     pub fn log_sender(&self) -> &broadcast::Sender<LogEntry> {
         &self.log_tx
+    }
+
+    async fn record_runner_log(&self, mut entry: LogEntry) -> bool {
+        // Hold the runner read guard until insertion and publication finish.
+        // Durable deletion then removes its buffer; late readers cannot recreate it.
+        let runners = self.runners.read().await;
+        if !runners.contains_key(&entry.runner_id) {
+            return false;
+        }
+        entry.line = bounded_logs::limit_line(entry.line);
+        let mut logs = self.recent_logs.write().await;
+        bounded_logs::insert(&mut logs, entry.clone(), RECENT_LOGS_MAX);
+        let _ = self.log_tx.send(entry);
+        true
     }
 
     pub async fn get_recent_logs(&self, runner_id: &str) -> Vec<LogEntry> {
@@ -592,6 +630,36 @@ impl RunnerManager {
     /// Returns a list of runner IDs that were running but whose process is now dead
     /// (these need to be restarted if the restore preference is enabled).
     pub async fn load_from_disk(&self) -> Result<Vec<String>> {
+        self.load_from_disk_with_native(|config, was_running, may_have_process| async move {
+            // A pending configuration/removal must not be mistaken for an
+            // offline runner, or for a service that is safe to reattach.
+            crate::platform::process::recover_pending_native_script(&config.work_dir).await?;
+            crate::platform::process::prepare_legacy_native_migration(
+                &config.work_dir,
+                was_running || may_have_process,
+            )
+            .await?;
+            if config.mode == RunnerMode::Service {
+                match find_runner_pid(&config.work_dir).await? {
+                    Some(pid) if was_running => return Ok((RunnerState::Online, Some(pid))),
+                    Some(_) | None => kill_orphaned_processes(&config.work_dir).await?,
+                }
+            } else {
+                // A durable native scope can survive even if the last state
+                // snapshot was Offline (crash between spawn and persistence).
+                let _ = may_have_process;
+                kill_orphaned_processes(&config.work_dir).await?;
+            }
+            Ok((RunnerState::Offline, None))
+        })
+        .await
+    }
+
+    async fn load_from_disk_with_native<F, Fut>(&self, reconcile_native: F) -> Result<Vec<String>>
+    where
+        F: Fn(RunnerConfig, bool, bool) -> Fut,
+        Fut: std::future::Future<Output = Result<(RunnerState, Option<u32>)>>,
+    {
         let path = self.config.runners_json_path();
         #[cfg(windows)]
         if !path.try_exists()? {
@@ -609,7 +677,41 @@ impl RunnerManager {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error).context("Cannot load saved runner state"),
         };
-        let persisted: Vec<PersistedRunner> = serde_json::from_str(&json)?;
+        let mut persisted: Vec<PersistedRunner> = serde_json::from_str(&json)?;
+        // Migrate before starting or reattaching any runner. Successfully
+        // verified credentials are committed in one atomic state replacement.
+        // On a locked store, preserve the original values and leave the
+        // affected runner blocked by normal environment validation.
+        let mut migrated = false;
+        for entry in &mut persisted {
+            if let Some(config) = &entry.config.container {
+                match docker::migrate_legacy_environment(
+                    &entry.config.id,
+                    config,
+                    &self.container_secrets,
+                )
+                .await
+                {
+                    Ok(Some(next)) => {
+                        entry.config.container = Some(next);
+                        migrated = true;
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        tracing::warn!(runner_id = %entry.config.id, "Legacy container credential migration deferred; unlock credential store and restart daemon")
+                    }
+                }
+            }
+        }
+        if migrated {
+            let bytes = serde_json::to_vec_pretty(&persisted)?;
+            let destination = path.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::persistence::atomic_write(&destination, &bytes, Some(0o600))
+            })
+            .await
+            .context("Legacy credential migration persistence task failed")??;
+        }
         let mut need_restart = Vec::new();
         let mut desired_running = HashSet::new();
         let mut restored_runners = HashMap::new();
@@ -643,31 +745,30 @@ impl RunnerManager {
                 } else {
                     (RunnerState::Offline, None)
                 }
-            } else if is_service {
-                // Service runners survive daemon restart — always check if process is alive
-                match find_runner_pid(&entry.config.work_dir).await? {
-                    Some(pid) if entry.was_running => (RunnerState::Online, Some(pid)),
-                    Some(_) => {
-                        kill_orphaned_processes(&entry.config.work_dir).await?;
-                        (RunnerState::Offline, None)
+            } else {
+                let reconciliation = reconcile_native(
+                    entry.config.clone(),
+                    entry.was_running,
+                    entry.may_have_process.unwrap_or(true),
+                )
+                .await;
+                match reconciliation {
+                    Ok((state, pid)) => {
+                        if entry.was_running && state == RunnerState::Offline {
+                            need_restart.push(id.clone());
+                        }
+                        (state, pid)
                     }
-                    None => {
-                        // Service runner's process died — should be restarted
+                    Err(error) => {
+                        restore_error = Some(format!(
+                            "Previous native process status unconfirmed: {error:#}"
+                        ));
                         if entry.was_running {
                             need_restart.push(id.clone());
                         }
-                        (RunnerState::Offline, None)
+                        (RunnerState::Error, None)
                     }
                 }
-            } else if entry.was_running || entry.may_have_process.unwrap_or(true) {
-                // Reconcile native processes even after an interrupted explicit stop.
-                kill_orphaned_processes(&entry.config.work_dir).await?;
-                if entry.was_running {
-                    need_restart.push(id.clone());
-                }
-                (RunnerState::Offline, None)
-            } else {
-                (RunnerState::Offline, None)
             };
             if entry.was_running || (is_service && state == RunnerState::Online) {
                 desired_running.insert(id.clone());
@@ -698,19 +799,27 @@ impl RunnerManager {
         // Load job history from disk
         match history::load_all_async(&self.config.history_dir()).await {
             Ok(mut hist) => {
+                // Runner deletion is committed before history cleanup. A
+                // crash after the first commit must never expose or save
+                // history from a runner that no longer exists.
+                let known: HashSet<_> = self.runners.read().await.keys().cloned().collect();
+                let mut dirty = self.dirty_history.lock().await;
+                hist.retain(|id, _| {
+                    let keep = known.contains(id);
+                    if !keep {
+                        dirty.insert(id.clone());
+                    }
+                    keep
+                });
+                drop(dirty);
                 // Backfill job_number for entries created before the field existed
                 for (runner_id, entries) in hist.iter_mut() {
-                    let needs_backfill = entries.iter().any(|e| e.job_number == 0);
-                    if needs_backfill {
-                        for (idx, entry) in entries.iter_mut().enumerate() {
-                            if entry.job_number == 0 {
-                                entry.job_number = (idx + 1) as u32;
-                            }
-                        }
+                    if history::repair_legacy_numbers(entries)? {
                         if let Err(e) =
                             history::save_async(&self.config.history_dir(), runner_id, entries)
                                 .await
                         {
+                            self.dirty_history.lock().await.insert(runner_id.clone());
                             tracing::warn!("Failed to backfill job_number for {runner_id}: {e}");
                         }
                     }
@@ -721,19 +830,7 @@ impl RunnerManager {
                 for (runner_id, entries) in &hist {
                     if let Some(last) = entries.last() {
                         if let Some(r) = runners.get_mut(runner_id) {
-                            let duration_secs =
-                                (last.completed_at - last.started_at).num_seconds().max(0) as u64;
-                            r.last_completed_job = Some(types::CompletedJob {
-                                job_name: last.job_name.clone(),
-                                succeeded: last.succeeded,
-                                completed_at: last.completed_at,
-                                duration_secs,
-                                branch: last.branch.clone(),
-                                pr_number: last.pr_number,
-                                run_url: last.run_url.clone(),
-                                error_message: None,
-                                latest_attempt: None,
-                            });
+                            r.last_completed_job = Some(history::completed_job(last));
                         }
                     }
                 }
@@ -775,7 +872,6 @@ impl RunnerManager {
                 let diag_dir = work_dir.join("_diag");
                 let watcher_manager = manager.clone();
                 let watcher_id = rid.clone();
-                let step_watcher = manager.step_watcher.clone();
                 let watcher_work_dir = work_dir.clone();
                 let watcher_exit = exit_tx.subscribe();
                 tokio::spawn(async move {
@@ -784,40 +880,48 @@ impl RunnerManager {
                         &watcher_id,
                         &diag_dir,
                         &watcher_work_dir,
-                        step_watcher,
                         watcher_exit,
+                        None,
+                        None,
                     )
                     .await;
                 });
             }
 
             let mut stopping = false;
-            let identity = loop {
-                let Some(directory) = work_dir.as_ref() else {
-                    break None;
-                };
-                match crate::platform::process::runner_process_identity(directory, pid).await {
-                    Ok(identity) => break identity,
-                    Err(error) => {
-                        tracing::warn!(runner_id = %rid, %error, "Cannot identify reattached process");
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                    }
+            let identity = match work_dir.as_ref() {
+                Some(directory) => {
+                    identify_reattached_or_stop(&kill_signal, &rid, || {
+                        crate::platform::process::runner_process_identity(directory, pid)
+                    })
+                    .await
                 }
+                None => None,
             };
             while let Some(identity) = identity {
                 if stopping {
-                    match crate::platform::process::stop_orphan(identity).await {
-                        Ok(()) => break,
-                        Err(error) => {
-                            tracing::warn!(runner_id = %rid, %error, "Orphan termination unconfirmed")
-                        }
+                    // The recorded scope, not the reattached root PID, is
+                    // the authority for termination.
+                    if work_dir.is_some() {
+                        break;
                     }
+                    tracing::warn!(runner_id = %rid, "Orphan work directory unavailable; refusing termination");
                 } else {
-                    match identity.is_current().await {
+                    let current = match work_dir.as_ref() {
+                        Some(directory) => {
+                            crate::platform::process::runner_process_identity(directory, pid)
+                                .await
+                                .map(|current| current == Some(identity))
+                        }
+                        None => Err(anyhow::anyhow!(
+                            "Reattached runner work directory unavailable"
+                        )),
+                    };
+                    match current {
                         Ok(false) => break,
                         Ok(true) => {}
                         Err(error) => {
-                            tracing::warn!(runner_id = %rid, %error, "Orphan status unavailable")
+                            tracing::warn!(runner_id = %rid, %error, "Orphan ownership unavailable")
                         }
                     }
                 }
@@ -839,6 +943,9 @@ impl RunnerManager {
                 }
             }
 
+            // A completion already being correlated must finish before the
+            // monitor clears its job identity. Do not hold this across recovery.
+            let completion_barrier = manager.history_producers.write().await;
             let (exists, unexpected) = {
                 let mut runners = manager.runners.write().await;
                 if let Some(runner) = runners.get_mut(&rid) {
@@ -861,6 +968,7 @@ impl RunnerManager {
                     (false, false)
                 }
             };
+            drop(completion_barrier);
             manager.step_watcher.stop_watching(&rid).await;
             manager.processes.write().await.remove(&rid);
             if exists {
@@ -892,14 +1000,18 @@ impl RunnerManager {
         runner_id: &str,
         diag_dir: &std::path::Path,
         work_dir: &std::path::Path,
-        step_watcher: WorkerLogWatcher,
         exited: watch::Receiver<bool>,
+        mut ready: Option<watch::Receiver<bool>>,
+        initial_cursor: Option<Option<(std::path::PathBuf, log_tail::TailCursor)>>,
     ) {
-        let mut current_log: Option<std::path::PathBuf> = None;
-        let mut file_offset: u64 = 0;
-        // Start by skipping existing content so we only process new lines
-        let mut needs_initial_seek = true;
+        let step_watcher = manager.step_watcher.clone();
+        let (mut current_log, mut file_offset, mut needs_initial_seek) = match initial_cursor {
+            Some(Some((path, cursor))) => (Some(path), cursor, false),
+            Some(None) => (None, log_tail::TailCursor::default(), false),
+            None => (None, log_tail::TailCursor::default(), true),
+        };
 
+        let mut last_scan_warning: Option<std::time::Instant> = None;
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
@@ -910,15 +1022,18 @@ impl RunnerManager {
                 break;
             }
 
-            // Find the latest Runner_*.log
-            let latest = match std::fs::read_dir(diag_dir) {
-                Ok(entries) => entries
-                    .filter_map(|e| e.ok())
-                    .filter(|e| e.file_name().to_string_lossy().starts_with("Runner_"))
-                    .max_by_key(|e| e.metadata().ok().and_then(|m| m.modified().ok()))
-                    .map(|e| e.path()),
-                Err(_) => {
-                    // _diag dir doesn't exist yet — runner still starting, keep waiting
+            let latest = match latest_runner_diag(diag_dir).await {
+                Ok(latest) => {
+                    last_scan_warning = None;
+                    latest
+                }
+                Err(error) => {
+                    if last_scan_warning
+                        .is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(30))
+                    {
+                        tracing::warn!(%runner_id, %error, "Cannot enumerate diagnostic logs; retaining cursor");
+                        last_scan_warning = Some(std::time::Instant::now());
+                    }
                     continue;
                 }
             };
@@ -932,11 +1047,18 @@ impl RunnerManager {
             if current_log.as_ref() != Some(&log_path) {
                 if needs_initial_seek {
                     // First time: skip to end of existing file
-                    file_offset = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+                    // Seek and inspect the same byte boundary, even if a writer appends concurrently.
+                    match log_tail::end_cursor(&log_path).await {
+                        Ok(cursor) => file_offset = cursor,
+                        Err(error) => {
+                            tracing::warn!(%error, "Cannot establish diagnostic log cursor");
+                            continue;
+                        }
+                    }
                     needs_initial_seek = false;
                 } else {
                     // New log file appeared mid-run — read from the start
-                    file_offset = 0;
+                    file_offset.reset(0, false);
                 }
                 current_log = Some(log_path.clone());
             }
@@ -959,16 +1081,8 @@ impl RunnerManager {
                         line: stdout_line.to_string(),
                         stream: "stdout".to_string(),
                     };
-                    let _ = manager.log_tx.send(entry.clone());
-                    {
-                        let mut map = manager.recent_logs.write().await;
-                        let dq = map
-                            .entry(runner_id.to_string())
-                            .or_insert_with(VecDeque::new);
-                        dq.push_back(entry);
-                        if dq.len() > RECENT_LOGS_MAX {
-                            dq.pop_front();
-                        }
+                    if !manager.record_runner_log(entry).await {
+                        return;
                     }
                 }
 
@@ -979,22 +1093,41 @@ impl RunnerManager {
                     line
                 };
 
-                match parse_job_event(payload) {
+                let event = parse_job_event(payload);
+                if event.is_some() {
+                    if let Some(receiver) = ready.as_mut() {
+                        if receiver.wait_for(|ready| *ready).await.is_err() {
+                            return;
+                        }
+                    }
+                    if *exited.borrow() || exited.has_changed().is_err() {
+                        return;
+                    }
+                }
+                match event {
                     Some(JobEvent::Started(job_name)) => {
+                        let started_at = chrono::Utc::now();
                         {
                             let mut map = manager.runners.write().await;
-                            if let Some(r) = map.get_mut(runner_id) {
-                                if r.state != RunnerState::Online {
-                                    continue;
-                                }
-                                r.state = RunnerState::Busy;
-                                r.current_job = Some(job_name.clone());
-                                r.job_started_at = Some(chrono::Utc::now());
+                            let Some(r) = map.get_mut(runner_id) else {
+                                continue;
+                            };
+                            if r.state != RunnerState::Online {
+                                continue;
                             }
+                            r.state = RunnerState::Busy;
+                            r.current_job = Some(job_name.clone());
+                            r.job_started_at = Some(started_at);
                         }
                         manager.emit_state_event(runner_id, "busy");
                         step_watcher
-                            .start_watching(runner_id, &job_name, work_dir)
+                            .start_watching_for_job(
+                                runner_id,
+                                &job_name,
+                                work_dir,
+                                Some(started_at),
+                                steps::reported_job_start(payload),
+                            )
                             .await;
                         // Spawn step-watcher polling task
                         let sw = step_watcher.clone();
@@ -1002,29 +1135,35 @@ impl RunnerManager {
                         tokio::spawn(async move {
                             loop {
                                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                                if !sw.poll(&rid_poll).await {
+                                if !sw.poll_for_job(&rid_poll, started_at).await {
                                     break;
                                 }
                             }
                         });
                     }
                     Some(JobEvent::Completed { succeeded, result }) => {
-                        let busy = manager
+                        let Some(_completion) = manager.begin_history_completion().await else {
+                            return;
+                        };
+                        let Some(completing_job) = manager
                             .runners
                             .read()
                             .await
                             .get(runner_id)
-                            .is_some_and(|r| r.state == RunnerState::Busy);
-                        if !busy {
+                            .filter(|r| r.state == RunnerState::Busy)
+                            .and_then(|r| r.job_started_at)
+                        else {
                             continue;
-                        }
+                        };
                         // Capture steps before stopping the watcher
                         let steps = step_watcher
-                            .get_steps(runner_id)
+                            .get_steps_for_job(runner_id, completing_job)
                             .await
                             .map(|s| s.steps)
                             .unwrap_or_default();
-                        step_watcher.stop_watching(runner_id).await;
+                        step_watcher
+                            .stop_watching_for_job(runner_id, completing_job)
+                            .await;
 
                         // Fetch job context if the poller didn't get it in time
                         let fetched_ctx = {
@@ -1043,7 +1182,12 @@ impl RunnerManager {
                         if let Some(ctx) = &fetched_ctx {
                             let mut map = manager.runners.write().await;
                             if let Some(r) = map.get_mut(runner_id) {
-                                r.job_context = Some(ctx.clone());
+                                if r.state == RunnerState::Busy
+                                    && r.job_started_at == Some(completing_job)
+                                    && r.job_context.is_none()
+                                {
+                                    r.job_context = Some(ctx.clone());
+                                }
                             }
                         }
 
@@ -1057,12 +1201,11 @@ impl RunnerManager {
                                         r.config.repo_owner.clone(),
                                         r.config.repo_name.clone(),
                                         r.config.name.clone(),
-                                        r.current_job.clone().unwrap_or_default(),
                                         r.job_context.as_ref().and_then(|c| c.job_id),
                                     )
                                 });
                                 drop(map);
-                                if let Some((owner, repo, runner_name, job_name, job_id)) = info {
+                                if let Some((owner, repo, runner_name, job_id)) = info {
                                     let token = manager.current_auth_token().await;
                                     if let Some(token) = token {
                                         if let Ok(gh) =
@@ -1072,13 +1215,7 @@ impl RunnerManager {
                                                 gh.get_annotations_by_job_id(&owner, &repo, jid)
                                                     .await
                                             } else {
-                                                gh.get_job_failure_message(
-                                                    &owner,
-                                                    &repo,
-                                                    &runner_name,
-                                                    &job_name,
-                                                )
-                                                .await
+                                                Ok(None)
                                             };
                                             match msg {
                                                 Ok(msg) => {
@@ -1107,7 +1244,10 @@ impl RunnerManager {
                         let history_entry = {
                             let mut map = manager.runners.write().await;
                             if let Some(r) = map.get_mut(runner_id) {
-                                if r.state != RunnerState::Busy || r.current_job.is_none() {
+                                if r.state != RunnerState::Busy
+                                    || r.current_job.is_none()
+                                    || r.job_started_at != Some(completing_job)
+                                {
                                     continue;
                                 }
                                 let now = chrono::Utc::now();
@@ -1130,20 +1270,12 @@ impl RunnerManager {
                                     error_message: error_message.clone(),
                                     steps,
                                     latest_attempt: None,
+                                    run_attempt: r
+                                        .job_context
+                                        .as_ref()
+                                        .and_then(|context| context.run_attempt),
                                     job_number: 0,
                                 };
-
-                                r.last_completed_job = Some(types::CompletedJob {
-                                    job_name: entry.job_name.clone(),
-                                    succeeded,
-                                    completed_at: now,
-                                    duration_secs,
-                                    branch: entry.branch.clone(),
-                                    pr_number: entry.pr_number,
-                                    run_url: entry.run_url.clone(),
-                                    error_message: error_message.clone(),
-                                    latest_attempt: None,
-                                });
 
                                 if succeeded {
                                     r.jobs_completed += 1;
@@ -1217,7 +1349,7 @@ impl RunnerManager {
                 Some(config) if config.image.trim().is_empty() => {
                     bail!("Container mode requires a non-empty container image")
                 }
-                _ => {}
+                Some(config) => docker::validate_container_environment(config)?,
             }
 
             if let Some(name) = name {
@@ -1244,6 +1376,10 @@ impl RunnerManager {
         group_id: Option<String>,
         container: Option<types::ContainerConfig>,
     ) -> Result<RunnerInfo> {
+        let _group = match group_id.as_deref() {
+            Some(id) => Some(self.lock_group(id).await),
+            None => None,
+        };
         self.create_with_intent(
             types::CreateRunnerRequest {
                 repo_full_name: repo_full_name.to_string(),
@@ -1437,6 +1573,7 @@ impl RunnerManager {
         container: Option<types::ContainerConfig>,
     ) -> Result<(String, Vec<RunnerInfo>, Vec<types::BatchCreateError>)> {
         let group_id = uuid::Uuid::new_v4().to_string();
+        let _group = self.lock_group(&group_id).await;
         let mut runners = Vec::new();
         let mut errors = Vec::new();
 
@@ -1475,6 +1612,23 @@ impl RunnerManager {
             .map(Self::with_computed_uptime)
             .map(|info| Self::with_job_estimate(info, &history, &runners_guard))
             .collect()
+    }
+
+    /// Serialize group membership mutations without blocking other groups.
+    pub(crate) async fn lock_group(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.group_mutation_locks.lock().await;
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            match locks.get(id).and_then(std::sync::Weak::upgrade) {
+                Some(lock) => lock,
+                None => {
+                    let lock = Arc::new(Mutex::new(()));
+                    locks.insert(id.to_owned(), Arc::downgrade(&lock));
+                    lock
+                }
+            }
+        };
+        lock.lock_owned().await
     }
 
     pub async fn scale_group(
@@ -1703,7 +1857,22 @@ impl RunnerManager {
 
     /// Get the current step progress for a running job on the given runner.
     pub async fn get_steps(&self, runner_id: &str) -> Option<StepsResponse> {
-        self.step_watcher.get_steps(runner_id).await
+        let started_at = {
+            let runners = self.runners.read().await;
+            let runner = runners.get(runner_id)?;
+            if runner.state != RunnerState::Busy {
+                return None;
+            }
+            runner.job_started_at?
+        };
+        let response = self
+            .step_watcher
+            .get_steps_for_job(runner_id, started_at)
+            .await?;
+        let runners = self.runners.read().await;
+        let runner = runners.get(runner_id)?;
+        (runner.state == RunnerState::Busy && runner.job_started_at == Some(started_at))
+            .then_some(response)
     }
 
     /// Get the log lines for a specific step of a running job.
@@ -1712,18 +1881,7 @@ impl RunnerManager {
         runner_id: &str,
         step_number: u16,
     ) -> Result<Option<crate::api::steps::StepLogsResponse>> {
-        let Some(steps_response) = self.get_steps(runner_id).await else {
-            return Ok(None);
-        };
-        let Some(step) = steps_response
-            .steps
-            .iter()
-            .find(|step| step.number == step_number)
-        else {
-            return Ok(None);
-        };
-        let step_name = step.name.clone();
-        let (job_id, owner, repo) = {
+        let (job_id, started_at, owner, repo) = {
             let runners = self.runners.read().await;
             let Some(runner) = runners.get(runner_id) else {
                 return Ok(None);
@@ -1735,17 +1893,50 @@ impl RunnerManager {
             else {
                 return Ok(None);
             };
+            let Some(started_at) = runner.job_started_at else {
+                return Ok(None);
+            };
+            if runner.state != RunnerState::Busy {
+                return Ok(None);
+            }
             (
                 job_id,
+                started_at,
                 runner.config.repo_owner.clone(),
                 runner.config.repo_name.clone(),
             )
         };
+        let Some(steps_response) = self
+            .step_watcher
+            .get_steps_for_job(runner_id, started_at)
+            .await
+        else {
+            return Ok(None);
+        };
+        let Some(step) = steps_response
+            .steps
+            .iter()
+            .find(|step| step.number == step_number)
+        else {
+            return Ok(None);
+        };
+        let step_name = step.name.clone();
+        if steps_response
+            .steps
+            .iter()
+            .filter(|step| step.name == step_name)
+            .count()
+            != 1
+        {
+            bail!("Step name is ambiguous; refusing to return another step's logs");
+        }
         let token = self
             .current_auth_token()
             .await
             .context("Authentication required for step logs")?;
         let gh = GitHubClient::new(Some(token.clone()))?;
+        gh.verify_job_step(&owner, &repo, job_id, &step_name)
+            .await?;
         let raw_log = self
             .step_log_cache
             .get_or_fetch(job_id, &gh, &owner, &repo)
@@ -1758,14 +1949,20 @@ impl RunnerManager {
             .read()
             .await
             .get(runner_id)
-            .and_then(|runner| runner.job_context.as_ref())
-            .and_then(|context| context.job_id)
-            == Some(job_id);
+            .is_some_and(|runner| {
+                runner.state == RunnerState::Busy
+                    && runner.job_started_at == Some(started_at)
+                    && runner
+                        .job_context
+                        .as_ref()
+                        .and_then(|context| context.job_id)
+                        == Some(job_id)
+            });
         if !still_current {
             return Ok(None);
         }
         let sections = crate::github::parse_job_log_sections(&raw_log);
-        let Some(section) = sections.iter().find(|(name, _)| name == &step_name) else {
+        let Some(section) = unique_log_section(&sections, &step_name)? else {
             return Ok(None);
         };
         Ok(Some(crate::api::steps::StepLogsResponse {
@@ -1935,9 +2132,27 @@ impl RunnerManager {
         Ok(())
     }
 
+    async fn lock_runner_group(&self, id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let group = self.runners.read().await.get(id)?.config.group_id.clone()?;
+        Some(self.lock_group(&group).await)
+    }
+
     pub async fn delete(&self, id: &str) -> Result<()> {
+        let _group = self.lock_runner_group(id).await;
+        self.delete_with_group_reserved(id, None).await
+    }
+
+    /// The caller already owns the immutable membership group's lock.
+    pub(crate) async fn delete_with_group_reserved(
+        &self,
+        id: &str,
+        token: Option<&str>,
+    ) -> Result<()> {
         self.begin_delete_operation(id).await?;
-        let result = self.delete_reserved(id).await;
+        let result = match token {
+            Some(token) => self.full_delete_reserved(id, token).await,
+            None => self.delete_reserved(id).await,
+        };
         self.finish_delete_operation(id).await;
         result
     }
@@ -1959,6 +2174,10 @@ impl RunnerManager {
         ) || self.has_active_process(id).await
         {
             self.stop_process_internal(id, true).await?;
+        } else if runner.config.mode != RunnerMode::Container {
+            // An Offline snapshot does not authorize deleting unresolved
+            // runtime or migration ownership records and their workdir.
+            kill_orphaned_processes(&runner.config.work_dir).await?;
         }
         Ok(())
     }
@@ -1978,8 +2197,10 @@ impl RunnerManager {
         // references this runner. A failed write therefore cannot resurrect a
         // deleted runner with a missing work directory on the next launch.
         self.processes.write().await.remove(id);
+        self.recent_logs.write().await.remove(id);
         if let Err(error) = self.delete_job_history(id).await {
-            tracing::warn!(runner_id = %id, %error, "Deleted runner history cleanup failed");
+            self.dirty_history.lock().await.insert(id.to_string());
+            tracing::warn!(runner_id = %id, %error, "Deleted runner history cleanup failed; retry pending");
         }
         if let Some(runner) = removed {
             let work_dir = runner.config.work_dir;
@@ -2122,7 +2343,7 @@ impl RunnerManager {
             let runner = runners
                 .get_mut(id)
                 .ok_or_else(|| anyhow::anyhow!("Runner not found"))?;
-            if !runner.state.can_transition_to(&state) {
+            if runner.state != state && !runner.state.can_transition_to(&state) {
                 bail!(
                     "Invalid state transition: {:?} -> {:?}",
                     runner.state,
@@ -2229,13 +2450,39 @@ impl RunnerManager {
         let already_configured = config.work_dir.join(".runner").try_exists()?
             || config.work_dir.join(".runner_migrated").try_exists()?;
 
+        let container_cfg = config.container.as_ref();
+        // Resolve credentials before registration or other external mutations.
+        let resolved_environment = match container_cfg {
+            Some(cc) if config.mode == RunnerMode::Container => {
+                Some(docker::resolve_container_environment(cc, &self.container_secrets).await?)
+            }
+            _ => None,
+        };
+        let docker_client = if config.mode == RunnerMode::Container {
+            Some(docker::connect()?)
+        } else {
+            None
+        };
+        let resolved_image = if let Some(client) = &docker_client {
+            let cc = container_cfg.context("Container runner has no image configuration")?;
+            Some(docker::resolve_runner_image(client, &cc.image).await?)
+        } else {
+            None
+        };
+
+        // Prove native ownership is clear before copying any runner files
+        // or modifying registration. Missing configuration is not proof of
+        // absence of an old runner.
+        if config.mode != RunnerMode::Container {
+            kill_orphaned_processes(&config.work_dir).await?;
+        }
+
         if !already_configured {
             // First-time setup: download binary and copy to work_dir. Container
             // runners always need the Linux build — even bind-mounted into a
             // container launched from Docker Desktop on macOS/Windows, the
             // container itself runs a Linux kernel.
-            let cached_runner_dir = if config.mode == RunnerMode::Container {
-                let (_, arch) = binary::detect_platform();
+            let cached_runner_dir = if let Some((_, arch)) = &resolved_image {
                 binary::ensure_runner_binary_for_container(&self.config.cache_dir(), arch)
                     .await
                     .context("Failed to download Linux runner binary for container")?
@@ -2257,11 +2504,8 @@ impl RunnerManager {
             tracing::info!("Runner {} already configured, skipping binary download", id);
         }
 
-        // Kill any orphaned runner processes from a previous daemon session
-        // BEFORE reconfiguring, so the old process releases the GitHub session.
-        // Not applicable to container runners — nothing native was ever spawned.
-        if config.mode != RunnerMode::Container {
-            kill_orphaned_processes(&config.work_dir).await?;
+        if let Some((_, arch)) = &resolved_image {
+            docker::verify_listener_arch(&config.work_dir, arch)?;
         }
 
         let gh = GitHubClient::new(Some(auth_token.to_string()))?;
@@ -2287,16 +2531,9 @@ impl RunnerManager {
             }
         };
 
-        // Container runners connect to Docker once up front; native runners
-        // never touch it.
-        let docker_client = if config.mode == RunnerMode::Container {
-            let client = docker::connect()?;
-            docker::stop_existing_runner(&client, &config.name, &config.work_dir).await?;
-            Some(client)
-        } else {
-            None
-        };
-        let container_cfg = config.container.as_ref();
+        if let Some(client) = &docker_client {
+            docker::stop_existing_runner(client, &config.name, &config.work_dir).await?;
+        }
         if self.auth_manager.is_some()
             && self.current_auth_token().await.as_deref() != Some(auth_token)
         {
@@ -2311,8 +2548,8 @@ impl RunnerManager {
                 .get_runner_remove_token(&config.repo_owner, &config.repo_name)
                 .await
                 .context("Failed to get runner removal token")?;
-            if let (Some(dc), Some(cc)) = (&docker_client, container_cfg) {
-                docker::deregister(dc, &config.work_dir, &cc.image, &removal.token)
+            if let (Some(dc), Some((image, _))) = (&docker_client, &resolved_image) {
+                docker::deregister(dc, &config.work_dir, image, &removal.token)
                     .await
                     .context("Failed to deregister existing container runner")?;
             } else {
@@ -2329,6 +2566,13 @@ impl RunnerManager {
             config.repo_owner, config.repo_name
         );
 
+        let mut native_registration = None;
+        let mut docker_telemetry = None;
+        // Native service runners use diagnostic logs independent of the
+        // daemon's output pipes. Windows App runners already use this path.
+        let use_diag = config.mode != RunnerMode::Container
+            && (cfg!(windows) || config.mode == RunnerMode::Service);
+        let mut initial_diag = None;
         type BoxedRead = Pin<Box<dyn AsyncRead + Send>>;
         let (running, stdout, stderr, pid, container_id): (
             RunningProcess,
@@ -2336,20 +2580,23 @@ impl RunnerManager {
             Option<BoxedRead>,
             Option<u32>,
             Option<String>,
-        ) = if let (Some(dc), Some(cc)) = (&docker_client, container_cfg) {
+        ) = if let (Some(dc), Some(environment), Some((image, _))) =
+            (&docker_client, &resolved_environment, &resolved_image)
+        {
             let container = docker::configure_and_start_container(
                 dc,
                 &config.work_dir,
-                &cc.image,
+                image,
                 &repo_url,
                 &reg.token,
                 &config.name,
                 &config.labels,
-                &cc.extra_env,
+                environment,
             )
             .await
             .context("Failed to configure/start container runner")?;
             let container_id = container.container_id.clone();
+            docker_telemetry = Some(container.telemetry);
             (
                 RunningProcess::Container {
                     docker: dc.clone(),
@@ -2371,8 +2618,18 @@ impl RunnerManager {
             .await
             .context("Failed to configure runner")?;
 
+            native_registration =
+                Some(process::registered_runner_id(&config.work_dir, &config.name).await?);
+            if use_diag {
+                let latest = latest_runner_diag(&config.work_dir.join("_diag")).await?;
+                if let Some(path) = latest {
+                    let cursor = log_tail::end_cursor(&path).await?;
+                    initial_diag = Some((path, cursor));
+                }
+            }
+
             // Spawn the runner script (run.sh/run.cmd)
-            let mut child = start_runner(&config.work_dir)
+            let mut child = start_runner(&config.work_dir, config.mode == RunnerMode::Service)
                 .await
                 .context("Failed to start runner process")?;
 
@@ -2380,17 +2637,26 @@ impl RunnerManager {
             let stdout = child.stdout.take().map(|s| Box::pin(s) as BoxedRead);
             let stderr = child.stderr.take().map(|s| Box::pin(s) as BoxedRead);
             let pid = child.id();
-            (RunningProcess::Native(child), stdout, stderr, pid, None)
+            (
+                RunningProcess::Native(Box::new(child)),
+                stdout,
+                stderr,
+                pid,
+                None,
+            )
         };
 
-        // Publish the process handle and Online state in one critical section.
-        // Stop/restart/delete can now safely act as soon as Online is observable.
+        // Publish ownership before waiting for native readiness. A spawned
+        // process remains Registering until GitHub confirms the exact runner.
+        let native_pending = native_registration.is_some();
+        let (ready_tx, ready_rx) = watch::channel(!native_pending);
         let kill_signal = Arc::new(Notify::new());
         let (exit_tx, exit_rx) = watch::channel(false);
         let handle = ProcessHandle {
             kill_signal: kill_signal.clone(),
-            exited: exit_rx,
+            exited: exit_rx.clone(),
         };
+        let startup_stop = kill_signal.clone();
         let started_at = chrono::Utc::now();
         {
             let mut runners = self.runners.write().await;
@@ -2408,7 +2674,9 @@ impl RunnerManager {
                 bail!("Runner '{id}' already has an active process");
             }
             processes.insert(id.to_string(), handle);
-            runner.state = RunnerState::Online;
+            if !native_pending {
+                runner.state = RunnerState::Online;
+            }
             runner.pid = pid;
             runner.container_id = container_id;
             runner.started_at = Some(started_at);
@@ -2417,64 +2685,115 @@ impl RunnerManager {
             runner.job_started_at = None;
             runner.error_message = None;
         }
-        self.emit_state_event(id, "online");
+        if !native_pending {
+            self.emit_state_event(id, "online");
+        }
         if let Err(error) = self.save_to_disk().await {
             tracing::error!(
                 runner = %id,
                 error = %error,
-                "Runner is online, but its state could not be persisted"
+                "Runner process is owned, but its state could not be persisted"
             );
+        }
+
+        // Report transport health separately from runner output. Synthetic
+        // diagnostics must never enter the stdout job-event parser.
+        if let Some(channels) = docker_telemetry {
+            for mut health in channels {
+                let manager = self.clone();
+                let rid = id.to_owned();
+                let mut exited = exit_rx.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let status = health.borrow_and_update().clone();
+                        if *exited.borrow() {
+                            break;
+                        }
+                        let line = format!(
+                            "[Docker {}] {}{}",
+                            status.channel,
+                            status.message,
+                            if status.gap_possible {
+                                " (log gap possible)"
+                            } else {
+                                ""
+                            }
+                        );
+                        if !manager
+                            .record_runner_log(LogEntry {
+                                runner_id: rid.clone(),
+                                timestamp: chrono::Utc::now(),
+                                line,
+                                stream: "system".into(),
+                            })
+                            .await
+                        {
+                            break;
+                        }
+                        let _ = manager.event_tx.send(RunnerEvent {
+                            runner_id: rid.clone(),
+                            event_type: "telemetry_changed".into(),
+                            data: serde_json::to_value(&status).unwrap_or_default(),
+                            timestamp: chrono::Utc::now(),
+                        });
+                        tokio::select! {
+                            result = health.changed() => { if result.is_err() { break; } }
+                            _ = exited.wait_for(|done| *done) => break,
+                        }
+                    }
+                });
+            }
         }
 
         // 5c. Spawn log reader tasks
         if let Some(stdout) = stdout {
-            let parse_stdout_events = !cfg!(windows) || config.mode == RunnerMode::Container;
-            let log_tx = self.log_tx.clone();
-            let recent_logs = self.recent_logs.clone();
+            let parse_stdout_events = !use_diag;
             let runners = self.runners.clone();
             let step_watcher = self.step_watcher.clone();
-            let job_history_arc = self.job_history.clone();
-            let history_dir = self.config.history_dir();
             let event_tx_stdout = self.event_tx.clone();
             let auth_manager_for_logs = self.clone();
             let rid = id.to_string();
+            let mut ready = ready_rx.clone();
+            let reader_exit = exit_rx.clone();
+            let process_started_at = started_at;
             tokio::spawn(async move {
-                use tokio::io::{AsyncBufReadExt, BufReader};
-                let reader = BufReader::new(stdout);
-                let mut lines = reader.lines();
-                while let Ok(Some(line)) = lines.next_line().await {
+                let mut reader = tokio::io::BufReader::new(stdout);
+                while let Ok(Some((line, complete))) = bounded_logs::read_line(&mut reader).await {
                     let entry = LogEntry {
                         runner_id: rid.clone(),
                         timestamp: chrono::Utc::now(),
                         line: line.clone(),
                         stream: "stdout".to_string(),
                     };
-                    let _ = log_tx.send(entry.clone());
-                    // Store in ring buffer
-                    {
-                        let mut map = recent_logs.write().await;
-                        let dq = map.entry(rid.clone()).or_insert_with(VecDeque::new);
-                        dq.push_back(entry);
-                        if dq.len() > RECENT_LOGS_MAX {
-                            dq.pop_front();
-                        }
+                    if !auth_manager_for_logs.record_runner_log(entry).await {
+                        break;
                     }
-                    if !parse_stdout_events {
+                    if !parse_stdout_events || !complete {
                         continue;
                     }
                     // Parse job events from stdout
                     // Lines look like: "2026-03-21 19:49:31Z: Running job: TypeScript (type check + build)"
-                    match parse_job_event(&line) {
+                    let event = parse_job_event(&line);
+                    if event.is_some() && ready.wait_for(|ready| *ready).await.is_err() {
+                        break;
+                    }
+                    if *reader_exit.borrow() || reader_exit.has_changed().is_err() {
+                        break;
+                    }
+                    match event {
                         Some(JobEvent::Started(job_name)) => {
+                            let started_at = chrono::Utc::now();
                             let work_dir = {
                                 let mut map = runners.write().await;
                                 if let Some(r) = map.get_mut(&rid) {
-                                    if r.state != RunnerState::Online {
+                                    if r.state != RunnerState::Online
+                                        || r.started_at != Some(process_started_at)
+                                    {
                                         continue;
                                     }
                                     r.state = RunnerState::Busy;
                                     r.current_job = Some(job_name.clone());
-                                    r.job_started_at = Some(chrono::Utc::now());
+                                    r.job_started_at = Some(started_at);
                                     Some(r.config.work_dir.clone())
                                 } else {
                                     None
@@ -2482,7 +2801,13 @@ impl RunnerManager {
                             };
                             if let Some(work_dir) = work_dir {
                                 step_watcher
-                                    .start_watching(&rid, &job_name, &work_dir)
+                                    .start_watching_for_job(
+                                        &rid,
+                                        &job_name,
+                                        &work_dir,
+                                        Some(started_at),
+                                        steps::reported_job_start(&line),
+                                    )
                                     .await;
                                 // Spawn step-watcher polling task
                                 let sw = step_watcher.clone();
@@ -2491,7 +2816,7 @@ impl RunnerManager {
                                     loop {
                                         tokio::time::sleep(std::time::Duration::from_millis(500))
                                             .await;
-                                        if !sw.poll(&rid_poll).await {
+                                        if !sw.poll_for_job(&rid_poll, started_at).await {
                                             break;
                                         }
                                     }
@@ -2499,20 +2824,31 @@ impl RunnerManager {
                             }
                         }
                         Some(JobEvent::Completed { succeeded, result }) => {
-                            let busy = runners
+                            let Some(_completion) =
+                                auth_manager_for_logs.begin_history_completion().await
+                            else {
+                                break;
+                            };
+                            let Some(completing_job) = runners
                                 .read()
                                 .await
                                 .get(&rid)
-                                .is_some_and(|r| r.state == RunnerState::Busy);
-                            if !busy {
+                                .filter(|r| {
+                                    r.state == RunnerState::Busy
+                                        && r.started_at == Some(process_started_at)
+                                })
+                                .and_then(|r| r.job_started_at)
+                            else {
                                 continue;
-                            }
+                            };
                             let steps_data = step_watcher
-                                .get_steps(&rid)
+                                .get_steps_for_job(&rid, completing_job)
                                 .await
                                 .map(|s| s.steps)
                                 .unwrap_or_default();
-                            step_watcher.stop_watching(&rid).await;
+                            step_watcher
+                                .stop_watching_for_job(&rid, completing_job)
+                                .await;
 
                             let mut error_message = if succeeded { None } else { Some(result) };
 
@@ -2532,23 +2868,41 @@ impl RunnerManager {
                                                 r.config.repo_owner.clone(),
                                                 r.config.repo_name.clone(),
                                                 r.current_job.clone(),
+                                                r.job_started_at
+                                                    .map(|time| time.timestamp_micros()),
                                             )
                                         })
                                     };
-                                    if let Some((name, owner, repo, Some(job_name))) = info {
+                                    if let Some((
+                                        name,
+                                        owner,
+                                        repo,
+                                        Some(job_name),
+                                        Some(started_at),
+                                    )) = info
+                                    {
                                         let token =
                                             auth_manager_for_logs.current_auth_token().await;
                                         if let Some(token) = token {
                                             if let Ok(gh) = GitHubClient::new(Some(token)) {
                                                 if let Ok(Some(ctx)) = gh
                                                     .get_recent_run_for_job(
-                                                        &owner, &repo, &name, &job_name,
+                                                        &owner, &repo, &name, &job_name, started_at,
                                                     )
                                                     .await
                                                 {
                                                     let mut map = runners.write().await;
                                                     if let Some(r) = map.get_mut(&rid) {
-                                                        r.job_context = Some(ctx);
+                                                        if should_apply_job_context(
+                                                            &r.state,
+                                                            r.current_job.as_deref(),
+                                                            r.job_started_at.as_ref(),
+                                                            r.job_context.is_some(),
+                                                            &job_name,
+                                                            started_at,
+                                                        ) {
+                                                            r.job_context = Some(ctx);
+                                                        }
                                                     }
                                                 }
                                             }
@@ -2567,12 +2921,11 @@ impl RunnerManager {
                                             r.config.repo_owner.clone(),
                                             r.config.repo_name.clone(),
                                             r.config.name.clone(),
-                                            r.current_job.clone().unwrap_or_default(),
                                             r.job_context.as_ref().and_then(|c| c.job_id),
                                         )
                                     })
                                 };
-                                if let Some((owner, repo, runner_name, job_name, job_id)) = info {
+                                if let Some((owner, repo, runner_name, job_id)) = info {
                                     let token = auth_manager_for_logs.current_auth_token().await;
                                     if let Some(token) = token {
                                         if let Ok(gh) =
@@ -2582,13 +2935,7 @@ impl RunnerManager {
                                                 gh.get_annotations_by_job_id(&owner, &repo, jid)
                                                     .await
                                             } else {
-                                                gh.get_job_failure_message(
-                                                    &owner,
-                                                    &repo,
-                                                    &runner_name,
-                                                    &job_name,
-                                                )
-                                                .await
+                                                Ok(None)
                                             };
                                             match result {
                                                 Ok(Some(msg)) => {
@@ -2612,7 +2959,11 @@ impl RunnerManager {
                             let history_entry = {
                                 let mut map = runners.write().await;
                                 if let Some(r) = map.get_mut(&rid) {
-                                    if r.state != RunnerState::Busy || r.current_job.is_none() {
+                                    if r.state != RunnerState::Busy
+                                        || r.current_job.is_none()
+                                        || r.job_started_at != Some(completing_job)
+                                        || r.started_at != Some(process_started_at)
+                                    {
                                         continue;
                                     }
                                     let now = chrono::Utc::now();
@@ -2634,20 +2985,12 @@ impl RunnerManager {
                                         error_message: error_message.clone(),
                                         steps: steps_data,
                                         latest_attempt: None,
+                                        run_attempt: r
+                                            .job_context
+                                            .as_ref()
+                                            .and_then(|context| context.run_attempt),
                                         job_number: 0,
                                     };
-
-                                    r.last_completed_job = Some(types::CompletedJob {
-                                        job_name: entry.job_name.clone(),
-                                        succeeded,
-                                        completed_at: now,
-                                        duration_secs,
-                                        branch: entry.branch.clone(),
-                                        pr_number: entry.pr_number,
-                                        run_url: entry.run_url.clone(),
-                                        error_message: error_message.clone(),
-                                        latest_attempt: None,
-                                    });
 
                                     if succeeded {
                                         r.jobs_completed += 1;
@@ -2666,74 +3009,8 @@ impl RunnerManager {
                                 }
                             };
 
-                            // Record history via cloned Arcs
-                            if let Some((entry, _runner_name, _duration_secs)) = history_entry {
-                                let self_name = {
-                                    let map = runners.read().await;
-                                    map.get(&rid)
-                                        .map(|r| r.config.name.clone())
-                                        .unwrap_or_default()
-                                };
-                                let mut hist = job_history_arc.write().await;
-                                let entries = hist.entry(rid.clone()).or_default();
-                                history::append(entries, entry.clone(), &self_name);
-                                if let Err(e) =
-                                    history::save_async(&history_dir, &rid, entries).await
-                                {
-                                    tracing::warn!("Failed to save job history for {}: {}", rid, e);
-                                }
-
-                                // Annotate other runners' history entries for the same run_id
-                                if let Some(run_id) = entry
-                                    .run_url
-                                    .as_deref()
-                                    .and_then(history::extract_run_id_from_url)
-                                {
-                                    if !self_name.is_empty() {
-                                        let runner_name = self_name.clone();
-                                        let attempt = types::RunAttempt {
-                                            attempt: 0,
-                                            succeeded: entry.succeeded,
-                                            runner_name,
-                                            completed_at: entry.completed_at,
-                                            run_url: entry.run_url.clone(),
-                                        };
-                                        for (other_id, other_entries) in hist.iter_mut() {
-                                            if *other_id == rid {
-                                                continue;
-                                            }
-                                            let mut changed = false;
-                                            for e in other_entries.iter_mut() {
-                                                if e.job_name == entry.job_name
-                                                    && e.run_url
-                                                        .as_deref()
-                                                        .and_then(history::extract_run_id_from_url)
-                                                        == Some(run_id)
-                                                {
-                                                    e.latest_attempt = Some(attempt.clone());
-                                                    changed = true;
-                                                }
-                                            }
-                                            if changed {
-                                                if let Err(e) = history::save_async(
-                                                    &history_dir,
-                                                    other_id,
-                                                    other_entries,
-                                                )
-                                                .await
-                                                {
-                                                    tracing::warn!("Failed to save rerun annotation for {other_id}: {e}");
-                                                }
-                                                let _ = event_tx_stdout.send(RunnerEvent {
-                                                    runner_id: other_id.clone(),
-                                                    event_type: "state_changed".to_string(),
-                                                    data: serde_json::json!({"rerun_updated": true}),
-                                                    timestamp: chrono::Utc::now(),
-                                                });
-                                            }
-                                        }
-                                    }
-                                }
+                            if let Some((entry, _, _)) = history_entry {
+                                auth_manager_for_logs.record_job_history(&rid, entry).await;
                             }
 
                             // Emit state event
@@ -2750,47 +3027,43 @@ impl RunnerManager {
             });
         }
         if let Some(stderr) = stderr {
-            let log_tx = self.log_tx.clone();
-            let recent_logs = self.recent_logs.clone();
+            let manager = self.clone();
             let rid = id.to_string();
             tokio::spawn(async move {
-                use tokio::io::{AsyncBufReadExt, BufReader};
-                let reader = BufReader::new(stderr);
-                let mut lines = reader.lines();
-                while let Ok(Some(line)) = lines.next_line().await {
+                let mut reader = tokio::io::BufReader::new(stderr);
+                while let Ok(Some((line, _))) = bounded_logs::read_line(&mut reader).await {
                     let entry = LogEntry {
                         runner_id: rid.clone(),
                         timestamp: chrono::Utc::now(),
                         line,
                         stream: "stderr".to_string(),
                     };
-                    let _ = log_tx.send(entry.clone());
-                    // Store in ring buffer
-                    {
-                        let mut map = recent_logs.write().await;
-                        let dq = map.entry(rid.clone()).or_insert_with(VecDeque::new);
-                        dq.push_back(entry);
-                        if dq.len() > RECENT_LOGS_MAX {
-                            dq.pop_front();
-                        }
+                    if !manager.record_runner_log(entry).await {
+                        break;
                     }
                 }
             });
         }
 
-        // 5d. On Windows, stdout piping through cmd.exe wrappers is unreliable
-        // (Runner.Listener.exe output doesn't flow through the piped cmd.exe stdout).
-        // Spawn diag log tailing as the primary job-event detection mechanism.
-        #[cfg(windows)]
-        if config.mode != RunnerMode::Container {
+        // Diagnostic logs remain available when a service outlives the daemon.
+        // For Windows App mode they also avoid relying on cmd.exe output.
+        if use_diag {
             let mgr = self.clone();
             let rid = id.to_string();
             let diag_dir = config.work_dir.join("_diag");
             let wd = config.work_dir.clone();
-            let sw = self.step_watcher.clone();
             let watcher_exit = exit_tx.subscribe();
             tokio::spawn(async move {
-                Self::tail_diag_logs(mgr, &rid, &diag_dir, &wd, sw, watcher_exit).await;
+                Self::tail_diag_logs(
+                    mgr,
+                    &rid,
+                    &diag_dir,
+                    &wd,
+                    watcher_exit,
+                    Some(ready_rx),
+                    Some(initial_diag),
+                )
+                .await;
             });
         }
 
@@ -2801,78 +3074,16 @@ impl RunnerManager {
             (config.mode != RunnerMode::Container).then(|| config.work_dir.clone());
         tokio::spawn(async move {
             let exit_description = match running {
-                RunningProcess::Native(mut child) => {
-                    let mut stopping = false;
-                    loop {
-                        let status = if stopping {
-                            if let Some(pid) = child.id() {
-                                #[cfg(unix)]
-                                {
-                                    if let Err(error) =
-                                        crate::platform::process::signal_process_group(
-                                            pid,
-                                            libc::SIGTERM,
-                                        )
-                                    {
-                                        tracing::warn!(%runner_id, %error, "Graceful termination failed");
-                                    }
-                                    if let Ok(Ok(status)) = tokio::time::timeout(
-                                        std::time::Duration::from_secs(5),
-                                        child.wait(),
-                                    )
-                                    .await
-                                    {
-                                        break format!("{status}");
-                                    }
-                                    if let Err(error) =
-                                        crate::platform::process::signal_process_group(
-                                            pid,
-                                            libc::SIGKILL,
-                                        )
-                                    {
-                                        tracing::warn!(%runner_id, %error, "Forced termination failed");
-                                    }
-                                }
-                                #[cfg(windows)]
-                                if let Err(error) =
-                                    crate::platform::process::terminate_process_tree(pid).await
-                                {
-                                    tracing::warn!(%runner_id, %error, "Process tree termination failed");
-                                }
-                            }
-                            match tokio::time::timeout(
-                                std::time::Duration::from_secs(5),
-                                child.wait(),
-                            )
-                            .await
-                            {
-                                Ok(status) => status,
-                                Err(_) => Err(std::io::Error::new(
-                                    std::io::ErrorKind::TimedOut,
-                                    "Process exit unconfirmed",
-                                )),
-                            }
-                        } else {
-                            tokio::select! {
-                                status = child.wait() => status,
-                                _ = kill_signal.notified() => {
-                                    stopping = true;
-                                    continue;
-                                }
-                            }
-                        };
-                        match status {
-                            Ok(status) => break format!("{status}"),
-                            Err(error) => {
-                                tracing::warn!(%runner_id, %error, "Native process exit unconfirmed")
-                            }
-                        }
-                        tokio::select! {
-                            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
-                            _ = kill_signal.notified() => { stopping = true; }
+                RunningProcess::Native(mut child) => loop {
+                    match child.supervise(&kill_signal, &runner_id).await {
+                        Ok(status) => break format!("{status}"),
+                        Err(error) => {
+                            tracing::warn!(%runner_id, %error, "Native process exit unconfirmed");
+                            kill_signal.notify_one();
+                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                         }
                     }
-                }
+                },
                 RunningProcess::Container {
                     docker,
                     container_id,
@@ -2941,30 +3152,54 @@ impl RunnerManager {
             // Update state before notifying stop callers. This guarantees that a
             // successful stop wait never returns while the old process is still
             // represented as running.
+            let completion_barrier = manager.history_producers.write().await;
             let unexpected = {
                 let mut runners = manager.runners.write().await;
                 if let Some(r) = runners.get_mut(&runner_id) {
                     let unexpected = r.state == RunnerState::Online || r.state == RunnerState::Busy;
-                    if unexpected || r.state == RunnerState::Stopping {
-                        r.state = RunnerState::Offline;
+                    let starting = r.state == RunnerState::Registering;
+                    if unexpected
+                        || starting
+                        || r.state == RunnerState::Stopping
+                        || r.state == RunnerState::Error
+                    {
+                        r.state = if starting || r.state == RunnerState::Error {
+                            RunnerState::Error
+                        } else {
+                            RunnerState::Offline
+                        };
                         r.pid = None;
                         r.container_id = None;
                         r.started_at = None;
                         r.current_job = None;
                         r.job_context = None;
                         r.job_started_at = None;
-                        r.error_message = unexpected.then(|| {
-                            "Runner process exited unexpectedly; recovery is scheduled".to_string()
-                        });
+                        if starting {
+                            r.error_message =
+                                Some("Runner exited before readiness was confirmed".into());
+                        } else if r.state != RunnerState::Error {
+                            r.error_message = unexpected.then(|| {
+                                "Runner process exited unexpectedly; recovery is scheduled"
+                                    .to_string()
+                            });
+                        }
                     }
                     unexpected
                 } else {
                     false
                 }
             };
+            drop(completion_barrier);
             manager.step_watcher.stop_watching(&runner_id).await;
             manager.processes.write().await.remove(&runner_id);
-            manager.emit_state_event(&runner_id, "offline");
+            if let Some(runner) = manager.get(&runner_id).await {
+                let event_state = if runner.state == RunnerState::Error {
+                    "error"
+                } else {
+                    "offline"
+                };
+                manager.emit_state_event(&runner_id, event_state);
+            }
 
             let should_recover = unexpected && manager.is_desired_running(&runner_id).await;
             if should_recover {
@@ -2977,6 +3212,62 @@ impl RunnerManager {
             let _ = exit_tx.send(true);
         });
 
+        if let Some(registration) = native_registration {
+            let outcome = process::wait_for_native_readiness(
+                || {
+                    gh.registered_runner_online(
+                        &config.repo_owner,
+                        &config.repo_name,
+                        registration,
+                        &config.name,
+                    )
+                },
+                exit_rx.clone(),
+                std::time::Duration::from_secs(90),
+                std::time::Duration::from_secs(2),
+            )
+            .await;
+            let outcome = match outcome {
+                Ok(()) => {
+                    let mut runners = self.runners.write().await;
+                    match runners.get_mut(id) {
+                        Some(runner)
+                            if runner.state == RunnerState::Registering
+                                && !*exit_rx.borrow()
+                                && runner.started_at == Some(started_at) =>
+                        {
+                            runner.state = RunnerState::Online;
+                            Ok(())
+                        }
+                        _ => Err(anyhow::anyhow!(
+                            "Runner process exited or changed before readiness publication"
+                        )),
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = outcome {
+                // Release waiting log consumers; retain the monitor and process
+                // reservation until cleanup is confirmed.
+                drop(ready_tx);
+                startup_stop.notify_one();
+                let mut exited = exit_rx;
+                let cleanup = tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    exited.wait_for(|done| *done),
+                )
+                .await;
+                if !matches!(cleanup, Ok(Ok(_))) {
+                    bail!("{error:#}; native process cleanup remains unconfirmed");
+                }
+                return Err(error);
+            }
+            self.emit_state_event(id, "online");
+            let _ = ready_tx.send(true);
+            if let Err(error) = self.save_to_disk().await {
+                tracing::error!(%error, runner_id = %id, "Ready runner state persistence failed");
+            }
+        }
         Ok(())
     }
 
@@ -3012,6 +3303,40 @@ impl RunnerManager {
         self.desired_running.read().await.contains(runner_id)
     }
 
+    // Remove recovery ownership while holding the same lock used by scheduling.
+    // If an exit is already visible, retain ownership and handle that exit.
+    async fn finish_recovery_if_inactive(&self, runner_id: &str) -> bool {
+        let mut recovering = self.recovering.lock().await;
+        let should_recover = self.is_desired_running(runner_id).await
+            && self.get(runner_id).await.is_some_and(|runner| {
+                matches!(
+                    runner.state,
+                    RunnerState::Offline
+                        | RunnerState::Error
+                        | RunnerState::Registering
+                        | RunnerState::Stopping
+                )
+            });
+        if should_recover {
+            return false;
+        }
+        recovering.remove(runner_id);
+        true
+    }
+
+    async fn reserve_recovery_start(&self, runner_id: &str) -> Result<bool> {
+        self.begin_start_operation(runner_id).await?;
+        if !self.is_desired_running(runner_id).await
+            || !self.get(runner_id).await.is_some_and(|runner| {
+                matches!(runner.state, RunnerState::Offline | RunnerState::Error)
+            })
+        {
+            self.finish_start_operation(runner_id).await;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     /// Keep retrying a runner that the user expects to be online. Retries are
     /// de-duplicated and back off to one attempt per minute. Explicit Stop or
     /// Delete clears `desired_running`, which cancels the loop.
@@ -3032,12 +3357,12 @@ impl RunnerManager {
                 let delay_secs = BACKOFF_SECS[attempt.min(BACKOFF_SECS.len() - 1)];
                 tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
 
-                if !manager.is_desired_running(&runner_id).await {
-                    break;
+                if manager.finish_recovery_if_inactive(&runner_id).await {
+                    return;
                 }
 
                 let Some(info) = manager.get(&runner_id).await else {
-                    break;
+                    continue;
                 };
                 match info.state {
                     RunnerState::Offline | RunnerState::Error => {}
@@ -3046,9 +3371,22 @@ impl RunnerManager {
                         // alive so it can resume if that attempt fails.
                         continue;
                     }
-                    RunnerState::Online | RunnerState::Busy => break,
-                    RunnerState::Stopping => continue,
-                    RunnerState::Creating | RunnerState::Deleting => break,
+                    RunnerState::Online
+                    | RunnerState::Busy
+                    | RunnerState::Stopping
+                    | RunnerState::Creating
+                    | RunnerState::Deleting => continue,
+                }
+
+                // Reserve before *any* recovery write, including the no-token
+                // path: a concurrent Stop must not be overwritten with Error.
+                match manager.reserve_recovery_start(&runner_id).await {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => {
+                        tracing::debug!(runner = %runner_id, %error, "Recovery deferred by another lifecycle operation");
+                        continue;
+                    }
                 }
 
                 let Some(token) = manager.current_auth_token().await else {
@@ -3067,18 +3405,10 @@ impl RunnerManager {
                     if let Err(error) = manager.save_to_disk().await {
                         tracing::error!(%error, "Runner state persistence failed");
                     }
-                    attempt += 1;
+                    manager.finish_start_operation(&runner_id).await;
+                    attempt = attempt.saturating_add(1);
                     continue;
                 };
-
-                if let Err(error) = manager.begin_start_operation(&runner_id).await {
-                    tracing::debug!(
-                        runner = %runner_id,
-                        error = %error,
-                        "Recovery deferred by another lifecycle operation"
-                    );
-                    continue;
-                }
 
                 match manager.start_existing_reserved(&runner_id, &token).await {
                     Ok(()) => {
@@ -3088,7 +3418,8 @@ impl RunnerManager {
                             attempt = attempt + 1,
                             "Runner recovered after an unexpected exit"
                         );
-                        break;
+                        attempt = 0;
+                        continue;
                     }
                     Err(error) => {
                         attempt += 1;
@@ -3113,8 +3444,6 @@ impl RunnerManager {
                     }
                 }
             }
-
-            manager.recovering.lock().await.remove(&runner_id);
         });
     }
 
@@ -3278,10 +3607,8 @@ impl RunnerManager {
 
     /// Full delete flow: stop process, deregister from GitHub, remove work dir.
     pub async fn full_delete(&self, id: &str, auth_token: &str) -> Result<()> {
-        self.begin_delete_operation(id).await?;
-        let result = self.full_delete_reserved(id, auth_token).await;
-        self.finish_delete_operation(id).await;
-        result
+        let _group = self.lock_runner_group(id).await;
+        self.delete_with_group_reserved(id, Some(auth_token)).await
     }
 
     async fn full_delete_reserved(&self, id: &str, auth_token: &str) -> Result<()> {
@@ -3328,23 +3655,93 @@ impl RunnerManager {
         });
     }
 
-    /// Record a completed job in history, then annotate other runners' entries
-    /// for the same workflow run with `latest_attempt`.
-    pub async fn record_job_history(&self, runner_id: &str, entry: types::JobHistoryEntry) {
-        let runner_name = {
-            let map = self.runners.read().await;
-            map.get(runner_id)
-                .map(|r| r.config.name.clone())
-                .unwrap_or_default()
-        };
-        let mut hist = self.job_history.write().await;
-        let entries = hist.entry(runner_id.to_string()).or_default();
-        history::append(entries, entry.clone(), &runner_name);
-        if let Err(e) = history::save_async(&self.config.history_dir(), runner_id, entries).await {
-            tracing::warn!("Failed to save job history for {}: {}", runner_id, e);
+    async fn begin_history_completion(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<bool>> {
+        let permit = self.history_producers.clone().read_owned().await;
+        if *permit {
+            None
+        } else {
+            Some(permit)
         }
-        drop(hist);
-        self.annotate_cross_runner_reruns(runner_id, &entry).await;
+    }
+
+    /// Wait for all admitted history producers. The caller owns the barrier
+    /// until shutdown either commits (set true) or aborts (drop unchanged).
+    pub(crate) async fn drain_history_producers(&self) -> tokio::sync::OwnedRwLockWriteGuard<bool> {
+        self.history_producers.clone().write_owned().await
+    }
+
+    /// Record a completed job in history and retry a failed persistence write.
+    pub async fn record_job_history(&self, runner_id: &str, entry: types::JobHistoryEntry) {
+        let mut hist = self.job_history.write().await;
+        if !self.runners.read().await.contains_key(runner_id) {
+            return;
+        }
+        let entries = hist.entry(runner_id.to_string()).or_default();
+        history::append(entries, entry, "");
+        if let Some(runner) = self.runners.write().await.get_mut(runner_id) {
+            runner.last_completed_job = entries.last().map(history::completed_job);
+        }
+        let mut dirty = self.dirty_history.lock().await;
+        match history::save_completion_async(&self.config.history_dir(), runner_id, entries).await {
+            Ok(()) => {
+                dirty.remove(runner_id);
+            }
+            Err(error) => {
+                dirty.insert(runner_id.to_string());
+                tracing::error!(runner = runner_id, %error, "Job history not persisted; retry pending");
+            }
+        }
+    }
+
+    pub(crate) async fn retry_dirty_history(&self) -> Result<()> {
+        let mut hist = self.job_history.write().await;
+        let mut dirty = self.dirty_history.lock().await;
+        let pending: Vec<_> = dirty.iter().cloned().collect();
+        let mut failures = Vec::new();
+        for id in pending {
+            if !self.runners.read().await.contains_key(&id) {
+                // A failed post-delete cleanup must never turn into a save.
+                let directory = self.config.history_dir();
+                let deleted_id = id.clone();
+                let result =
+                    tokio::task::spawn_blocking(move || history::delete(&directory, &deleted_id))
+                        .await;
+                match result {
+                    Ok(Ok(())) => {
+                        hist.remove(&id);
+                        dirty.remove(&id);
+                    }
+                    Ok(Err(error)) => failures.push(format!("{id}: {error:#}")),
+                    Err(error) => failures.push(format!("{id}: {error}")),
+                }
+                continue;
+            }
+            if let Some(entries) = hist.get(&id) {
+                if let Err(error) =
+                    history::save_completion_async(&self.config.history_dir(), &id, entries).await
+                {
+                    failures.push(format!("{id}: {error:#}"));
+                    continue;
+                }
+            }
+            dirty.remove(&id);
+        }
+        if !failures.is_empty() {
+            bail!("Unpersisted job history: {}", failures.join("; "));
+        }
+        Ok(())
+    }
+
+    /// A consistent view of observed history and whether it is durable.
+    pub(crate) async fn history_snapshot(
+        &self,
+        runner_id: &str,
+    ) -> (Vec<types::JobHistoryEntry>, bool) {
+        let hist = self.job_history.read().await;
+        let dirty = self.dirty_history.lock().await;
+        let mut entries = hist.get(runner_id).cloned().unwrap_or_default();
+        entries.reverse();
+        (entries, dirty.contains(runner_id))
     }
 
     /// Get job history for a runner (newest first).
@@ -3364,11 +3761,20 @@ impl RunnerManager {
             .await
             .context("history deletion task failed")??;
         hist.remove(runner_id);
+        if let Some(runner) = self.runners.write().await.get_mut(runner_id) {
+            runner.last_completed_job = None;
+        }
+        self.dirty_history.lock().await.remove(runner_id);
         Ok(())
     }
 
-    /// Delete a single job history entry by its `started_at` timestamp.
-    pub async fn delete_job_history_entry(&self, runner_id: &str, started_at: &str) -> Result<()> {
+    /// Legacy timestamp-only deletion is accepted only when unambiguous.
+    pub async fn delete_job_history_entry(
+        &self,
+        runner_id: &str,
+        started_at: &str,
+        job_number: Option<u32>,
+    ) -> Result<()> {
         let ts: chrono::DateTime<chrono::Utc> = started_at
             .parse()
             .map_err(|e| anyhow::anyhow!("Invalid timestamp: {e}"))?;
@@ -3376,20 +3782,50 @@ impl RunnerManager {
         let entries = hist
             .get_mut(runner_id)
             .ok_or_else(|| anyhow::anyhow!("No history for runner"))?;
+        let matches: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                entry.started_at == ts && job_number.is_none_or(|number| entry.job_number == number)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        anyhow::ensure!(!matches.is_empty(), "No matching history entry found");
+        anyhow::ensure!(
+            matches.len() == 1,
+            "Ambiguous history entry; provide job_number"
+        );
         let mut updated = entries.clone();
-        updated.retain(|e| e.started_at != ts);
-        if updated.len() == entries.len() {
-            anyhow::bail!("No matching history entry found");
-        }
+        updated.remove(matches[0]);
+        // A successful replace can be visible even when directory sync
+        // fails. Commit the observed deletion in memory and mark it dirty
+        // rather than allowing a later completion to resurrect the row.
         history::save_async(&self.config.history_dir(), runner_id, &updated).await?;
         *entries = updated;
-        Ok(())
+        if let Some(runner) = self.runners.write().await.get_mut(runner_id) {
+            runner.last_completed_job = entries.last().map(history::completed_job);
+        }
+        let path = self.config.history_dir().join(format!("{runner_id}.json"));
+        let synced = tokio::task::spawn_blocking(move || crate::persistence::sync_parent(&path))
+            .await
+            .context("history deletion sync task failed")?;
+        let mut dirty = self.dirty_history.lock().await;
+        match synced {
+            Ok(()) => {
+                dirty.remove(runner_id);
+                Ok(())
+            }
+            Err(error) => {
+                dirty.insert(runner_id.to_string());
+                Err(error.context("History row deleted; durability retry pending"))
+            }
+        }
     }
 
     /// Try to fetch job context from GitHub for a runner that's missing it.
     /// Called at job completion for fast jobs that finish before the poller runs.
     pub async fn fetch_missing_job_context(&self, runner_id: &str) -> Option<types::JobContext> {
-        let (runner_name, owner, repo, job_name) = {
+        let (runner_name, owner, repo, job_name, started_at) = {
             let map = self.runners.read().await;
             let r = map.get(runner_id)?;
             (
@@ -3397,6 +3833,7 @@ impl RunnerManager {
                 r.config.repo_owner.clone(),
                 r.config.repo_name.clone(),
                 r.current_job.clone()?,
+                r.job_started_at?.timestamp_micros(),
             )
         };
 
@@ -3404,7 +3841,7 @@ impl RunnerManager {
         let gh = GitHubClient::new(Some(token)).ok()?;
 
         match gh
-            .get_recent_run_for_job(&owner, &repo, &runner_name, &job_name)
+            .get_recent_run_for_job(&owner, &repo, &runner_name, &job_name, started_at)
             .await
         {
             Ok(ctx) => ctx,
@@ -3461,7 +3898,50 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = Config::with_base_dir(dir.path().join(".homerun"));
         config.ensure_dirs().unwrap();
-        RunnerManager::new(config)
+        let mut manager = RunnerManager::new(config);
+        manager.retain_test_directory(Arc::new(dir));
+        manager
+    }
+
+    #[tokio::test]
+    async fn stop_interrupts_unavailable_reattachment_identity() {
+        let stop = Notify::new();
+        let attempted = Notify::new();
+        let inspect = || async {
+            attempted.notify_one();
+            Err::<Option<u32>, _>(anyhow::anyhow!("fixture inspection unavailable"))
+        };
+        let request = async {
+            attempted.notified().await;
+            stop.notify_one();
+        };
+        let (identity, ()) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::join!(
+                identify_reattached_or_stop(&stop, "fixture", inspect),
+                request
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(identity, None);
+    }
+
+    #[tokio::test]
+    async fn diagnostic_selection_distinguishes_empty_and_invalid_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing");
+        assert!(latest_runner_diag(&missing).await.unwrap().is_none());
+        let invalid = directory.path().join("not-directory");
+        std::fs::write(&invalid, b"fixture").unwrap();
+        assert!(latest_runner_diag(&invalid).await.is_err());
+        let expected = directory.path().join("Runner_20261212.log");
+        std::fs::write(&expected, b"fixture").unwrap();
+        std::fs::create_dir(directory.path().join("Runner_directory.log")).unwrap();
+        std::fs::write(directory.path().join("Runner_wrong.txt"), b"fixture").unwrap();
+        assert_eq!(
+            latest_runner_diag(directory.path()).await.unwrap(),
+            Some(expected)
+        );
     }
 
     #[tokio::test]
@@ -3509,6 +3989,204 @@ mod tests {
         assert_eq!(entry.line, "hello");
         assert_eq!(entry.runner_id, "test");
         assert_eq!(entry.stream, "stdout");
+    }
+
+    #[tokio::test]
+    async fn legacy_container_migration_preserves_file_on_locked_store_then_commits_on_restart() {
+        let manager = create_test_manager();
+        let path = manager.config.runners_json_path();
+        let fixture = serde_json::json!([{
+            "id": "legacy", "name": "legacy", "repo_owner": "o", "repo_name": "r",
+            "labels": [], "mode": "container", "work_dir": manager.config.runners_dir().join("legacy"),
+            "was_running": false, "may_have_process": false,
+            "container": {"image":"fixture","extra_env":[["CI_TOKEN","synthetic-legacy"],["MODE","test"]]}
+        }]);
+        tokio::fs::write(&path, serde_json::to_vec(&fixture).unwrap())
+            .await
+            .unwrap();
+        manager
+            .container_secrets
+            .locked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        manager.load_from_disk().await.unwrap();
+        assert!(tokio::fs::read_to_string(&path)
+            .await
+            .unwrap()
+            .contains("synthetic-legacy"));
+        assert!(
+            !serde_json::to_string(&manager.get("legacy").await.unwrap())
+                .unwrap()
+                .contains("synthetic-legacy")
+        );
+        manager
+            .container_secrets
+            .locked
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        manager.load_from_disk().await.unwrap();
+        let json = tokio::fs::read_to_string(&path).await.unwrap();
+        assert!(!json.contains("synthetic-legacy"));
+        let runner = manager.get("legacy").await.unwrap();
+        let config = runner.config.container.unwrap();
+        assert_eq!(config.extra_env, vec![("MODE".into(), "test".into())]);
+        assert_eq!(
+            docker::resolve_container_environment(&config, &manager.container_secrets)
+                .await
+                .unwrap(),
+            vec![
+                ("MODE".into(), "test".into()),
+                ("CI_TOKEN".into(), "synthetic-legacy".into())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_native_restore_keeps_failed_and_healthy_runner_intents() {
+        let manager = create_test_manager();
+        let broken = manager
+            .create(
+                "owner/repo",
+                Some("broken".into()),
+                None,
+                Some(RunnerMode::App),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let healthy = manager
+            .create(
+                "owner/repo",
+                Some("healthy".into()),
+                None,
+                Some(RunnerMode::App),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        for runner in [&broken, &healthy] {
+            manager
+                .set_desired_running(&runner.config.id, true)
+                .await
+                .unwrap();
+        }
+
+        let restored = RunnerManager::new((*manager.config).clone());
+        let restart = restored
+            .load_from_disk_with_native(|config, desired, _| async move {
+                assert!(desired);
+                if config.name == "broken" {
+                    anyhow::bail!("injected process inspection failure");
+                }
+                Ok((RunnerState::Offline, None))
+            })
+            .await
+            .unwrap();
+        assert_eq!(restart.len(), 2);
+        for id in [&broken.config.id, &healthy.config.id] {
+            assert!(restart.contains(id));
+            assert!(restored.is_desired_running(id).await);
+        }
+        let failed = restored.get(&broken.config.id).await.unwrap();
+        assert_eq!(failed.state, RunnerState::Error);
+        assert!(failed
+            .error_message
+            .unwrap()
+            .contains("injected process inspection failure"));
+        assert_eq!(
+            restored.get(&healthy.config.id).await.unwrap().state,
+            RunnerState::Offline
+        );
+        assert_eq!(restored.list().await.len(), 2);
+
+        // A corrupt global state file must still fail explicitly rather than
+        // masquerading as a successful empty restore.
+        std::fs::write(manager.config.runners_json_path(), b"not-json").unwrap();
+        assert!(restored
+            .load_from_disk_with_native(
+                |_, _, _| -> std::future::Ready<Result<(RunnerState, Option<u32>)>> {
+                    panic!("must not reconcile malformed global state");
+                }
+            )
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn recovery_reservation_cannot_undo_explicit_stop() {
+        let manager = create_test_manager();
+        let runner = manager
+            .create("owner/repo", None, None, None, None, None)
+            .await
+            .unwrap();
+        let id = runner.config.id;
+        manager.set_desired_running(&id, true).await.unwrap();
+        manager.runners.write().await.get_mut(&id).unwrap().state = RunnerState::Offline;
+
+        // Stop is admitted after the retry has observed the runner as offline.
+        manager.begin_stop_operation(&id).await.unwrap();
+        assert!(manager.reserve_recovery_start(&id).await.is_err());
+        manager.set_desired_running(&id, false).await.unwrap();
+        manager.finish_stop_operation(&id).await;
+        assert!(!manager.reserve_recovery_start(&id).await.unwrap());
+        assert!(!manager
+            .lifecycle_operations
+            .lock()
+            .await
+            .starting
+            .contains(&id));
+        assert_eq!(manager.get(&id).await.unwrap().state, RunnerState::Offline);
+    }
+
+    #[tokio::test]
+    async fn recovery_handoff_preserves_exit_after_owner_release() {
+        let manager = create_test_manager();
+        let runner = manager
+            .create("owner/repo", None, None, None, None, None)
+            .await
+            .unwrap();
+        let id = runner.config.id;
+        manager.set_desired_running(&id, true).await.unwrap();
+        manager.recovering.lock().await.insert(id.clone());
+        manager.runners.write().await.get_mut(&id).unwrap().state = RunnerState::Online;
+        assert!(manager.finish_recovery_if_inactive(&id).await);
+        manager.runners.write().await.get_mut(&id).unwrap().state = RunnerState::Offline;
+        manager.schedule_recovery(id.clone());
+        manager.schedule_recovery(id.clone());
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if manager.recovering.lock().await.contains(&id) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(manager.recovering.lock().await.len(), 1);
+        manager.set_desired_running(&id, false).await.unwrap();
+        assert!(manager.finish_recovery_if_inactive(&id).await);
+    }
+
+    #[tokio::test]
+    async fn recovery_owner_is_retained_when_runner_exits_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::with_base_dir(dir.path().join(".homerun"));
+        config.ensure_dirs().unwrap();
+        let manager = RunnerManager::new(config);
+        let runner = manager
+            .create("owner/repo", None, None, None, None, None)
+            .await
+            .unwrap();
+        let id = runner.config.id;
+        manager.desired_running.write().await.insert(id.clone());
+        manager.recovering.lock().await.insert(id.clone());
+        manager.runners.write().await.get_mut(&id).unwrap().state = RunnerState::Error;
+        assert!(!manager.finish_recovery_if_inactive(&id).await);
+        assert!(manager.recovering.lock().await.contains(&id));
+        manager.runners.write().await.get_mut(&id).unwrap().state = RunnerState::Online;
+        assert!(manager.finish_recovery_if_inactive(&id).await);
+        assert!(!manager.recovering.lock().await.contains(&id));
     }
 
     #[tokio::test]
@@ -3905,6 +4583,7 @@ name"
         let container = types::ContainerConfig {
             image: "ghcr.io/lgg/homerun-runner:ubuntu-24.04".to_string(),
             extra_env: vec![],
+            secret_env: vec![],
         };
         manager
             .create(
@@ -4129,6 +4808,28 @@ name"
     }
 
     #[tokio::test]
+    async fn offline_native_delete_preserves_unconfirmed_migration_record() {
+        let manager = create_test_manager();
+        let runner = manager
+            .create("owner/repo", None, None, None, None, None)
+            .await
+            .unwrap();
+        let directory = runner.config.work_dir.clone();
+        let id = runner.config.id;
+        assert!(
+            crate::platform::process::prepare_legacy_native_migration(&directory, true)
+                .await
+                .is_err()
+        );
+        assert!(manager.delete(&id).await.is_err());
+        assert!(manager.get(&id).await.is_some());
+        assert_eq!(
+            std::fs::read_to_string(directory.join(".homerun-native-migration")).unwrap(),
+            "pending-v1\n"
+        );
+    }
+
+    #[tokio::test]
     async fn test_local_delete_rejects_configured_runner_without_changing_intent() {
         let manager = create_test_manager();
         let runner = manager
@@ -4343,6 +5044,88 @@ name"
     }
 
     // ── recent_logs ────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn deleted_runner_cannot_recreate_log_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::with_base_dir(dir.path().join(".homerun"));
+        config.ensure_dirs().unwrap();
+        let manager = RunnerManager::new(config);
+        let runner = manager
+            .create("owner/repo", None, None, None, None, None)
+            .await
+            .unwrap();
+        let id = runner.config.id;
+        let entry = LogEntry {
+            runner_id: id.clone(),
+            timestamp: chrono::Utc::now(),
+            line: "test".into(),
+            stream: "stdout".into(),
+        };
+        assert!(manager.record_runner_log(entry.clone()).await);
+        manager.delete(&id).await.unwrap();
+        assert!(!manager.record_runner_log(entry).await);
+        assert!(!manager.recent_logs.read().await.contains_key(&id));
+    }
+
+    #[tokio::test]
+    async fn member_delete_and_create_wait_for_group_transaction() {
+        let manager = create_test_manager();
+        let runner = manager
+            .create("owner/repo", None, None, None, Some("group".into()), None)
+            .await
+            .unwrap();
+        let guard = manager.lock_group("group").await;
+        let id = runner.config.id;
+        let m = manager.clone();
+        let member = id.clone();
+        let mut deletion = tokio::spawn(async move { m.delete(&member).await });
+        let m = manager.clone();
+        let mut creation = tokio::spawn(async move {
+            m.create("owner/repo", None, None, None, Some("group".into()), None)
+                .await
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(25), &mut deletion)
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(25), &mut creation)
+                .await
+                .is_err()
+        );
+        assert_eq!(manager.list_by_group("group").await.len(), 1);
+        assert!(manager.get(&id).await.is_some());
+        drop(guard);
+        deletion.await.unwrap().unwrap();
+        let added = creation.await.unwrap().unwrap();
+        assert_eq!(manager.list_by_group("group").await.len(), 1);
+        assert!(manager.get(&added.config.id).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn group_locks_serialize_same_group_but_not_other_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = RunnerManager::new(Config::with_base_dir(dir.path().join(".homerun")));
+        let first = manager.lock_group("one").await;
+        let second =
+            tokio::time::timeout(std::time::Duration::from_secs(1), manager.lock_group("two"))
+                .await
+                .unwrap();
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            manager.lock_group("one")
+        )
+        .await
+        .is_err());
+        drop(first);
+        let again =
+            tokio::time::timeout(std::time::Duration::from_secs(1), manager.lock_group("one"))
+                .await
+                .unwrap();
+        drop((again, second));
+    }
 
     #[tokio::test]
     async fn test_get_recent_logs_empty_for_unknown_runner() {
@@ -4938,6 +5721,7 @@ name"
                 error_message: None,
                 steps: vec![],
                 latest_attempt: None,
+                run_attempt: None,
                 job_number: 0,
             }],
         );
@@ -5097,6 +5881,7 @@ name"
                 error_message: None,
                 steps: vec![],
                 latest_attempt: None,
+                run_attempt: None,
                 job_number: 0,
             }],
         );
@@ -5184,6 +5969,7 @@ name"
                 error_message: None,
                 steps: vec![],
                 latest_attempt: None,
+                run_attempt: None,
                 job_number: 0,
             }],
         );
@@ -5201,6 +5987,7 @@ name"
                 error_message: None,
                 steps: vec![],
                 latest_attempt: None,
+                run_attempt: None,
                 job_number: 0,
             }],
         );
@@ -5325,6 +6112,7 @@ name"
                 error_message: None,
                 steps: vec![],
                 latest_attempt: None,
+                run_attempt: None,
                 job_number: 0,
             }],
         );
@@ -5740,6 +6528,7 @@ name"
         std::fs::create_dir_all(&diag).unwrap();
 
         let log_content = "\
+[2026-03-23 07:54:53Z INFO JobRunner] Job ID 11111111-2222-4333-8444-555555555555\n\
 [2026-03-23 07:54:53Z INFO StepsRunner] Processing step: DisplayName='Checkout'\n\
 [2026-03-23 07:54:53Z INFO StepsRunner] Starting the step.\n\
 [2026-03-23 07:54:55Z INFO StepsRunner] No need for updating job result with current step result 'Succeeded'.\n\
@@ -5747,17 +6536,44 @@ name"
 [2026-03-23 07:54:55Z INFO StepsRunner] Starting the step.\n";
         std::fs::write(diag.join("Worker_20260323-075453-utc.log"), log_content).unwrap();
 
-        let runner_id = "test-steps-runner";
+        std::fs::write(
+            diag.join("Runner_20260323-075453-utc.log"),
+            "[2026-03-23 07:54:53Z INFO Terminal] WRITE LINE: 2026-03-23 07:54:53Z: Running job: build-job\n[2026-03-23 07:54:53Z INFO JobDispatcher] Start renew job request 123 for job 11111111-2222-4333-8444-555555555555.\n",
+        )
+        .unwrap();
+        let started_at = chrono::DateTime::parse_from_rfc3339("2026-03-23T07:54:53Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let runner = manager
+            .create("owner/repo", None, None, None, None, None)
+            .await
+            .unwrap();
+        let runner_id = runner.config.id.as_str();
 
-        // Before watching: get_steps returns None
         assert!(manager.get_steps(runner_id).await.is_none());
-
-        // Start watching and poll
+        {
+            let mut runners = manager.runners.write().await;
+            let active = runners.get_mut(runner_id).unwrap();
+            active.state = RunnerState::Busy;
+            active.current_job = Some("build-job".to_string());
+            active.job_started_at = Some(started_at);
+        }
         manager
             .step_watcher
-            .start_watching(runner_id, "build-job", work_dir.path())
+            .start_watching_for_job(
+                runner_id,
+                "build-job",
+                work_dir.path(),
+                Some(started_at),
+                Some(started_at),
+            )
             .await;
-        manager.step_watcher.poll(runner_id).await;
+        assert!(
+            manager
+                .step_watcher
+                .poll_for_job(runner_id, started_at)
+                .await
+        );
 
         // get_steps should return data
         let resp = manager.get_steps(runner_id).await.unwrap();
@@ -5774,8 +6590,19 @@ name"
             crate::runner::steps::StepStatus::Running
         );
 
-        // Stop watching: get_steps returns None again
-        manager.step_watcher.stop_watching(runner_id).await;
+        // A stale watcher must not expose the preceding job after completion.
+        manager
+            .runners
+            .write()
+            .await
+            .get_mut(runner_id)
+            .unwrap()
+            .state = RunnerState::Online;
+        assert!(manager.get_steps(runner_id).await.is_none());
+        manager
+            .step_watcher
+            .stop_watching_for_job(runner_id, started_at)
+            .await;
         assert!(manager.get_steps(runner_id).await.is_none());
     }
 
@@ -5869,19 +6696,151 @@ name"
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         };
 
-        manager.record_job_history(runner_id, entry).await;
+        let history_dir = manager.config.history_dir();
+        let path = history_dir.join(format!("{runner_id}.json"));
+        std::fs::create_dir_all(&path).unwrap();
 
-        let hist = manager.job_history.read().await;
-        let entries = hist.get(runner_id).unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].job_number, 1);
+        manager.record_job_history(runner_id, entry).await;
+        assert!(manager.dirty_history.lock().await.contains(runner_id));
+        let (snapshot, pending) = manager.history_snapshot(runner_id).await;
+        assert!(pending);
+        assert_eq!(snapshot.len(), 1);
+        {
+            let hist = manager.job_history.read().await;
+            let entries = hist.get(runner_id).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].job_number, 1);
+        }
+
+        assert!(manager.retry_dirty_history().await.is_err());
+        assert!(manager.dirty_history.lock().await.contains(runner_id));
+        std::fs::remove_dir(&path).unwrap();
+        manager.retry_dirty_history().await.unwrap();
+        assert!(!manager.dirty_history.lock().await.contains(runner_id));
+        let persisted = history::load_all(&history_dir).unwrap();
+        assert!(!manager.history_snapshot(runner_id).await.1);
+        assert_eq!(persisted[runner_id].len(), 1);
+        assert_eq!(persisted[runner_id][0].job_number, 1);
+
+        manager.delete_job_history(runner_id).await.unwrap();
+        manager.retry_dirty_history().await.unwrap();
+        assert!(!path.exists());
     }
 
     #[tokio::test]
-    async fn test_annotate_cross_runner_reruns() {
+    async fn history_shutdown_barrier_waits_for_admitted_completion_and_fences_late_producers() {
+        let manager = create_test_manager();
+        let runner = manager
+            .create("owner/repo", None, None, None, None, None)
+            .await
+            .unwrap();
+        let id = runner.config.id;
+        let permit = manager.begin_history_completion().await.unwrap();
+        let next = manager.clone();
+        let mut drain = tokio::spawn(async move { next.drain_history_producers().await });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut drain)
+                .await
+                .is_err()
+        );
+        manager
+            .record_job_history(
+                &id,
+                types::JobHistoryEntry {
+                    job_name: "completed".into(),
+                    started_at: chrono::Utc::now(),
+                    completed_at: chrono::Utc::now(),
+                    succeeded: true,
+                    branch: None,
+                    pr_number: None,
+                    run_url: None,
+                    error_message: None,
+                    steps: vec![],
+                    latest_attempt: None,
+                    run_attempt: None,
+                    job_number: 0,
+                },
+            )
+            .await;
+        drop(permit);
+        let mut barrier = tokio::time::timeout(std::time::Duration::from_secs(2), drain)
+            .await
+            .unwrap()
+            .unwrap();
+        manager.retry_dirty_history().await.unwrap();
+        assert_eq!(
+            history::load_all(&manager.config.history_dir()).unwrap()[&id].len(),
+            1
+        );
+        // An aborted shutdown drops the write permit without changing admission.
+        drop(barrier);
+        assert!(manager.begin_history_completion().await.is_some());
+        barrier = manager.drain_history_producers().await;
+        *barrier = true;
+        drop(barrier);
+        assert!(manager.begin_history_completion().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn startup_retries_cleanup_of_history_from_deleted_runner() {
+        let manager = create_test_manager();
+        manager.save_to_disk().await.unwrap();
+        let dir = manager.config.history_dir();
+        history::save(&dir, "deleted", &[]).unwrap();
+        manager.load_from_disk().await.unwrap();
+        assert!(!manager.job_history.read().await.contains_key("deleted"));
+        assert!(manager.dirty_history.lock().await.contains("deleted"));
+        manager.retry_dirty_history().await.unwrap();
+        assert!(!dir.join("deleted.json").exists());
+    }
+
+    #[tokio::test]
+    async fn dirty_history_cleanup_does_not_resurrect_deleted_runner() {
+        let manager = create_test_manager();
+        let runner = manager
+            .create("owner/repo", None, None, None, None, None)
+            .await
+            .unwrap();
+        let id = runner.config.id;
+        let directory = manager.config.history_dir();
+        let path = directory.join(format!("{id}.json"));
+        std::fs::create_dir_all(&path).unwrap();
+        manager
+            .record_job_history(
+                &id,
+                types::JobHistoryEntry {
+                    job_name: "build".into(),
+                    started_at: chrono::Utc::now(),
+                    completed_at: chrono::Utc::now(),
+                    succeeded: true,
+                    branch: None,
+                    pr_number: None,
+                    run_url: None,
+                    error_message: None,
+                    steps: vec![],
+                    latest_attempt: None,
+                    run_attempt: None,
+                    job_number: 0,
+                },
+            )
+            .await;
+        assert!(manager.history_snapshot(&id).await.1);
+        manager.delete(&id).await.unwrap();
+        assert!(manager.get(&id).await.is_none());
+        assert!(manager.retry_dirty_history().await.is_err());
+        std::fs::remove_dir(&path).unwrap();
+        manager.retry_dirty_history().await.unwrap();
+        assert!(!path.exists());
+        assert!(manager.history_snapshot(&id).await.0.is_empty());
+        assert!(!manager.history_snapshot(&id).await.1);
+    }
+
+    #[tokio::test]
+    async fn test_distinct_cross_runner_jobs_are_not_annotated_as_reruns() {
         let manager = create_test_manager();
 
         // Create two runners
@@ -5932,6 +6891,7 @@ name"
             error_message: Some("exit 1".to_string()),
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 1,
         };
         {
@@ -5951,24 +6911,90 @@ name"
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         };
 
-        // Record on runner-2 — should annotate runner-1's entry
+        // Distinct job IDs cannot establish rerun identity.
         manager.record_job_history("r2", rerun_entry).await;
 
-        // Check runner-1's entry got annotated
+        // Check runner-1's original result remains unchanged
         let hist = manager.job_history.read().await;
         let r1_entries = hist.get("r1").unwrap();
         assert_eq!(r1_entries.len(), 1);
-        let la = r1_entries[0].latest_attempt.as_ref().unwrap();
-        assert!(la.succeeded);
-        assert_eq!(la.runner_name, "runner-2");
+        assert!(r1_entries[0].latest_attempt.is_none());
+        assert!(!r1_entries[0].succeeded);
 
         // Check runner-2's entry was recorded
         let r2_entries = hist.get("r2").unwrap();
         assert_eq!(r2_entries.len(), 1);
         assert_eq!(r2_entries[0].job_number, 1);
+    }
+
+    #[tokio::test]
+    async fn same_timestamp_history_deletion_requires_exact_row_identity() {
+        let manager = create_test_manager();
+        let runner = manager
+            .create("owner/repo", None, None, None, None, None)
+            .await
+            .unwrap();
+        let id = runner.config.id;
+        let now = chrono::Utc::now();
+        for (job, succeeded, completed_at, run_attempt) in [
+            ("newer", true, now + chrono::Duration::seconds(2), Some(2)),
+            ("older", false, now + chrono::Duration::seconds(1), Some(1)),
+        ] {
+            manager
+                .record_job_history(
+                    &id,
+                    types::JobHistoryEntry {
+                        job_name: job.into(),
+                        started_at: now,
+                        completed_at,
+                        succeeded,
+                        branch: None,
+                        pr_number: None,
+                        run_url: None,
+                        error_message: None,
+                        steps: vec![],
+                        latest_attempt: None,
+                        run_attempt,
+                        job_number: 0,
+                    },
+                )
+                .await;
+        }
+        assert_eq!(
+            manager
+                .get(&id)
+                .await
+                .unwrap()
+                .last_completed_job
+                .unwrap()
+                .job_name,
+            "newer"
+        );
+        assert!(manager
+            .delete_job_history_entry(&id, &now.to_rfc3339(), None)
+            .await
+            .is_err());
+        let entries = manager.get_job_history(&id).await;
+        assert_eq!(entries.len(), 2);
+        manager
+            .delete_job_history_entry(&id, &now.to_rfc3339(), Some(entries[0].job_number))
+            .await
+            .unwrap();
+        assert_eq!(manager.get_job_history(&id).await.len(), 1);
+        assert_eq!(
+            manager
+                .get(&id)
+                .await
+                .unwrap()
+                .last_completed_job
+                .unwrap()
+                .job_name,
+            "older"
+        );
     }
 
     #[tokio::test]
@@ -5990,6 +7016,7 @@ name"
                 error_message: None,
                 steps: vec![],
                 latest_attempt: None,
+                run_attempt: None,
                 job_number: 0,
             },
             types::JobHistoryEntry {
@@ -6003,6 +7030,7 @@ name"
                 error_message: None,
                 steps: vec![],
                 latest_attempt: None,
+                run_attempt: None,
                 job_number: 0,
             },
         ];
@@ -6053,6 +7081,7 @@ name"
                 Some(types::ContainerConfig {
                     image: "img:latest".to_string(),
                     extra_env: vec![],
+                    secret_env: vec![],
                 }),
             )
             .await
@@ -6076,6 +7105,7 @@ name"
                 Some(types::ContainerConfig {
                     image: "img:latest".to_string(),
                     extra_env: vec![],
+                    secret_env: vec![],
                 }),
             )
             .await
@@ -6211,6 +7241,7 @@ name"
                 Some(types::ContainerConfig {
                     image: "   ".to_string(),
                     extra_env: vec![],
+                    secret_env: vec![],
                 }),
             )
             .await
@@ -6231,6 +7262,7 @@ name"
                 Some(types::ContainerConfig {
                     image: "img:latest".to_string(),
                     extra_env: vec![],
+                    secret_env: vec![],
                 }),
             )
             .await

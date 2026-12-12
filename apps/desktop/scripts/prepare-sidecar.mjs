@@ -38,7 +38,7 @@ if (!hostTarget) {
   throw new Error("Rust host target is empty");
 }
 
-run(isWindows ? "cargo.exe" : "cargo", ["build", "-p", "homerund"]);
+run(isWindows ? "cargo.exe" : "cargo", ["build", "--locked", "-p", "homerund"]);
 
 const source = join(repoRoot, "target", "debug", `homerund${executableSuffix}`);
 const destinationDir = join(repoRoot, "apps", "desktop", "src-tauri", "binaries");

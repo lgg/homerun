@@ -85,6 +85,21 @@ describe("useMetrics", () => {
     expect(vi.mocked(api.getMetrics).mock.calls.length).toBe(callsBefore + 1);
   });
 
+  it("invalidates old samples on failure and recovers on the next fetch", async () => {
+    const { result } = renderHook(() => useMetrics());
+    await flushPromises();
+    const previous = result.current.sampledAt;
+    expect(result.current.metrics).toEqual(mockMetrics);
+    vi.mocked(api.getMetrics).mockRejectedValueOnce(new Error("disconnected"));
+    await act(async () => result.current.refresh());
+    expect(result.current.metrics).toBeNull();
+    expect(result.current.sampledAt).toBe(previous);
+    expect(result.current.error).toContain("disconnected");
+    await act(async () => result.current.refresh());
+    expect(result.current.metrics).toEqual(mockMetrics);
+    expect(result.current.error).toBeNull();
+  });
+
   it("sets error when getMetrics rejects", async () => {
     vi.mocked(api.getMetrics).mockRejectedValueOnce(new Error("timeout"));
     const { result } = renderHook(() => useMetrics());

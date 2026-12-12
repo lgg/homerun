@@ -68,28 +68,20 @@ fn parse_worker_timestamp(s: &str) -> Option<DateTime<Utc>> {
 /// - `[<ts> INFO StepsRunner] Starting the step.` → Started
 /// - `[<ts> INFO StepsRunner] … current step result '<Result>'.` → Completed
 pub fn parse_step_event(line: &str) -> Option<StepEvent> {
-    // Early return if not a StepsRunner line
-    if !line.contains("StepsRunner]") {
-        return None;
-    }
-
-    // Extract timestamp from the leading bracket: [YYYY-MM-DD HH:MM:SSZ ...]
-    let ts_start = line.find('[')? + 1;
-    let ts_end = ts_start + "2026-03-23 07:54:53Z".len();
-    if ts_end > line.len() {
-        return None;
-    }
-    let timestamp = parse_worker_timestamp(line.get(ts_start..ts_end)?)?;
+    let (header, message) = line.strip_prefix('[')?.split_once("] ")?;
+    let timestamp = parse_worker_timestamp(header.strip_suffix(" INFO StepsRunner")?)?;
+    let line = message;
 
     // Match patterns
-    if let Some(idx) = line.find("DisplayName='") {
-        let name_start = idx + "DisplayName='".len();
-        let name_end = line[name_start..].find('\'')?;
-        let name = line[name_start..name_start + name_end].to_string();
+    if let Some(name) = line
+        .strip_prefix("Processing step: DisplayName='")
+        .and_then(|name| name.strip_suffix('\''))
+    {
+        let name = name.to_string();
         return Some(StepEvent::Discovered { name, timestamp });
     }
 
-    if line.contains("Starting the step.") {
+    if line == "Starting the step." {
         return Some(StepEvent::Started { timestamp });
     }
 
@@ -113,8 +105,11 @@ pub fn parse_step_event(line: &str) -> Option<StepEvent> {
 /// Internal state for tracking a single runner's step progress.
 struct RunnerStepState {
     job_name: String,
+    job_started_at: Option<DateTime<Utc>>,
+    reported_start: Option<DateTime<Utc>>,
+    worker_job_id: Option<uuid::Uuid>,
     steps: Vec<StepInfo>,
-    file_offset: u64,
+    file_offset: super::log_tail::TailCursor,
     log_path: Option<PathBuf>,
     work_dir: PathBuf,
 }
@@ -146,11 +141,27 @@ impl WorkerLogWatcher {
     /// Stores the work directory; the actual log file is discovered lazily
     /// during the first `poll()` call, avoiding races when the Worker
     /// process hasn't spawned yet.
+    #[cfg(test)]
     pub async fn start_watching(&self, runner_id: &str, job_name: &str, work_dir: &Path) {
+        self.start_watching_for_job(runner_id, job_name, work_dir, None, None)
+            .await;
+    }
+
+    pub(super) async fn start_watching_for_job(
+        &self,
+        runner_id: &str,
+        job_name: &str,
+        work_dir: &Path,
+        job_started_at: Option<DateTime<Utc>>,
+        reported_start: Option<DateTime<Utc>>,
+    ) {
         let state = RunnerStepState {
             job_name: job_name.to_string(),
+            job_started_at,
+            reported_start,
+            worker_job_id: None,
             steps: Vec::new(),
-            file_offset: 0,
+            file_offset: super::log_tail::TailCursor::default(),
             log_path: None,
             work_dir: work_dir.to_path_buf(),
         };
@@ -165,18 +176,60 @@ impl WorkerLogWatcher {
         self.step_state.write().await.remove(runner_id);
     }
 
+    pub(super) async fn stop_watching_for_job(&self, runner_id: &str, started_at: DateTime<Utc>) {
+        let mut map = self.step_state.write().await;
+        if map
+            .get(runner_id)
+            .is_some_and(|state| state.job_started_at == Some(started_at))
+        {
+            map.remove(runner_id);
+        }
+    }
+
     /// Poll a runner's Worker log for new step events.
     ///
     /// Returns `false` if the runner is not being watched (signal to stop polling).
     pub async fn poll(&self, runner_id: &str) -> bool {
+        self.poll_inner(runner_id, None).await
+    }
+
+    pub(super) async fn poll_for_job(&self, runner_id: &str, started_at: DateTime<Utc>) -> bool {
+        self.poll_inner(runner_id, Some(started_at)).await
+    }
+
+    async fn poll_inner(&self, runner_id: &str, expected: Option<DateTime<Utc>>) -> bool {
         let mut map = self.step_state.write().await;
         let Some(state) = map.get_mut(runner_id) else {
             return false;
         };
 
+        if expected.is_some() && state.job_started_at != expected {
+            return false;
+        }
         // If we don't have a log path yet, try to find one
         if state.log_path.is_none() {
-            state.log_path = find_latest_worker_log(&state.work_dir);
+            state.log_path = if state.job_started_at.is_some() {
+                let Some(reported) = state.reported_start else {
+                    return true;
+                };
+                let directory = state.work_dir.clone();
+                let name = state.job_name.clone();
+                let previous_id = state.worker_job_id;
+                let Ok((id, path)) = tokio::task::spawn_blocking(move || {
+                    let id =
+                        previous_id.or_else(|| find_listener_job_id(&directory, reported, &name));
+                    let path = id.and_then(|id| find_worker_log_for_job(&directory, reported, id));
+                    (id, path)
+                })
+                .await
+                else {
+                    return true;
+                };
+                state.worker_job_id = id;
+                path
+            } else {
+                find_latest_worker_log(&state.work_dir)
+            };
             if state.log_path.is_none() {
                 return true; // Keep polling, log not created yet
             }
@@ -189,16 +242,20 @@ impl WorkerLogWatcher {
             };
 
             let file_len = metadata.len();
-            if file_len < state.file_offset {
-                state.file_offset = 0;
+            if file_len < state.file_offset.offset {
+                if state.job_started_at.is_some() {
+                    state.steps.clear();
+                    return false;
+                }
+                state.file_offset.reset(0, false);
                 state.steps.clear();
             }
-            if file_len == state.file_offset {
+            if file_len == state.file_offset.offset && state.job_started_at.is_none() {
                 // No new bytes — check if a newer log file appeared
                 if let Some(newer) = find_latest_worker_log(&state.work_dir) {
                     if newer != *log_path {
                         state.log_path = Some(newer);
-                        state.file_offset = 0;
+                        state.file_offset.reset(0, false);
                         state.steps.clear();
                         // Fall through to read the new file immediately
                     } else {
@@ -211,18 +268,55 @@ impl WorkerLogWatcher {
         }
 
         let log_path = state.log_path.as_ref().unwrap();
-        let Ok(new_text) = super::log_tail::read_appended(log_path, &mut state.file_offset).await
-        else {
-            return true;
+        let result = if state.job_started_at.is_some() {
+            super::log_tail::read_appended_pinned(log_path, &mut state.file_offset).await
+        } else {
+            super::log_tail::read_appended(log_path, &mut state.file_offset).await
+        };
+        let new_text = match result {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                state.steps.clear();
+                return false;
+            }
+            Err(_) => return true,
         };
 
         for line in new_text.lines() {
             if let Some(event) = parse_step_event(line) {
+                let timestamp = match &event {
+                    StepEvent::Discovered { timestamp, .. }
+                    | StepEvent::Started { timestamp }
+                    | StepEvent::Completed { timestamp, .. } => timestamp,
+                };
+                if state
+                    .job_started_at
+                    .is_some_and(|start| *timestamp < start - chrono::Duration::seconds(30))
+                {
+                    continue;
+                }
                 apply_step_event(&mut state.steps, event);
             }
         }
 
         true
+    }
+
+    pub(super) async fn get_steps_for_job(
+        &self,
+        runner_id: &str,
+        job_started_at: DateTime<Utc>,
+    ) -> Option<StepsResponse> {
+        let map = self.step_state.read().await;
+        let state = map.get(runner_id)?;
+        if state.job_started_at != Some(job_started_at) {
+            return None;
+        }
+        Some(StepsResponse {
+            job_name: state.job_name.clone(),
+            steps: state.steps.clone(),
+            steps_discovered: state.steps.len(),
+        })
     }
 
     /// Get the current step state for a runner.
@@ -273,6 +367,152 @@ fn apply_step_event(steps: &mut Vec<StepInfo>, event: StepEvent) {
     }
 }
 
+/// The terminal event uses DateTime.UtcNow:u. Match its exact timestamp and
+/// display name in the Listener trace, not the wall time at which we read it.
+pub(super) fn reported_job_start(payload: &str) -> Option<DateTime<Utc>> {
+    let (time, _) = payload.split_once(": Running job: ")?;
+    parse_worker_timestamp(time)
+}
+
+fn trace_message<'a>(line: &'a str, source: &str) -> Option<&'a str> {
+    let (header, message) = line.strip_prefix('[')?.split_once("] ")?;
+    let (time, component) = header.split_once(" INFO ")?;
+    parse_worker_timestamp(time)?;
+    (component == source).then_some(message)
+}
+
+const MAX_IDENTITY_LOGS: usize = 8;
+const MAX_IDENTITY_BYTES: u64 = 1024 * 1024;
+
+fn recent_logs(work_dir: &Path, prefix: &str) -> Option<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(work_dir.join("_diag")).ok()? {
+        let entry = entry.ok()?;
+        if !entry.file_type().ok()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with(prefix) && name.ends_with(".log") {
+            files.push((entry.metadata().ok()?.modified().ok()?, entry.path()));
+            // Bound directory enumeration memory even with very large log history.
+            if files.len() > MAX_IDENTITY_LOGS {
+                files.sort_unstable_by(|a, b| b.cmp(a));
+                files.truncate(MAX_IDENTITY_LOGS);
+            }
+        }
+    }
+    Some(files.into_iter().map(|(_, path)| path).collect())
+}
+
+fn bounded_log(path: &Path, tail: bool) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    let offset = if tail {
+        length.saturating_sub(MAX_IDENTITY_BYTES)
+    } else {
+        0
+    };
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_IDENTITY_BYTES).read_to_end(&mut bytes).ok()?;
+    let start = if offset > 0 {
+        bytes.iter().position(|byte| *byte == b'\n')? + 1
+    } else {
+        0
+    };
+    let end = bytes.iter().rposition(|byte| *byte == b'\n')? + 1;
+    String::from_utf8(bytes.get(start..end)?.to_vec()).ok()
+}
+
+// Upstream JobDispatcher logs the terminal start before
+// "Start renew job request <id> for job <guid>.". JobRunner logs "Job ID <guid>".
+// Those two GUIDs identify the same internal request; the public GitHub
+// numeric job ID is a different identifier.
+fn find_listener_job_id(work_dir: &Path, start: DateTime<Utc>, name: &str) -> Option<uuid::Uuid> {
+    let expected = format!(
+        "WRITE LINE: {}: Running job: {name}",
+        start.format("%Y-%m-%d %H:%M:%SZ")
+    );
+    let mut matched = 0usize;
+    let mut found = None;
+    for path in recent_logs(work_dir, "Runner_")? {
+        let Some(log) = bounded_log(&path, true) else {
+            continue;
+        };
+        let mut pending = false;
+        for line in log.lines() {
+            if let Some(message) = trace_message(line, "Terminal") {
+                if message.starts_with("WRITE LINE: ") && message.contains(": Running job: ") {
+                    pending = message == expected;
+                    if pending {
+                        matched += 1;
+                    }
+                }
+            } else if pending {
+                if let Some(message) = trace_message(line, "JobDispatcher") {
+                    if let Some((request, id)) = message
+                        .strip_prefix("Start renew job request ")
+                        .and_then(|value| value.strip_suffix('.'))
+                        .and_then(|value| value.split_once(" for job "))
+                    {
+                        if request.parse::<u64>().is_err() {
+                            return None;
+                        }
+                        found = Some(uuid::Uuid::parse_str(id).ok()?);
+                        pending = false;
+                    }
+                }
+            }
+        }
+    }
+    (matched == 1).then_some(found).flatten()
+}
+
+fn find_worker_log_for_job(
+    work_dir: &Path,
+    start: DateTime<Utc>,
+    id: uuid::Uuid,
+) -> Option<PathBuf> {
+    let mut found = None;
+    for path in recent_logs(work_dir, "Worker_")? {
+        let Some(stamp) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("Worker_"))
+            .and_then(|name| name.strip_suffix("-utc.log"))
+        else {
+            continue;
+        };
+        let Ok(time) = NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S") else {
+            continue;
+        };
+        // Clock check is merely a bounded search filter, never the identity.
+        if (time.and_utc() - start).num_seconds().abs() > 600 {
+            continue;
+        }
+        let Some(log) = bounded_log(&path, false) else {
+            continue;
+        };
+        let mut ids = log
+            .lines()
+            .filter_map(|line| trace_message(line, "JobRunner"))
+            .filter_map(|message| message.strip_prefix("Job ID "))
+            .filter_map(|value| uuid::Uuid::parse_str(value).ok());
+        if ids.next() != Some(id) || ids.next().is_some() {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(path);
+    }
+    found
+}
+
 /// Find the newest `Worker_*.log` file in `{work_dir}/_diag/`.
 fn find_latest_worker_log(work_dir: &Path) -> Option<PathBuf> {
     let diag_dir = work_dir.join("_diag");
@@ -309,6 +549,83 @@ fn find_latest_worker_log(work_dir: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[tokio::test]
+    async fn stale_completion_cannot_remove_new_step_watcher() {
+        let watcher = WorkerLogWatcher::new();
+        let dir = tempfile::tempdir().unwrap();
+        let first = Utc::now();
+        let next = first + chrono::Duration::seconds(1);
+        watcher
+            .start_watching_for_job("runner", "first", dir.path(), Some(first), Some(first))
+            .await;
+        watcher
+            .start_watching_for_job("runner", "next", dir.path(), Some(next), Some(next))
+            .await;
+        watcher.stop_watching_for_job("runner", first).await;
+        assert_eq!(
+            watcher
+                .get_steps_for_job("runner", next)
+                .await
+                .unwrap()
+                .job_name,
+            "next"
+        );
+        watcher.stop_watching_for_job("runner", next).await;
+        assert!(watcher.get_steps("runner").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_job_cannot_read_new_job_steps() {
+        let watcher = WorkerLogWatcher::new();
+        let dir = tempfile::tempdir().unwrap();
+        let first = Utc::now();
+        let second = first + chrono::Duration::seconds(1);
+        watcher
+            .start_watching_for_job("runner", "same", dir.path(), Some(first), Some(first))
+            .await;
+        assert!(watcher.get_steps_for_job("runner", first).await.is_some());
+        watcher
+            .start_watching_for_job("runner", "same", dir.path(), Some(second), Some(second))
+            .await;
+        assert!(watcher.get_steps_for_job("runner", first).await.is_none());
+        assert!(watcher.get_steps_for_job("runner", second).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn job_poll_rejects_old_tasks_and_ambiguous_worker_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let diag = dir.path().join("_diag");
+        std::fs::create_dir(&diag).unwrap();
+        let start = Utc.with_ymd_and_hms(2026, 3, 23, 8, 0, 0).unwrap();
+        std::fs::write(diag.join("Worker_20260323-070000-utc.log"), "").unwrap();
+        let current = diag.join("Worker_20260323-080000-utc.log");
+        let id = "11111111-2222-4333-8444-555555555555";
+        std::fs::write(diag.join("Runner_20260323-080000-utc.log"), format!(
+            "[2026-03-23 08:00:00Z INFO Terminal] WRITE LINE: 2026-03-23 08:00:00Z: Running job: job\n[2026-03-23 08:00:00Z INFO JobDispatcher] Start renew job request 123 for job {id}.\n"
+        )).unwrap();
+        let worker = format!("[2026-03-23 08:00:01Z INFO JobRunner] Job ID {id}\n[2026-03-23 08:00:01Z INFO StepsRunner] Processing step: DisplayName='Current'\n");
+        std::fs::write(&current, &worker).unwrap();
+        let ambiguous = diag.join("Worker_20260323-080001-utc.log");
+        std::fs::write(&ambiguous, &worker).unwrap();
+        let watcher = WorkerLogWatcher::new();
+        watcher
+            .start_watching_for_job("r", "job", dir.path(), Some(start), Some(start))
+            .await;
+        assert!(
+            !watcher
+                .poll_for_job("r", start - chrono::Duration::minutes(1))
+                .await
+        );
+        assert!(watcher.poll_for_job("r", start).await);
+        assert!(watcher.get_steps("r").await.unwrap().steps.is_empty());
+        std::fs::write(ambiguous, "[2026-03-23 08:00:01Z INFO JobRunner] Job ID 99999999-2222-4333-8444-555555555555\n[2026-03-23 08:00:01Z INFO StepsRunner] Processing step: DisplayName='Wrong'\n").unwrap();
+        assert!(watcher.poll_for_job("r", start).await);
+        assert_eq!(
+            watcher.get_steps("r").await.unwrap().steps[0].name,
+            "Current"
+        );
+    }
 
     #[test]
     fn test_parse_step_discovered() {

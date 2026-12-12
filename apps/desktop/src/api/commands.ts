@@ -79,14 +79,26 @@ export const api = {
   // History
   getRunnerHistory: (runnerId: string) =>
     invoke<JobHistoryEntry[]>("get_runner_history", { runner_id: runnerId }),
-  rerunWorkflow: (runnerId: string, runUrl: string) =>
-    invoke<void>("rerun_workflow", { runner_id: runnerId, run_url: runUrl }),
+  getHistorySnapshot: (runnerId: string) =>
+    invoke<{ entries: JobHistoryEntry[]; persistence_pending: boolean }>("get_history_snapshot", {
+      runner_id: runnerId,
+    }),
+  rerunWorkflow: (runnerId: string, runUrl: string, expectedAttempt: number) =>
+    invoke<void>("rerun_workflow", {
+      runner_id: runnerId,
+      run_url: runUrl,
+      expected_attempt: expectedAttempt,
+    }),
   getRunStatus: (runnerId: string, runUrl: string) =>
     invoke<RunStatusResponse>("get_run_status", { runner_id: runnerId, run_url: runUrl }),
   clearRunnerHistory: (runnerId: string) =>
     invoke<void>("clear_runner_history", { runner_id: runnerId }),
-  deleteHistoryEntry: (runnerId: string, startedAt: string) =>
-    invoke<void>("delete_history_entry", { runner_id: runnerId, started_at: startedAt }),
+  deleteHistoryEntry: (runnerId: string, startedAt: string, jobNumber: number) =>
+    invoke<void>("delete_history_entry", {
+      runner_id: runnerId,
+      started_at: startedAt,
+      job_number: jobNumber,
+    }),
 
   // Health
   healthCheck: () => invoke<boolean>("health_check"),
@@ -109,7 +121,8 @@ export const api = {
 
   // Preferences
   getPreferences: () => invoke<Preferences>("get_preferences"),
-  updatePreferences: (prefs: Preferences) => invoke<Preferences>("update_preferences", { prefs }),
+  updatePreferences: (prefs: Partial<Preferences>) =>
+    invoke<Preferences>("update_preferences", { prefs }),
 
   // Tray
   updateTrayIcon: (state: TrayIconState) => invoke<void>("update_tray_icon", { state }),

@@ -8,12 +8,59 @@ use tauri::menu::{AboutMetadata, MenuBuilder, MenuItem, SubmenuBuilder};
 use tauri::{Emitter, Manager};
 use tokio::sync::Mutex;
 
+struct PackageSmoke(Option<std::path::PathBuf>);
+
+#[tauri::command]
+fn package_smoke_ready(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, PackageSmoke>,
+) -> Result<(), String> {
+    let Some(marker) = &state.0 else {
+        return Ok(());
+    };
+    if window.label() != "main" {
+        return Err("Unexpected smoke window".into());
+    }
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(marker)
+        .map_err(|error| error.to_string())?;
+    file.write_all(env!("CARGO_PKG_VERSION").as_bytes())
+        .map_err(|error| error.to_string())?;
+    file.sync_all().map_err(|error| error.to_string())?;
+    window.app_handle().exit(0);
+    Ok(())
+}
+
 pub struct AppState {
     pub client: Mutex<DaemonClient>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let args: Vec<_> = std::env::args_os().collect();
+    let smoke_marker = if args.get(1).is_some_and(|arg| arg == "--package-smoke") {
+        if args.len() != 3 {
+            eprintln!("Expected --package-smoke MARKER");
+            std::process::exit(2);
+        }
+        Some(std::path::PathBuf::from(&args[2]))
+    } else {
+        None
+    };
+    let context = tauri::generate_context!();
+    if let Some(marker) = smoke_marker {
+        // Only the readiness command exists in smoke mode. No daemon,
+        // credential, shell or service mutation can be invoked.
+        tauri::Builder::default()
+            .manage(PackageSmoke(Some(marker)))
+            .invoke_handler(tauri::generate_handler![package_smoke_ready])
+            .run(context)
+            .expect("error while running packaged WebView smoke");
+        return;
+    }
     let client = match DaemonClient::default_socket() {
         Ok(client) => client,
         Err(error) => {
@@ -29,6 +76,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_positioner::init())
+        .manage(PackageSmoke(None))
         .manage(AppState {
             client: Mutex::new(client),
         })
@@ -139,21 +187,9 @@ pub fn run() {
             let handle = app.handle().clone();
             let client = sidecar_client.clone_connection();
             tauri::async_runtime::spawn(async move {
-                if client.health().await.is_ok() {
-                    return;
-                }
-
-                use tauri_plugin_shell::ShellExt;
-                let sidecar = match handle.shell().sidecar("homerund") {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("Failed to find homerund sidecar: {e}");
-                        return;
-                    }
-                };
-                match sidecar.spawn() {
-                    Ok(_) => eprintln!("Daemon sidecar spawned"),
-                    Err(e) => eprintln!("Failed to spawn daemon: {e}"),
+                let _lifecycle = commands::DAEMON_LIFECYCLE.lock().await;
+                if let Err(error) = commands::do_start_daemon(handle, client).await {
+                    eprintln!("Daemon startup: {error}");
                 }
             });
 
@@ -167,7 +203,12 @@ pub fn run() {
                 use tokio_tungstenite::tungstenite::Message;
 
                 loop {
-                    if let Ok(mut events) = client.connect_events().await {
+                    let connection = tokio::time::timeout(
+                        std::time::Duration::from_secs(8),
+                        client.connect_events(),
+                    )
+                    .await;
+                    if let Ok(Ok(mut events)) = connection {
                         while let Some(message) = events.next().await {
                             match message {
                                 Ok(Message::Text(text)) => {
@@ -201,6 +242,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            package_smoke_ready,
             commands::health_check,
             commands::daemon_available,
             commands::start_daemon,
@@ -242,6 +284,7 @@ pub fn run() {
             commands::get_runner_steps,
             commands::get_step_logs,
             commands::get_runner_history,
+            commands::get_history_snapshot,
             commands::rerun_workflow,
             commands::get_run_status,
             commands::clear_runner_history,
@@ -255,6 +298,6 @@ pub fn run() {
             commands::quit_app,
             commands::send_notification,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running tauri application");
 }

@@ -35,7 +35,7 @@
     <img src="https://img.shields.io/github/v/release/lgg/homerun" alt="Latest Release" />
   </a>
   <a href="https://www.rust-lang.org/">
-    <img src="https://img.shields.io/badge/Rust-1.75%2B-orange.svg" alt="Rust" />
+    <img src="https://img.shields.io/badge/Rust-stable-orange.svg" alt="Rust" />
   </a>
   <img src="https://img.shields.io/badge/macOS-13%2B-brightgreen" alt="macOS 13+" />
   <img src="https://img.shields.io/badge/Windows-10%2B-blue" alt="Windows 10+" />
@@ -57,7 +57,7 @@ HomeRun runs on **macOS**, **Windows**, and **Linux**. Login startup is built in
 - **Live log streaming** — tail runner output in real time from the runner detail view
 - **Job tracking** — current job progress with step-by-step status, estimated completion, and full job history per runner
 - **Runner metrics** — shared CPU/RAM snapshots, incremental diagnostic log polling, and WebSocket lifecycle events for immediate dashboard refresh
-- **Three execution modes** — app-managed, persistent native (reattached after daemon crashes), or Docker container
+- **Three execution modes** — app-managed, persistent native (live reattachment with verified ownership on Linux, Windows with a Job guardian, and capable macOS), or Docker container
 - **Auto-restart** — crashed runners recover automatically with bounded backoff until restored or explicitly stopped
 - **Smart repo discovery** — scan local workspace directories or your GitHub account for repos that use self-hosted runners
 - **Terminal UI** — k9s-inspired TUI with info header, context-sensitive keybindings (F1-F4 tabs), repo search, and in-app login via Device Flow
@@ -131,7 +131,7 @@ Download the latest `.AppImage` or `.deb` from [Releases](https://github.com/lgg
 
 ### Build from Source
 
-**Prerequisites:** Rust 1.75+ ([rustup.rs](https://rustup.rs)), Node.js 20+. On macOS: Xcode Command Line Tools (`xcode-select --install`). On Windows: Visual Studio Build Tools with C++ workload.
+**Prerequisites:** Current stable Rust ([rustup.rs](https://rustup.rs); minimum supported version not established), Node.js 24 (same major as CI). On macOS: Xcode Command Line Tools (`xcode-select --install`). On Windows: Visual Studio Build Tools with C++ workload.
 
 ```sh
 git clone https://github.com/lgg/homerun.git
@@ -148,12 +148,12 @@ make setup        # checks prerequisites, builds daemon + TUI, installs frontend
 
 ```powershell
 # Daemon + TUI (release binaries)
-cargo build --release -p homerund -p homerun
+cargo build --locked --release -p homerund -p homerun
 
 # MSI installer (copies the daemon sidecar, builds the frontend, and packages the MSI)
 copy target\release\homerund.exe apps\desktop\src-tauri\binaries\homerund-x86_64-pc-windows-msvc.exe
 cd apps\desktop
-npm install
+npm ci
 npx tauri build
 # Output: apps\desktop\src-tauri\target\release\bundle\msi\HomeRun_<version>_x64_en-US.msi
 ```
@@ -162,12 +162,12 @@ npx tauri build
 
 ```sh
 # Daemon + TUI
-cargo build --release -p homerund -p homerun
+cargo build --locked --release -p homerund -p homerun
 
 # Desktop app (requires Node.js — builds DMG on macOS, MSI + NSIS on Windows)
-cargo build --release -p homerund
+cargo build --locked --release -p homerund
 cp target/release/homerund$(rustc -vV | grep host | cut -d' ' -f2 | sed 's/^/-/') apps/desktop/src-tauri/binaries/
-cd apps/desktop && npm install && npx tauri build
+cd apps/desktop && npm ci && npx tauri build
 ```
 
 ### Run

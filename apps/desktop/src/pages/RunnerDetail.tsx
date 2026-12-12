@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from "react";
 import { useParams, useNavigate, Link, useOutletContext } from "react-router";
 import type { RunnersContextType } from "../hooks/useRunners";
 import { useMetrics } from "../hooks/useMetrics";
+import { historyIdentity } from "../utils/historyIdentity";
 import { useAuth } from "../hooks/useAuth";
 import { api } from "../api/commands";
 import type { LogEntry } from "../api/types";
@@ -10,6 +11,8 @@ import { JobProgress } from "../components/JobProgress";
 import { DockerBadge } from "../components/DockerBadge";
 import { useJobSteps } from "../hooks/useJobSteps";
 import { useJobHistory } from "../hooks/useJobHistory";
+import { useRunReruns } from "../hooks/useRunReruns";
+import { canonicalRunUrl } from "../utils/runIdentity";
 
 function formatUptime(secs: number): string {
   if (secs < 60) return `${secs}s`;
@@ -230,7 +233,7 @@ export function RunnerDetail() {
   const isAuthenticated = auth.authenticated;
   const { runners, loading, pendingActions, startRunner, stopRunner, restartRunner, deleteRunner } =
     useOutletContext<RunnersContextType>();
-  const { metrics } = useMetrics();
+  const { metrics, error: metricsError } = useMetrics();
   const runner = runners.find((r) => r.config.id === id);
   const {
     steps,
@@ -241,73 +244,55 @@ export function RunnerDetail() {
     toggleStep,
     error: stepsError,
     logError: stepLogError,
-  } = useJobSteps(id, runner?.state === "busy");
-  const { history, refresh: refreshHistory, error: historyError } = useJobHistory(id);
-  const [rerunStatusError, setRerunStatusError] = useState<string | null>(null);
-  const historyRef = useRef(history);
-  historyRef.current = history;
-  const [expandedHistoryIndices, setExpandedHistoryIndices] = useState<Set<number>>(new Set());
+  } = useJobSteps(
+    id,
+    runner?.state === "busy",
+    runner?.state === "busy"
+      ? JSON.stringify({
+          startedAt: runner.job_started_at ?? null,
+          name: runner.current_job ?? null,
+          completed: runner.jobs_completed,
+          failed: runner.jobs_failed,
+        })
+      : null,
+  );
+  const {
+    history,
+    loading: historyLoading,
+    refresh: refreshHistory,
+    error: historyError,
+    persistencePending: historyPersistencePending,
+  } = useJobHistory(id);
+  const {
+    tracked: rerunningEntries,
+    requestRerun,
+    error: rerunStatusError,
+  } = useRunReruns(id, history, !historyLoading && !historyError);
+  const [expandedHistoryKeys, setExpandedHistoryKeys] = useState<Set<string>>(new Set());
   const expandedHistoryRef = useRef<HTMLDivElement | null>(null);
   const [deletingHistoryEntries, setDeletingHistoryEntries] = useState<Set<string>>(new Set());
-  // Tracks entries where rerun is in-flight (spinner) or queued (queued icon)
-  const [rerunningEntries, setRerunningEntries] = useState<Map<string, "loading" | "queued">>(
-    new Map(),
-  );
   const [clearingHistory, setClearingHistory] = useState(false);
 
   useEffect(() => {
-    const queuedEntries = [...rerunningEntries.entries()].filter(([, state]) => state === "queued");
-    if (queuedEntries.length === 0 || !id) {
-      setRerunStatusError(null);
-      return;
-    }
-    let cancelled = false;
-    let timer: number | undefined;
-    const poll = async () => {
-      const completed: string[] = [];
-      let error: string | null = null;
-      for (const [key] of queuedEntries) {
-        if (cancelled) return;
-        const entry = historyRef.current.find((item) => item.started_at === key);
-        if (!entry?.run_url) continue;
-        try {
-          const result = await api.getRunStatus(id, entry.run_url);
-          if (result.status !== "queued" && result.status !== "waiting") completed.push(key);
-        } catch (cause) {
-          error = String(cause);
-        }
-      }
-      if (cancelled) return;
-      setRerunStatusError(error);
-      if (completed.length > 0) {
-        setRerunningEntries((previous) => {
-          const next = new Map(previous);
-          for (const key of completed) next.delete(key);
-          return next;
-        });
-      }
-      timer = window.setTimeout(() => void poll(), 10_000);
-    };
-    timer = window.setTimeout(() => void poll(), 10_000);
-    return () => {
-      cancelled = true;
-      if (timer !== undefined) window.clearTimeout(timer);
-    };
-  }, [rerunningEntries, id]);
-
-  useEffect(() => {
-    setRerunningEntries(new Map());
-    setRerunStatusError(null);
+    setExpandedHistoryKeys(new Set());
   }, [id]);
 
   useEffect(() => {
-    if (expandedHistoryIndices.size > 0 && expandedHistoryRef.current) {
-      setTimeout(
-        () => expandedHistoryRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" }),
-        50,
-      );
-    }
-  }, [expandedHistoryIndices]);
+    if (expandedHistoryKeys.size === 0 || !expandedHistoryRef.current) return;
+    const timer = window.setTimeout(
+      () => expandedHistoryRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" }),
+      50,
+    );
+    return () => window.clearTimeout(timer);
+  }, [expandedHistoryKeys]);
+
+  useEffect(() => {
+    const current = new Set(history.map((entry) => historyIdentity(id ?? "", entry)));
+    setExpandedHistoryKeys((previous) => {
+      const next = new Set([...previous].filter((key) => current.has(key)));
+      return next.size === previous.size ? previous : next;
+    });
+  }, [history, id]);
 
   const [logsHeight, setLogsHeight] = useState(140);
   const [logsCollapsed, setLogsCollapsed] = useState(false);
@@ -364,7 +349,7 @@ export function RunnerDetail() {
     }
   }, [logs, followLogs]);
 
-  const runnerMetrics = metrics?.runners.find((m) => m.runner_id === id);
+  const runnerMetrics = metricsError ? undefined : metrics?.runners.find((m) => m.runner_id === id);
 
   if (loading) {
     return (
@@ -421,8 +406,6 @@ export function RunnerDetail() {
     }
   }
 
-  const cpuPercent = runnerMetrics?.cpu_percent ?? 0;
-
   return (
     <div className="runner-detail-page">
       {/* Top bar: breadcrumbs + status + uptime */}
@@ -468,12 +451,15 @@ export function RunnerDetail() {
       <div className="runner-detail-content">
         {actionError && <div className="error-banner">{actionError}</div>}
         {historyError && <div className="error-banner">Job history: {historyError}</div>}
+        {historyPersistencePending && (
+          <div className="error-banner" role="status">
+            Job history contains unsaved records. The daemon is retrying persistence.
+          </div>
+        )}
         {stepsError && <div className="error-banner">Job steps: {stepsError}</div>}
         {stepLogError && <div className="error-banner">Step logs: {stepLogError}</div>}
         {runnerLogsError && <div className="error-banner">Runner logs: {runnerLogsError}</div>}
-        {rerunStatusError && (
-          <div className="error-banner">Run status unavailable: {rerunStatusError}</div>
-        )}
+        {rerunStatusError && <div className="error-banner">Workflow rerun: {rerunStatusError}</div>}
         {state === "error" && runner.error_message && !actionError && (
           <div className="error-banner">{runner.error_message}</div>
         )}
@@ -567,6 +553,7 @@ export function RunnerDetail() {
                 </span>
                 <span style={{ color: "var(--text-secondary)" }}>failed</span>
               </div>
+              {!runnerMetrics && <span title={metricsError ?? undefined}>Metrics unavailable</span>}
               {runnerMetrics && (
                 <>
                   <span style={{ color: "var(--border)" }}>|</span>
@@ -574,9 +561,9 @@ export function RunnerDetail() {
                     <span style={{ color: "var(--text-secondary)" }}>CPU</span>
                     <span
                       className="font-mono"
-                      style={{ fontWeight: 600, color: cpuColor(cpuPercent) }}
+                      style={{ fontWeight: 600, color: cpuColor(runnerMetrics.cpu_percent) }}
                     >
-                      {cpuPercent.toFixed(1)}%
+                      {runnerMetrics.cpu_percent.toFixed(1)}%
                     </span>
                   </div>
                   <div className="flex items-center gap-4" style={{ fontSize: 13 }}>
@@ -931,7 +918,7 @@ export function RunnerDetail() {
                     api
                       .clearRunnerHistory(id!)
                       .then(() => {
-                        setExpandedHistoryIndices(new Set());
+                        setExpandedHistoryKeys(new Set());
                         return refreshHistory();
                       })
                       .finally(() => setClearingHistory(false));
@@ -969,19 +956,19 @@ export function RunnerDetail() {
                       new Date(entry.started_at).getTime()) /
                       1000,
                   );
-                  const isExpanded = expandedHistoryIndices.has(i);
+                  const key = historyIdentity(id ?? "", entry);
+                  const isExpanded = expandedHistoryKeys.has(key);
                   const hasSteps = entry.steps && entry.steps.length > 0;
-                  const isDeleting =
-                    deleting || clearingHistory || deletingHistoryEntries.has(entry.started_at);
+                  const isDeleting = deleting || clearingHistory || deletingHistoryEntries.has(key);
                   return (
-                    <div key={i} ref={isExpanded ? expandedHistoryRef : undefined}>
+                    <div key={key} ref={isExpanded ? expandedHistoryRef : undefined}>
                       <div
                         onClick={() => {
                           if (hasSteps) {
-                            setExpandedHistoryIndices((prev) => {
+                            setExpandedHistoryKeys((prev) => {
                               const next = new Set(prev);
-                              if (isExpanded) next.delete(i);
-                              else next.add(i);
+                              if (isExpanded) next.delete(key);
+                              else next.add(key);
                               return next;
                             });
                           }
@@ -1037,27 +1024,12 @@ export function RunnerDetail() {
                           </span>
                         )}
                         <div style={{ flex: 1, minWidth: 0 }}>
-                          {entry.latest_attempt && (
+                          {entry.run_attempt != null && entry.run_attempt > 1 && (
                             <span
-                              style={{
-                                display: "inline-block",
-                                fontSize: 10,
-                                fontWeight: 600,
-                                padding: "1px 6px",
-                                borderRadius: 3,
-                                lineHeight: "16px",
-                                background: entry.latest_attempt.succeeded
-                                  ? "rgba(34, 197, 94, 0.15)"
-                                  : "rgba(239, 68, 68, 0.15)",
-                                color: entry.latest_attempt.succeeded
-                                  ? "var(--accent-green)"
-                                  : "var(--accent-red)",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={`Re-run on ${entry.latest_attempt.runner_name}: ${entry.latest_attempt.succeeded ? "succeeded" : "failed"}`}
+                              title="GitHub workflow attempt"
+                              style={{ fontSize: 10, color: "var(--text-secondary)" }}
                             >
-                              Re-run: {entry.latest_attempt.succeeded ? "\u2713" : "\u2717"}{" "}
-                              {entry.latest_attempt.runner_name}
+                              Attempt {entry.run_attempt}
                             </span>
                           )}
                           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -1081,7 +1053,7 @@ export function RunnerDetail() {
                               gap: 6,
                               fontSize: 11,
                               color: "var(--text-secondary)",
-                              marginTop: entry.latest_attempt ? 0 : 2,
+                              marginTop: 2,
                             }}
                           >
                             {entry.branch && <span>{entry.branch}</span>}
@@ -1170,14 +1142,16 @@ export function RunnerDetail() {
                           {entry.run_url &&
                             id &&
                             (() => {
-                              const rerunState = rerunningEntries.get(entry.started_at);
+                              const runUrl = canonicalRunUrl(entry.run_url);
+                              if (!runUrl) return null;
+                              const rerunState = rerunningEntries.get(runUrl)?.state;
                               return rerunState === "queued" ? (
                                 <span
                                   style={{
                                     color: "var(--accent-yellow, #facc15)",
                                     display: "flex",
                                   }}
-                                  title="Queued"
+                                  title="Workflow rerun requested"
                                 >
                                   <svg
                                     width="13"
@@ -1199,29 +1173,14 @@ export function RunnerDetail() {
                                   onClick={(e) => {
                                     e.preventDefault();
                                     e.stopPropagation();
-                                    if (rerunState) return;
-                                    const key = entry.started_at;
-                                    setRerunningEntries((m) => new Map(m).set(key, "loading"));
-                                    api
-                                      .rerunWorkflow(id!, entry.run_url!)
-                                      .then(() => {
-                                        setRerunningEntries((m) => new Map(m).set(key, "queued"));
-                                      })
-                                      .catch((error) => {
-                                        setActionError(String(error));
-                                        setRerunningEntries((m) => {
-                                          const next = new Map(m);
-                                          next.delete(key);
-                                          return next;
-                                        });
-                                      });
+                                    if (!rerunState) void requestRerun(runUrl);
                                   }}
                                   style={{
                                     color: "var(--text-secondary)",
                                     display: "flex",
                                     pointerEvents: rerunState ? "none" : undefined,
                                   }}
-                                  title="Re-run"
+                                  title="Re-run entire workflow"
                                 >
                                   {rerunState === "loading" ? (
                                     <svg
@@ -1259,10 +1218,9 @@ export function RunnerDetail() {
                             onClick={(e) => {
                               e.preventDefault();
                               e.stopPropagation();
-                              const key = entry.started_at;
                               setDeletingHistoryEntries((s) => new Set(s).add(key));
                               api
-                                .deleteHistoryEntry(id!, key)
+                                .deleteHistoryEntry(id!, entry.started_at, entry.job_number)
                                 .then(() => refreshHistory())
                                 .finally(() =>
                                   setDeletingHistoryEntries((s) => {

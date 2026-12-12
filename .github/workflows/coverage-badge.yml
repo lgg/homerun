@@ -22,24 +22,34 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-build
-      - uses: taiki-e/install-action@cargo-llvm-cov
+      - name: Install pinned coverage tool
+        shell: bash
+        run: cargo install cargo-llvm-cov --version 0.9.4 --locked
       - name: Measure Rust and frontend coverage
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p ci-output
-          cargo llvm-cov -p homerund -p homerun --all-features --lcov --output-path ci-output/rust-lcov.info
+          cargo llvm-cov --locked --workspace --all-targets --lcov --output-path ci-output/rust-lcov.info
           cargo llvm-cov report --summary-only | tee -a "$GITHUB_STEP_SUMMARY"
+          (cd apps/desktop && npm run prepare-sidecar)
+          cargo llvm-cov --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --lcov --output-path "$GITHUB_WORKSPACE/ci-output/tauri-lcov.info"
+          cargo llvm-cov report --manifest-path apps/desktop/src-tauri/Cargo.toml --summary-only | tee -a "$GITHUB_STEP_SUMMARY"
           (cd apps/desktop && npm run test:coverage)
           sed 's|^SF:src/|SF:apps/desktop/src/|' apps/desktop/coverage/lcov.info > ci-output/react-lcov.info
           sed -i "s|^SF:$GITHUB_WORKSPACE/|SF:|" ci-output/rust-lcov.info
-          cat ci-output/rust-lcov.info ci-output/react-lcov.info > ci-output/lcov.info
-      - uses: actions/upload-artifact@v4
+          sed -i "s|^SF:$GITHUB_WORKSPACE/|SF:|" ci-output/tauri-lcov.info
+          cat ci-output/rust-lcov.info ci-output/tauri-lcov.info ci-output/react-lcov.info > ci-output/lcov.info
+          python3 scripts/ci/coverage-gate.py --workspace ci-output/rust-lcov.info --tauri ci-output/tauri-lcov.info --frontend ci-output/react-lcov.info --baseline scripts/ci/coverage-baseline.json --candidate ci-output/baseline-candidate.json --require-baseline | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: quality-coverage
-          path: ci-output/lcov.info
+          path: |
+            ci-output/*lcov.info
+            ci-output/baseline-candidate.json
           if-no-files-found: error
           retention-days: 1

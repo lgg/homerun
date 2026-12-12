@@ -10,9 +10,7 @@ on:
       - .release-please-manifest.json
 
 permissions:
-  actions: write
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: release-please-${{ github.ref }}
@@ -20,6 +18,10 @@ concurrency:
 
 jobs:
   release-please:
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
     if: >-
       github.repository == 'lgg/homerun' && github.ref == 'refs/heads/master' &&
       (github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'release: publish '))
@@ -28,7 +30,7 @@ jobs:
     env:
       RELEASE_TOKEN_CONFIGURED: ${{ secrets.RELEASE_TOKEN != '' }}
     steps:
-      - uses: googleapis/release-please-action@v4
+      - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4
         if: github.event_name == 'workflow_dispatch'
         id: release
         with:
@@ -60,10 +62,11 @@ jobs:
 
       # Tag the explicitly selected master revision, including any release fixes
       # made after the version bump. Never move an existing tag.
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         if: ${{ steps.release.outputs.release_created != 'true' }}
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       # Self-heal both the release object itself and its downstream pipelines.
       # Matching downstream runs by the release commit SHA works whether a run
@@ -137,61 +140,11 @@ jobs:
           TAG_NAME="$EXPECTED_TAG"
           TARGET_SHA=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG_NAME" --jq '.sha')
 
-          all_platforms_ready=true
-          recover_workflow() {
-            local workflow="$1"
-            local label="$2"
-            local state id status conclusion
-
-            state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$TARGET_SHA&per_page=100" \
-              --jq ".workflow_runs | map(select(.head_sha == \"$TARGET_SHA\" and (.head_branch == \"$TAG_NAME\" or .head_branch == null) and (.event == \"push\" or .event == \"workflow_dispatch\"))) | first | select(. != null) | [.id, .status, (.conclusion // \"\")] | @tsv")
-
-            if [ -z "$state" ]; then
-              all_platforms_ready=false
-              echo "$label has no run for $TAG_NAME; dispatching."
-              gh workflow run "$workflow" --repo "$GITHUB_REPOSITORY" --ref "$TAG_NAME"
-              return
-            fi
-
-            IFS=$'\t' read -r id status conclusion <<< "$state"
-            case "$status" in
-              queued|in_progress|requested|waiting|pending)
-                all_platforms_ready=false
-                echo "$label is already $status for $TAG_NAME; leaving it alone."
-                ;;
-              completed)
-                if [ "$conclusion" = "success" ]; then
-                  echo "$label already succeeded for $TAG_NAME."
-                else
-                  all_platforms_ready=false
-                  echo "$label ended with ${conclusion:-unknown}; retrying only failed or cancelled jobs."
-                  gh run rerun "$id" --failed --repo "$GITHUB_REPOSITORY"
-                fi
-                ;;
-              *)
-                echo "::error::$label has unexpected status '$status'."
-                exit 1
-                ;;
-            esac
-          }
-
-          if git cat-file -e "$TARGET_SHA:.github/workflows/release-windows.yml"; then
-            for platform in windows linux macos-arm64 macos-intel; do
-              recover_workflow "release-$platform.yml" "Release $platform"
-            done
-            if [ "$all_platforms_ready" = true ]; then
-              echo "All platform runs passed; requesting publication recovery."
-              gh workflow run release-build.yml --repo "$GITHUB_REPOSITORY" --ref master -f "tag=$TAG_NAME"
-            fi
-          else
-            # Existing tags retain their original release workflow and artifacts.
-            recover_workflow release-build.yml "Legacy Release Build"
-          fi
-          recover_workflow docker-runner-image.yml "Docker Runner Image"
+          python3 scripts/ci/publish-platform-release.py --recover "$TAG_NAME" "$TARGET_SHA"
 
       # When release-please creates or updates a PR, check out that branch so
       # all generated lockfiles stay synchronized with the version bumps.
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         if: ${{ steps.release.outputs.pr }}
         with:
           ref: ${{ fromJson(steps.release.outputs.pr).headBranchName }}
@@ -199,11 +152,12 @@ jobs:
 
       - name: Install Rust toolchain
         if: ${{ steps.release.outputs.pr }}
-        uses: dtolnay/rust-toolchain@stable
-
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
       - name: Setup Node.js
         if: ${{ steps.release.outputs.pr }}
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 24
           cache: npm

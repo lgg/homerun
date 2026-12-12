@@ -13,10 +13,210 @@ pub fn is_bad_credentials(err: &anyhow::Error) -> bool {
     )
 }
 
+#[derive(Deserialize)]
+struct JobStepInventory {
+    id: u64,
+    steps: Vec<PublicJobStep>,
+}
+
+#[derive(Deserialize)]
+struct PublicJobStep {
+    name: String,
+    number: u64,
+}
+
+impl JobStepInventory {
+    fn verify(&self, job_id: u64, name: &str) -> Result<()> {
+        anyhow::ensure!(self.id == job_id, "GitHub returned a different job");
+        let mut matching = self.steps.iter().filter(|step| step.name == name);
+        let step = matching
+            .next()
+            .context("Step is not in the public job inventory")?;
+        anyhow::ensure!(matching.next().is_none(), "Ambiguous public step name");
+        anyhow::ensure!(
+            step.number > 0
+                && self
+                    .steps
+                    .iter()
+                    .filter(|other| other.number == step.number)
+                    .count()
+                    == 1,
+            "Ambiguous public step number"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn public_job_step_inventory_rejects_mismatches() {
+    let parse = |value: &str| serde_json::from_str::<JobStepInventory>(value).unwrap();
+    let job = parse(r#"{"id":42,"steps":[{"name":"Build","number":7}]}"#);
+    assert!(job.verify(42, "Build").is_ok());
+    assert!(job.verify(43, "Build").is_err());
+    assert!(job.verify(42, "Test").is_err());
+    let duplicate =
+        parse(r#"{"id":42,"steps":[{"name":"Build","number":7},{"name":"Build","number":8}]}"#);
+    assert!(duplicate.verify(42, "Build").is_err());
+    let duplicate_number =
+        parse(r#"{"id":42,"steps":[{"name":"Build","number":7},{"name":"Test","number":7}]}"#);
+    assert!(duplicate_number.verify(42, "Build").is_err());
+}
+
+#[derive(Deserialize)]
+struct CorrelatedJob {
+    id: u64,
+    name: String,
+    runner_name: Option<String>,
+    status: String,
+    started_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default)]
+    run_attempt: Option<u32>,
+}
+
+impl CorrelatedJob {
+    fn matches(&self, runner: &str, name: &str, started_at_micros: i64, active: bool) -> bool {
+        self.runner_name.as_deref() == Some(runner)
+            && self.name == name
+            && (self.status == "in_progress" || (!active && self.status == "completed"))
+            && self.started_at.is_some_and(|time| {
+                time.timestamp_micros().abs_diff(started_at_micros) <= 120_000_000
+            })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn correlation_rejects_stale_and_unassigned_jobs() {
+    let now = chrono::Utc::now();
+    let mut job = CorrelatedJob {
+        id: 1,
+        name: "Build".into(),
+        runner_name: Some("runner".into()),
+        status: "in_progress".into(),
+        started_at: Some(now),
+        run_attempt: Some(1),
+    };
+    assert!(job.matches("runner", "Build", now.timestamp_micros(), true));
+    assert!(!job.matches("other", "Build", now.timestamp_micros(), true));
+    assert!(!job.matches(
+        "runner",
+        "Build",
+        now.timestamp_micros() - 180_000_000,
+        false
+    ));
+    job.status = "completed".into();
+    assert!(!job.matches("runner", "Build", now.timestamp_micros(), true));
+    assert!(job.matches("runner", "Build", now.timestamp_micros(), false));
+    job.runner_name = None;
+    assert!(!job.matches("runner", "Build", now.timestamp_micros(), false));
+}
+
+#[cfg(test)]
+mod correlation_http_tests {
+    use super::*;
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+        response::IntoResponse,
+        Router,
+    };
+
+    async fn lookup(
+        ambiguous: bool,
+        active: bool,
+        incomplete: bool,
+    ) -> Result<Option<crate::runner::types::JobContext>> {
+        let start = chrono::Utc::now();
+        let timestamp = start.to_rfc3339();
+        let micros = start.timestamp_micros();
+        let app = Router::new().fallback(move |request: Request<Body>| {
+            let timestamp = timestamp.clone();
+            async move {
+                let path = request.uri().path();
+                let query = request.uri().query().unwrap_or("");
+                let page = query.split('&').find_map(|part| part.strip_prefix("page=")).and_then(|part| part.parse::<u64>().ok()).unwrap_or(1);
+                if path == "/repos/o/r/actions/runs" {
+                    assert_eq!(query.contains("status=in_progress"), active);
+                    let ids: Vec<u64> = match page {
+                        1 => (1..=100).collect(),
+                        2 => vec![101, 102],
+                        _ => vec![],
+                    };
+                    let runs: Vec<_> = ids.into_iter().map(|id| serde_json::json!({
+                        "id": id, "head_branch": "main", "html_url": format!("https://github.com/o/r/actions/runs/{id}"), "pull_requests": []
+                    })).collect();
+                    return axum::Json(serde_json::json!({"workflow_runs":runs})).into_response();
+                }
+                let run_id = path.strip_prefix("/repos/o/r/actions/runs/").and_then(|path| path.strip_suffix("/jobs")).and_then(|id| id.parse::<u64>().ok());
+                if let Some(run_id) = run_id {
+                    if incomplete && run_id == 102 {
+                        return (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({"message":"fixture refused"}))).into_response();
+                    }
+                    assert!(query.contains("filter=all"));
+                    let fixture_job = |id, runner: &str, status: &str| serde_json::json!({
+                        "id":id, "name":"Build", "runner_name":runner, "status":status, "started_at":timestamp, "run_attempt": 2
+                    });
+                    let status = if active {"in_progress"} else {"completed"};
+                    let jobs = if run_id == 101 && page == 1 {
+                        (1..=100).map(|id| fixture_job(id, "other", status)).collect::<Vec<_>>()
+                    } else if run_id == 101 && page == 2 {
+                        vec![fixture_job(1001, "runner", status)]
+                    } else if run_id == 102 && ambiguous {
+                        vec![fixture_job(1002, "runner", status)]
+                    } else {
+                        vec![]
+                    };
+                    return axum::Json(serde_json::json!({"jobs":jobs})).into_response();
+                }
+                (StatusCode::NOT_FOUND, "unexpected fixture request").into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = GitHubClient {
+            octocrab: octocrab::Octocrab::builder()
+                .base_uri(format!("http://{address}"))
+                .unwrap()
+                .build()
+                .unwrap(),
+            token: "synthetic".into(),
+            http: reqwest::Client::new(),
+            rerun_base: None,
+        };
+        let result = client
+            .find_job_context("o", "r", "runner", "Build", micros, active)
+            .await;
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn correlation_searches_both_run_and_job_pages() {
+        for active in [true, false] {
+            let context = lookup(false, active, false).await.unwrap().unwrap();
+            assert_eq!(context.job_id, Some(1001));
+            assert_eq!(context.run_attempt, Some(2));
+            assert_eq!(context.run_url, "https://github.com/o/r/actions/runs/101");
+        }
+    }
+
+    #[tokio::test]
+    async fn historical_lookup_rejects_ambiguous_or_incomplete_matches() {
+        let ambiguous = lookup(true, false, false).await.unwrap_err();
+        assert!(format!("{ambiguous:#}").contains("Ambiguous"));
+        let incomplete = lookup(false, false, true).await.unwrap_err();
+        assert!(format!("{incomplete:#}").contains("Cannot list workflow jobs"));
+    }
+}
+
 pub struct GitHubClient {
     octocrab: octocrab::Octocrab,
     token: String,
     http: reqwest::Client,
+    #[cfg(test)]
+    rerun_base: Option<String>,
 }
 
 impl GitHubClient {
@@ -30,12 +230,31 @@ impl GitHubClient {
         let http = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                // Logs can redirect to a signed object-storage URL. Never
+                // follow a downgrade to plaintext or a redirect loop.
+                if attempt.url().scheme() != "https" || attempt.previous().len() >= 10 {
+                    attempt.error("Unsafe or excessive GitHub redirect")
+                } else {
+                    attempt.follow()
+                }
+            }))
             .build()?;
         Ok(Self {
             octocrab,
             token,
             http,
+            #[cfg(test)]
+            rerun_base: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_rerun_fixture(base: &str, token: String) -> Result<Self> {
+        let mut client = Self::new(Some(token))?;
+        client.octocrab = octocrab::Octocrab::builder().base_uri(base)?.build()?;
+        client.rerun_base = Some(base.to_owned());
+        Ok(client)
     }
 
     pub(crate) fn credential_fingerprint(&self) -> [u8; 32] {
@@ -193,6 +412,29 @@ impl GitHubClient {
         Ok((matching, matched_labels))
     }
 
+    /// Verify the actual newly registered runner, never a name-only match.
+    pub async fn registered_runner_online(
+        &self,
+        owner: &str,
+        repo: &str,
+        id: u64,
+        name: &str,
+    ) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct RunnerStatus {
+            id: u64,
+            name: String,
+            status: String,
+        }
+        let route = format!("/repos/{owner}/{repo}/actions/runners/{id}");
+        let runner: RunnerStatus = self.octocrab.get(route, None::<&()>).await?;
+        anyhow::ensure!(
+            runner.id == id && runner.name == name,
+            "GitHub runner identity mismatch"
+        );
+        Ok(runner.status == "online")
+    }
+
     pub async fn get_runner_registration_token(
         &self,
         owner: &str,
@@ -233,102 +475,45 @@ impl GitHubClient {
         })
     }
 
-    /// Find the in-progress workflow run that matches this runner.
-    ///
-    /// Matches by job name (from runner stdout) against the GitHub API's job
-    /// list, since the `runner_name` field on jobs may not be populated yet
-    /// while a job is still in progress.
+    /// Correlate by runner identity, exact job name and observed start time.
+    /// No match is returned only after all pages in the bounded search completed.
     pub async fn get_active_run_for_runner(
         &self,
         owner: &str,
         repo: &str,
         runner_name: &str,
         job_name: &str,
+        started_at_micros: i64,
     ) -> Result<Option<crate::runner::types::JobContext>> {
-        #[derive(Deserialize)]
-        struct WorkflowRun {
-            id: u64,
-            head_branch: String,
-            html_url: String,
-            pull_requests: Vec<PullRequestRef>,
-        }
-
-        #[derive(Deserialize)]
-        struct PullRequestRef {
-            number: u64,
-            url: String,
-        }
-
-        #[derive(Deserialize)]
-        struct RunsResponse {
-            workflow_runs: Vec<WorkflowRun>,
-        }
-
-        #[derive(Deserialize)]
-        struct RunJob {
-            id: u64,
-            name: String,
-            runner_name: Option<String>,
-        }
-
-        #[derive(Deserialize)]
-        struct JobsResponse {
-            jobs: Vec<RunJob>,
-        }
-
-        let route = format!("/repos/{owner}/{repo}/actions/runs?status=in_progress");
-        let runs: RunsResponse = self
-            .octocrab
-            .get(&route, None::<&()>)
+        self.find_job_context(owner, repo, runner_name, job_name, started_at_micros, true)
             .await
-            .context("Cannot list workflow runs")?;
-
-        for run in runs.workflow_runs {
-            let jobs_route = format!("/repos/{owner}/{repo}/actions/runs/{}/jobs", run.id);
-            let jobs: JobsResponse = self
-                .octocrab
-                .get(&jobs_route, None::<&()>)
-                .await
-                .context("Cannot list workflow jobs")?;
-
-            let matched_job = jobs.jobs.iter().find(|job| {
-                job.runner_name.as_deref() == Some(runner_name) && job.name == job_name
-            });
-
-            if let Some(job) = matched_job {
-                let (pr_number, pr_url) = if let Some(pr) = run.pull_requests.first() {
-                    let html_url = pr
-                        .url
-                        .replace("api.github.com/repos", "github.com")
-                        .replace("/pulls/", "/pull/");
-                    (Some(pr.number), Some(html_url))
-                } else {
-                    (None, None)
-                };
-
-                return Ok(Some(crate::runner::types::JobContext {
-                    branch: run.head_branch,
-                    pr_number,
-                    pr_url,
-                    run_url: run.html_url,
-                    job_id: Some(job.id),
-                }));
-            }
-        }
-
-        Ok(None)
     }
 
-    /// Find a recent workflow run matching a job name (any status).
-    /// Used at job completion to fill in missing context for fast jobs
-    /// that complete before the periodic poller can fetch their context.
     pub async fn get_recent_run_for_job(
         &self,
         owner: &str,
         repo: &str,
         runner_name: &str,
         job_name: &str,
+        started_at_micros: i64,
     ) -> Result<Option<crate::runner::types::JobContext>> {
+        self.find_job_context(owner, repo, runner_name, job_name, started_at_micros, false)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn find_job_context(
+        &self,
+        owner: &str,
+        repo: &str,
+        runner_name: &str,
+        job_name: &str,
+        started_at_micros: i64,
+        active: bool,
+    ) -> Result<Option<crate::runner::types::JobContext>> {
+        const PAGE_SIZE: usize = 100;
+        const MAX_PAGES: usize = 10;
+        const MAX_REQUESTS: usize = 200;
         #[derive(Deserialize)]
         struct WorkflowRun {
             id: u64,
@@ -336,75 +521,62 @@ impl GitHubClient {
             html_url: String,
             pull_requests: Vec<PullRequestRef>,
         }
-
         #[derive(Deserialize)]
         struct PullRequestRef {
             number: u64,
             url: String,
         }
-
         #[derive(Deserialize)]
         struct RunsResponse {
             workflow_runs: Vec<WorkflowRun>,
         }
-
-        #[derive(Deserialize)]
-        struct RunJob {
-            id: u64,
-            name: String,
-            runner_name: Option<String>,
-        }
-
         #[derive(Deserialize)]
         struct JobsResponse {
-            jobs: Vec<RunJob>,
+            jobs: Vec<CorrelatedJob>,
         }
 
-        // Query recent runs (no status filter) to catch just-completed runs
-        let route = format!("/repos/{owner}/{repo}/actions/runs?per_page=5");
-        let runs: RunsResponse = self
-            .octocrab
-            .get(&route, None::<&()>)
-            .await
-            .context("Cannot list workflow runs")?;
-
-        for run in runs.workflow_runs {
-            let jobs_route = format!("/repos/{owner}/{repo}/actions/runs/{}/jobs", run.id);
-            let jobs: JobsResponse = self
-                .octocrab
-                .get(&jobs_route, None::<&()>)
-                .await
-                .context("Cannot list workflow jobs")?;
-
-            let matched_job = jobs.jobs.iter().find(|job| {
-                job.runner_name.as_deref() == Some(runner_name) && job.name == job_name
-            });
-
-            if let Some(job) = matched_job {
-                let (pr_number, pr_url) = if let Some(pr) = run.pull_requests.first() {
-                    let html_url = pr
-                        .url
-                        .replace("api.github.com/repos", "github.com")
-                        .replace("/pulls/", "/pull/");
-                    (Some(pr.number), Some(html_url))
-                } else {
-                    (None, None)
-                };
-
-                return Ok(Some(crate::runner::types::JobContext {
-                    branch: run.head_branch,
-                    pr_number,
-                    pr_url,
-                    run_url: run.html_url,
-                    job_id: Some(job.id),
-                }));
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let mut requests = 0;
+            let mut found = None;
+            let filter = if active { "&status=in_progress" } else { "" };
+            for page in 1..=MAX_PAGES {
+                requests += 1;
+                if requests > MAX_REQUESTS { bail!("Job lookup request budget exhausted"); }
+                let route = format!("/repos/{owner}/{repo}/actions/runs?per_page={PAGE_SIZE}&page={page}{filter}");
+                let runs: RunsResponse = self.octocrab.get(route, None::<&()>).await.context("Cannot list workflow runs")?;
+                let run_count = runs.workflow_runs.len();
+                for run in runs.workflow_runs {
+                    for job_page in 1..=MAX_PAGES {
+                        requests += 1;
+                        if requests > MAX_REQUESTS { bail!("Job lookup request budget exhausted"); }
+                        let route = format!("/repos/{owner}/{repo}/actions/runs/{}/jobs?filter=all&per_page={PAGE_SIZE}&page={job_page}", run.id);
+                        let jobs: JobsResponse = self.octocrab.get(route, None::<&()>).await.context("Cannot list workflow jobs")?;
+                        let count = jobs.jobs.len();
+                        for job in jobs.jobs {
+                            if !job.matches(runner_name, job_name, started_at_micros, active) { continue; }
+                            let (pr_number, pr_url) = run.pull_requests.first().map_or((None, None), |pr| {
+                                (Some(pr.number), Some(pr.url.replace("api.github.com/repos", "github.com").replace("/pulls/", "/pull/")))
+                            });
+                            let candidate = crate::runner::types::JobContext {
+                                branch: run.head_branch.clone(), pr_number, pr_url,
+                                run_url: run.html_url.clone(), job_id: Some(job.id), run_attempt: job.run_attempt.filter(|attempt| *attempt > 0),
+                            };
+                            if found.as_ref().is_some_and(|previous: &crate::runner::types::JobContext| previous.job_id != candidate.job_id) {
+                                bail!("Ambiguous GitHub job correlation");
+                            }
+                            found = Some(candidate);
+                        }
+                        if count < PAGE_SIZE { break; }
+                        if job_page == MAX_PAGES { bail!("Job lookup pagination limit reached"); }
+                    }
+                }
+                if run_count < PAGE_SIZE { return Ok(found); }
             }
-        }
-
-        Ok(None)
+            bail!("Workflow run lookup pagination limit reached");
+        }).await.context("GitHub job lookup timed out; result incomplete")?
     }
 
-    /// Check the status of a workflow run. Returns (status, conclusion).
+    /// Check the status and current attempt of a workflow run.
     /// Status: "queued", "in_progress", "completed", etc.
     /// Conclusion (only when completed): "success", "failure", "cancelled", etc.
     pub async fn get_run_status(
@@ -412,21 +584,31 @@ impl GitHubClient {
         owner: &str,
         repo: &str,
         run_id: u64,
-    ) -> Result<(String, Option<String>)> {
+    ) -> Result<(String, Option<String>, u32)> {
         #[derive(Deserialize)]
         struct RunInfo {
             status: String,
             conclusion: Option<String>,
+            run_attempt: u32,
         }
         let route = format!("/repos/{owner}/{repo}/actions/runs/{run_id}");
         let info: RunInfo = self.octocrab.get(&route, None::<&()>).await?;
-        Ok((info.status, info.conclusion))
+        if info.run_attempt == 0 {
+            anyhow::bail!("GitHub returned an invalid workflow run attempt");
+        }
+        Ok((info.status, info.conclusion, info.run_attempt))
     }
 
     /// Re-run a workflow run by its run ID.
     pub async fn rerun_workflow(&self, owner: &str, repo: &str, run_id: u64) -> Result<()> {
-        let url =
-            format!("https://api.github.com/repos/{owner}/{repo}/actions/runs/{run_id}/rerun");
+        #[cfg(not(test))]
+        let base = "https://api.github.com";
+        #[cfg(test)]
+        let base = self
+            .rerun_base
+            .as_deref()
+            .unwrap_or("https://api.github.com");
+        let url = format!("{base}/repos/{owner}/{repo}/actions/runs/{run_id}/rerun");
         let client = &self.http;
         let response = client
             .post(&url)
@@ -434,15 +616,32 @@ impl GitHubClient {
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "homerun")
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
 
-        if !response.status().is_success() {
-            bail!(
-                "Failed to re-run workflow: HTTP {}",
-                response.status().as_u16()
-            );
-        }
+        response
+            .error_for_status()
+            .map_err(reqwest::Error::without_url)?;
         Ok(())
+    }
+
+    /// Verify the local step name against the public job's actual step inventory.
+    /// Worker-local ordinal numbers need not equal GitHub's public numbers.
+    pub async fn verify_job_step(
+        &self,
+        owner: &str,
+        repo: &str,
+        job_id: u64,
+        name: &str,
+    ) -> Result<()> {
+        let route = format!("/repos/{owner}/{repo}/actions/jobs/{job_id}");
+        let job: JobStepInventory = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.octocrab.get(&route, None::<&()>),
+        )
+        .await
+        .context("Timed out verifying public job step")??;
+        job.verify(job_id, name)
     }
 
     /// Fetch the raw log content for a specific job from GitHub Actions.
@@ -458,7 +657,8 @@ impl GitHubClient {
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "homerun")
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
 
         if !response.status().is_success() {
             bail!(
@@ -467,87 +667,11 @@ impl GitHubClient {
             );
         }
 
-        const MAX_LOG_BYTES: usize = 8 * 1024 * 1024;
-        if response
-            .content_length()
-            .is_some_and(|size| size > MAX_LOG_BYTES as u64)
-        {
-            bail!("Job log exceeds the 8 MiB retrieval limit");
-        }
-        let mut response = response;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if bytes.len().saturating_add(chunk.len()) > MAX_LOG_BYTES {
-                bail!("Job log exceeds the 8 MiB retrieval limit");
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = read_bounded_response(response, 8 * 1024 * 1024, "Job log").await?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    /// Fetch the error/failure message for a completed job via check-run annotations.
-    /// Searches recent runs to find the job by runner name, then fetches annotations.
-    pub async fn get_job_failure_message(
-        &self,
-        owner: &str,
-        repo: &str,
-        runner_name: &str,
-        job_name: &str,
-    ) -> Result<Option<String>> {
-        // Find the job_id by searching recent runs
-        #[derive(Deserialize)]
-        struct WorkflowRun {
-            id: u64,
-        }
-        #[derive(Deserialize)]
-        struct RunsResponse {
-            workflow_runs: Vec<WorkflowRun>,
-        }
-        #[derive(Deserialize)]
-        struct RunJob {
-            id: u64,
-            name: String,
-            runner_name: Option<String>,
-        }
-        #[derive(Deserialize)]
-        struct JobsResponse {
-            jobs: Vec<RunJob>,
-        }
-
-        let route = format!("/repos/{owner}/{repo}/actions/runs?per_page=5");
-        let runs: RunsResponse = self.octocrab.get(&route, None::<&()>).await?;
-
-        let mut job_id = None;
-        for run in runs.workflow_runs {
-            let jobs_route = format!("/repos/{owner}/{repo}/actions/runs/{}/jobs", run.id);
-            let jobs: JobsResponse = self
-                .octocrab
-                .get(&jobs_route, None::<&()>)
-                .await
-                .context("Cannot list jobs for failure annotations")?;
-            if let Some(job) = jobs
-                .jobs
-                .iter()
-                .find(|job| job.runner_name.as_deref() == Some(runner_name) && job.name == job_name)
-            {
-                job_id = Some(job.id);
-                break;
-            }
-        }
-
-        let Some(job_id) = job_id else {
-            return Ok(None);
-        };
-
-        // Fetch annotations for this job (reuse get_annotations_by_job_id)
-        self.get_annotations_by_job_id(owner, repo, job_id).await
-    }
-
-    /// Fetch error/failure annotations directly by job ID.
-    ///
-    /// Preferred over [`get_job_failure_message`] when the job ID is already known
-    /// (e.g. from [`JobContext::job_id`]), as it avoids searching recent runs which
-    /// can match the wrong run under concurrency cancellation.
+    /// Fetch error/failure annotations only for an exactly correlated job ID.
     pub async fn get_annotations_by_job_id(
         &self,
         owner: &str,
@@ -563,12 +687,44 @@ impl GitHubClient {
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "homerun")
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
 
-        let response = response.error_for_status()?;
-        let body = response.text().await?;
-        extract_annotation_message(&body)
+        let response = response
+            .error_for_status()
+            .map_err(reqwest::Error::without_url)?;
+        let bytes = read_bounded_response(response, 2 * 1024 * 1024, "Job annotations").await?;
+        extract_annotation_message(std::str::from_utf8(&bytes)?)
     }
+}
+
+/// Bound the actual streamed bytes even when Content-Length is absent or
+/// dishonest. Strip request URLs from transport errors, since redirected job
+/// log URLs can contain short-lived access credentials.
+async fn read_bounded_response(
+    mut response: reqwest::Response,
+    limit: usize,
+    kind: &str,
+) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        !response
+            .content_length()
+            .is_some_and(|size| size > limit as u64),
+        "{kind} exceeds retrieval limit ({limit} bytes)"
+    );
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
+        anyhow::ensure!(
+            chunk.len() <= limit.saturating_sub(bytes.len()),
+            "{kind} exceeds retrieval limit ({limit} bytes)"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 /// Extract the first annotation message from a GitHub check-run annotations JSON response.
@@ -596,6 +752,7 @@ pub fn parse_job_log_sections(raw_log: &str) -> Vec<(String, String)> {
     let mut sections: Vec<(String, String)> = Vec::new();
     let mut current_name: Option<String> = None;
     let mut current_lines: Vec<String> = Vec::new();
+    let mut depth = 0usize;
 
     for line in raw_log.lines() {
         let content = line
@@ -604,16 +761,23 @@ pub fn parse_job_log_sections(raw_log: &str) -> Vec<(String, String)> {
             .map_or(line, |(_, content)| content);
 
         if let Some(name) = content.strip_prefix("##[group]") {
-            // Close any open section before starting a new one
-            if let Some(name) = current_name.take() {
-                sections.push((name, current_lines.join("\n")));
-                current_lines.clear();
+            if depth == 0 {
+                current_name = Some(name.to_string());
+            } else {
+                current_lines.push(content.to_string());
             }
-            current_name = Some(name.to_string());
+            depth += 1;
         } else if content == "##[endgroup]" {
-            if let Some(name) = current_name.take() {
-                sections.push((name, current_lines.join("\n")));
-                current_lines.clear();
+            if depth > 0 {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(name) = current_name.take() {
+                        sections.push((name, current_lines.join("\n")));
+                        current_lines.clear();
+                    }
+                } else {
+                    current_lines.push(content.to_string());
+                }
             }
         } else if current_name.is_some() {
             current_lines.push(content.to_string());
@@ -850,6 +1014,23 @@ mod tests {
     }
 
     #[test]
+    fn nested_log_groups_preserve_outer_output_and_repeated_sections() {
+        let sections = parse_job_log_sections(
+            "##[endgroup]\n##[group]Build\nbefore\n##[group]Nested\ninside\n##[endgroup]\nafter\n##[endgroup]\n##[group]Build\nsecond",
+        );
+        assert_eq!(
+            sections,
+            vec![
+                (
+                    "Build".into(),
+                    "before\n##[group]Nested\ninside\n##[endgroup]\nafter".into()
+                ),
+                ("Build".into(), "second".into())
+            ]
+        );
+    }
+
+    #[test]
     fn test_parse_job_log_empty_input() {
         let sections = parse_job_log_sections("");
         assert!(sections.is_empty());
@@ -858,6 +1039,36 @@ mod tests {
     #[tokio::test]
     async fn test_list_workflows_with_labels_empty_token_returns_error() {
         assert!(GitHubClient::new(Some(String::new())).is_err());
+    }
+
+    #[tokio::test]
+    async fn annotation_body_limit_applies_to_streamed_bytes() {
+        use axum::{body::Body, response::Response, routing::get, Router};
+        let app = Router::new().route(
+            "/",
+            get(|| async {
+                let stream = futures::stream::iter([
+                    Ok::<_, std::io::Error>("1234"),
+                    Ok::<_, std::io::Error>("5678"),
+                ]);
+                Response::new(Body::from_stream(stream))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let response = reqwest::get(format!("http://{address}/")).await.unwrap();
+        assert!(read_bounded_response(response, 7, "fixture")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds retrieval limit"));
+        let response = reqwest::get(format!("http://{address}/")).await.unwrap();
+        assert_eq!(
+            read_bounded_response(response, 8, "fixture").await.unwrap(),
+            b"12345678"
+        );
+        task.abort();
     }
 
     #[test]

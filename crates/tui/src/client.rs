@@ -1,3 +1,8 @@
+#[cfg(windows)]
+#[path = "../../ipc_identity.rs"]
+mod ipc_identity;
+#[path = "../../ipc_probe.rs"]
+mod ipc_probe;
 use anyhow::{bail, Context, Result};
 use futures::stream::SplitStream;
 use futures::StreamExt;
@@ -306,7 +311,7 @@ impl tower::Service<hyper::Uri> for UnixConnector {
     fn call(&mut self, _uri: hyper::Uri) -> Self::Future {
         let path = self.socket_path.clone();
         Box::pin(async move {
-            let stream = tokio::net::UnixStream::connect(path).await?;
+            let stream = ipc_probe::connect_verified(&path).await?;
             Ok(hyper_util::rt::TokioIo::new(stream))
         })
     }
@@ -337,7 +342,7 @@ impl tower::Service<hyper::Uri> for NamedPipeConnector {
     fn call(&mut self, _uri: hyper::Uri) -> Self::Future {
         let pipe_name = self.pipe_name.clone();
         Box::pin(async move {
-            let client = tokio::net::windows::named_pipe::ClientOptions::new().open(&pipe_name)?;
+            let client = ipc_identity::open_verified_pipe(&pipe_name)?;
             Ok(hyper_util::rt::TokioIo::new(client))
         })
     }
@@ -371,7 +376,7 @@ impl DaemonClient {
             .ok()
             .and_then(|s| s.trim().parse().ok());
         Self {
-            pipe_name: r"\\.\pipe\homerun-daemon".to_string(),
+            pipe_name: String::new(),
             tcp_addr,
         }
     }
@@ -397,7 +402,7 @@ impl DaemonClient {
         }
         #[cfg(windows)]
         {
-            Ok(Self::new_pipe(r"\\.\pipe\homerun-daemon".to_string()))
+            Ok(Self::new_pipe(ipc_identity::pipe_name()?))
         }
     }
 
@@ -415,17 +420,33 @@ impl DaemonClient {
         }
     }
 
+    /// A stalled health response does not imply the endpoint is absent.
+    pub async fn may_start_daemon(&self) -> bool {
+        #[cfg(unix)]
+        {
+            ipc_probe::may_start(&self.socket_path).await
+        }
+        #[cfg(windows)]
+        {
+            ipc_probe::may_start(&self.pipe_name).await
+        }
+    }
+
     /// Check if the daemon socket/pipe exists.
     pub fn socket_exists(&self) -> bool {
         #[cfg(unix)]
         {
-            self.socket_path.exists()
+            match std::fs::symlink_metadata(&self.socket_path) {
+                Ok(_) => true,
+                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+            }
         }
         #[cfg(windows)]
         {
-            tokio::net::windows::named_pipe::ClientOptions::new()
-                .open(&self.pipe_name)
-                .is_ok()
+            match ipc_identity::open_verified_pipe(&self.pipe_name) {
+                Ok(_) => true,
+                Err(error) => !ipc_probe::windows_pipe_absent(&error),
+            }
         }
     }
 
@@ -489,22 +510,38 @@ impl DaemonClient {
         };
 
         let status = response.status().as_u16();
-        let collected = http_body_util::BodyExt::collect(response.into_body())
-            .await
-            .context("Failed to read response body")?;
+        let collected = http_body_util::BodyExt::collect(http_body_util::Limited::new(
+            response.into_body(),
+            64 * 1024 * 1024,
+        ))
+        .await
+        .map_err(anyhow::Error::from_boxed)
+        .context("Failed to read response body")?;
         let bytes = collected.to_bytes();
         let text = String::from_utf8_lossy(&bytes).to_string();
         Ok((status, text))
     }
 
     async fn request(&self, method: &str, path: &str, body: Option<String>) -> Result<String> {
-        let timeout = if method == "GET" { 15 } else { 120 };
-        let (status_code, text) = tokio::time::timeout(
-            std::time::Duration::from_secs(timeout),
-            self.send_request(method, path, body),
-        )
-        .await
-        .context("Daemon request timed out; operation result is unknown")??;
+        let timeout = if method == "GET" { 15 } else { 360 };
+        self.request_with_timeout(method, path, body, std::time::Duration::from_secs(timeout))
+            .await
+    }
+
+    async fn request_with_timeout(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<String>,
+        timeout: std::time::Duration,
+    ) -> Result<String> {
+        let (status_code, text) = tokio::time::timeout(timeout, self.send_request(method, path, body))
+            .await
+            .with_context(|| if method == "GET" {
+                format!("Daemon request timed out: {path}")
+            } else {
+                format!("Daemon request timed out: {path}; outcome unknown, refresh state before retrying")
+            })??;
         let status = hyper::StatusCode::from_u16(status_code)
             .unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
 
@@ -762,8 +799,32 @@ impl DaemonClient {
     }
 
     pub async fn uninstall_service(&self) -> Result<()> {
-        self.request("POST", "/service/uninstall", None).await?;
-        Ok(())
+        #[cfg(target_os = "macos")]
+        {
+            let binary = which::which("homerund")?;
+            let output = tokio::time::timeout(
+                std::time::Duration::from_secs(320),
+                tokio::process::Command::new(binary)
+                    .arg("--uninstall-service")
+                    .stdin(std::process::Stdio::null())
+                    .output(),
+            )
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("LaunchAgent removal not confirmed; inspect status before retrying")
+            })??;
+            anyhow::ensure!(
+                output.status.success(),
+                "LaunchAgent removal failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.request("POST", "/service/uninstall", None).await?;
+            Ok(())
+        }
     }
 
     pub async fn get_daemon_logs_recent(
@@ -814,7 +875,7 @@ impl DaemonClient {
     pub async fn connect_events(
         &self,
     ) -> Result<SplitStream<WebSocketStream<tokio::net::UnixStream>>> {
-        let stream = tokio::net::UnixStream::connect(&self.socket_path).await?;
+        let stream = ipc_probe::connect_verified(&self.socket_path).await?;
         let uri = "ws://localhost/events";
         let (ws_stream, _response) = tokio_tungstenite::client_async(uri, stream).await?;
         let (_write, read) = ws_stream.split();
@@ -828,7 +889,7 @@ impl DaemonClient {
         &self,
     ) -> Result<SplitStream<WebSocketStream<tokio::net::windows::named_pipe::NamedPipeClient>>>
     {
-        let client = tokio::net::windows::named_pipe::ClientOptions::new().open(&self.pipe_name)?;
+        let client = ipc_identity::open_verified_pipe(&self.pipe_name)?;
         let uri = "ws://localhost/events";
         let (ws_stream, _response) = tokio_tungstenite::client_async(uri, client).await?;
         let (_write, read) = ws_stream.split();
@@ -841,6 +902,43 @@ mod tests {
     use super::*;
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn delayed_health_does_not_authorize_another_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let mut connections = Vec::new();
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                connections.push(stream);
+            }
+        });
+        let client = DaemonClient::new(path.clone());
+        assert!(!client.may_start_daemon().await);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), client.health())
+                .await
+                .is_err()
+        );
+        assert!(!client.may_start_daemon().await);
+        assert!(path.exists());
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        // Closing the listener and accepted peers can be observed
+        // asynchronously by the kernel. Require confirmed refusal without
+        // turning a transient connection error into permission to spawn.
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !client.may_start_daemon().await {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("closed listener must eventually permit a daemon start");
+        assert!(path.exists(), "client must not unlink stale socket");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn test_default_socket_reports_missing_home() {
         let error = match DaemonClient::default_socket_from_home(None) {
@@ -850,6 +948,41 @@ mod tests {
         assert!(error
             .to_string()
             .contains("Cannot determine home directory"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn request_deadline_includes_stalled_response_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("fixture.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial")
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+        let client = DaemonClient::new(socket);
+        let error = client
+            .request_with_timeout(
+                "GET",
+                "/health",
+                None,
+                std::time::Duration::from_millis(250),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        assert!(!error.to_string().contains("outcome unknown"));
+        server.abort();
+        let _ = server.await;
     }
 
     #[tokio::test]

@@ -188,8 +188,7 @@ async fn run_tui() -> Result<()> {
 
     // Initial data load
     if let Ok(runners) = bounded_poll(client.list_runners()).await {
-        app.runners = runners;
-        app.rebuild_display_items();
+        app.replace_runners(runners);
     }
     if let Ok(auth) = bounded_poll(client.auth_status()).await {
         app.auth_status = Some(auth);
@@ -200,13 +199,15 @@ async fn run_tui() -> Result<()> {
 
     // Auto-start device flow if not authenticated
     let auto_login =
-        !app.auth_status.as_ref().is_some_and(|a| a.authenticated) && app.daemon_connected;
+        app.auth_status.as_ref().is_some_and(|a| !a.authenticated) && app.daemon_connected;
 
     // Set up terminal
     enable_raw_mode()?;
+    // Install rollback immediately: even failure to enter the alternate
+    // screen must restore the terminal's input mode.
+    let _terminal_restore = TerminalRestoreGuard;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
-    let _terminal_restore = TerminalRestoreGuard;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -214,10 +215,7 @@ async fn run_tui() -> Result<()> {
     let tick_rate = Duration::from_millis(2000);
     let (event_tx, mut events, refresh) = start_event_loop(tick_rate)?;
 
-    // Try to connect WebSocket for real-time updates
-    if let Ok(ws_read) = bounded_poll(client.connect_events()).await {
-        start_ws_forwarding(event_tx.clone(), refresh.clone(), ws_read);
-    }
+    start_ws_forwarding(event_tx.clone(), refresh.clone(), client.clone());
 
     if auto_login {
         if let Ok(flow) = bounded_poll(client.start_device_flow()).await {
@@ -314,9 +312,12 @@ async fn run_tui() -> Result<()> {
                             } else {
                                 false
                             };
-                        let selected = app
-                            .selected_runner()
-                            .map(|runner| (runner.config.id.clone(), runner.state == "busy"));
+                        let selected = app.selected_runner().map(|runner| SelectedRunner {
+                            id: runner.config.id.clone(),
+                            busy: runner.state == "busy",
+                            job: runner.current_job.clone(),
+                            started_at: runner.job_started_at.clone(),
+                        });
                         let log_filter = (app.active_tab == homerun::app::Tab::Daemon)
                             .then(|| (app.daemon_log_level.clone(), app.daemon_search.clone()));
                         let client = client.clone();
@@ -340,6 +341,10 @@ async fn run_tui() -> Result<()> {
                     if !current {
                         continue;
                     }
+                    if let Some(task) = poll_task.take() {
+                        task.abort();
+                    }
+                    refresh.notify_one();
                     match result {
                         Ok(auth) => {
                             let username = auth
@@ -380,9 +385,17 @@ async fn run_tui() -> Result<()> {
     Ok(())
 }
 
+struct SelectedRunner {
+    id: String,
+    busy: bool,
+    job: Option<String>,
+    started_at: Option<String>,
+}
+
 struct PollSnapshot {
+    auth: Result<homerun::client::AuthStatus>,
     runners: Result<Vec<homerun::client::RunnerInfo>>,
-    selected: Option<String>,
+    selected: Option<SelectedRunner>,
     steps: Option<Result<homerun::client::StepsResponse>>,
     history: Option<Result<Vec<homerun::client::JobHistoryEntry>>>,
     metrics: Option<Result<homerun::client::MetricsResponse>>,
@@ -398,22 +411,27 @@ async fn bounded_poll<T>(future: impl std::future::Future<Output = Result<T>>) -
 impl PollSnapshot {
     async fn fetch(
         client: DaemonClient,
-        selected: Option<(String, bool)>,
+        selected: Option<SelectedRunner>,
         log_filter: Option<(String, String)>,
         include_metrics: bool,
         include_repos: bool,
     ) -> Self {
-        let (runners, steps, history, metrics, repos, logs) = tokio::join!(
+        let (auth, runners, steps, history, metrics, repos, logs) = tokio::join!(
+            bounded_poll(client.auth_status()),
             bounded_poll(client.list_runners()),
             async {
                 match selected.as_ref() {
-                    Some((id, true)) => Some(bounded_poll(client.get_runner_steps(id)).await),
+                    Some(selected) if selected.busy => {
+                        Some(bounded_poll(client.get_runner_steps(&selected.id)).await)
+                    }
                     _ => None,
                 }
             },
             async {
                 match selected.as_ref() {
-                    Some((id, _)) => Some(bounded_poll(client.get_job_history(id)).await),
+                    Some(selected) => {
+                        Some(bounded_poll(client.get_job_history(&selected.id)).await)
+                    }
                     None => None,
                 }
             },
@@ -446,8 +464,9 @@ impl PollSnapshot {
             }
         );
         Self {
+            auth,
             runners,
-            selected: selected.map(|(id, _)| id),
+            selected,
             steps,
             history,
             metrics,
@@ -458,30 +477,40 @@ impl PollSnapshot {
     }
 
     fn apply(self, app: &mut App) {
+        app.auth_status = self.auth.ok();
         match self.runners {
             Ok(runners) => {
                 app.daemon_connected = true;
-                app.runners = runners;
-                app.selected_runner_index = app
-                    .selected_runner_index
-                    .min(app.runners.len().saturating_sub(1));
-                app.rebuild_display_items();
+                app.replace_runners(runners);
             }
             Err(error) => {
                 app.daemon_connected = false;
                 app.status_message = Some(format!("Refresh failed: {error}"));
             }
         }
-        let current = app
-            .selected_runner()
-            .map(|runner| runner.config.id.as_str());
-        if current == self.selected.as_deref() {
-            match self.steps {
-                Some(Ok(steps)) => app.selected_runner_steps = Some(steps),
-                Some(Err(error)) => {
-                    app.status_message = Some(format!("Steps unavailable: {error}"))
+        let same_runner = self
+            .selected
+            .as_ref()
+            .zip(app.selected_runner())
+            .is_some_and(|(requested, current)| requested.id == current.config.id);
+        let same_job = self
+            .selected
+            .as_ref()
+            .zip(app.selected_runner())
+            .is_some_and(|(requested, current)| {
+                requested.busy == (current.state == "busy")
+                    && requested.job == current.current_job
+                    && requested.started_at == current.job_started_at
+            });
+        if same_runner {
+            if same_job {
+                match self.steps {
+                    Some(Ok(steps)) => app.selected_runner_steps = Some(steps),
+                    Some(Err(error)) => {
+                        app.status_message = Some(format!("Steps unavailable: {error}"));
+                    }
+                    None => app.selected_runner_steps = None,
                 }
-                None => app.selected_runner_steps = None,
             }
             match self.history {
                 Some(Ok(history)) => app.selected_runner_history = history,
@@ -494,7 +523,10 @@ impl PollSnapshot {
         if let Some(result) = self.metrics {
             match result {
                 Ok(metrics) => app.metrics = Some(metrics),
-                Err(error) => app.status_message = Some(format!("Metrics unavailable: {error}")),
+                Err(error) => {
+                    app.metrics = None;
+                    app.status_message = Some(format!("Metrics unavailable: {error}"));
+                }
             }
         }
         if let Some(result) = self.repos {
@@ -724,8 +756,7 @@ fn apply_action_result(
     match effect {
         ActionEffect::None => {}
         ActionEffect::Runners(runners) => {
-            app.runners = runners;
-            app.rebuild_display_items();
+            app.replace_runners(runners);
         }
         ActionEffect::Repos(repos) => app.repos = repos,
         ActionEffect::Metrics(metrics) => app.metrics = Some(metrics),
@@ -770,6 +801,71 @@ fn apply_action_result(
 mod action_tests {
     use super::*;
     use homerun::client::{GroupActionResponse, GroupActionResult};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn normal_poll_reconciles_external_auth_changes_and_daemon_reconnect() {
+        use std::sync::{
+            atomic::{AtomicU8, Ordering},
+            Arc,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("poll.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let state = Arc::new(AtomicU8::new(0));
+        let fixture = state.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let fixture = fixture.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        match stream.read_u8().await {
+                            Ok(byte) => request.push(byte),
+                            Err(_) => return,
+                        }
+                    }
+                    let mode = fixture.load(Ordering::SeqCst);
+                    let (status, body) = if mode == 2 {
+                        ("503 Service Unavailable", "{}")
+                    } else if request.starts_with(b"GET /auth/status ") {
+                        if mode == 1 || mode == 3 {
+                            (
+                                "200 OK",
+                                r#"{"authenticated":true,"user":{"login":"fixture","avatar_url":""}}"#,
+                            )
+                        } else {
+                            ("200 OK", r#"{"authenticated":false,"user":null}"#)
+                        }
+                    } else {
+                        ("200 OK", "[]")
+                    };
+                    let response = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{body}", body.len());
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        let mut app = App::new();
+        for mode in [0, 1, 0, 2, 3] {
+            state.store(mode, Ordering::SeqCst);
+            let client = DaemonClient::new(socket.clone());
+            PollSnapshot::fetch(client, None, None, false, false)
+                .await
+                .apply(&mut app);
+            assert_eq!(app.daemon_connected, mode != 2);
+            assert_eq!(
+                app.auth_status.as_ref().map(|auth| auth.authenticated),
+                if mode == 2 {
+                    None
+                } else {
+                    Some(mode == 1 || mode == 3)
+                }
+            );
+        }
+        server.abort();
+    }
 
     #[test]
     fn partially_failed_group_operation_is_not_success() {

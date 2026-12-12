@@ -57,6 +57,35 @@ class ReleaseSelectionTests(unittest.TestCase):
         cancelled = dict(self.success, id=8, conclusion="cancelled")
         self.assertEqual(self.select([cancelled, self.success], [artifact]), 7)
 
+    def test_recovery_reuses_success_or_dispatches_only_missing_artifacts(self):
+        artifact = {"name": "package", "expired": False, "size_in_bytes": 100}
+        cancelled = dict(self.success, id=8, conclusion="cancelled")
+        active = dict(self.success, id=9, status="queued", conclusion=None)
+        decide = publisher.recovery_action
+        self.assertEqual(
+            decide([cancelled, self.success], self.tag, self.sha, ["package"], lambda _: [artifact]),
+            ("ready", None),
+        )
+        self.assertEqual(
+            decide([active, self.success], self.tag, self.sha, ["package"], lambda _: []),
+            ("active", None),
+        )
+        self.assertEqual(
+            decide([self.success], self.tag, self.sha, ["package"], lambda _: []),
+            ("dispatch", None),
+        )
+        self.assertEqual(
+            decide([cancelled], self.tag, self.sha, ["package"], lambda _: []),
+            ("retry", 8),
+        )
+
+    def test_newer_published_release_prevents_latest_regression(self):
+        older = {"tag_name": "v0.12.15", "draft": False, "prerelease": False}
+        newer = dict(older, tag_name="v0.12.17")
+        self.assertFalse(publisher.has_newer_release([older], self.tag))
+        self.assertFalse(publisher.has_newer_release([dict(newer, draft=True)], self.tag))
+        self.assertTrue(publisher.has_newer_release([older, newer], self.tag))
+
     def test_requires_exact_nonempty_files(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp)
