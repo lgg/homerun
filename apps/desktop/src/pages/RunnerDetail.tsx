@@ -244,7 +244,18 @@ export function RunnerDetail() {
     toggleStep,
     error: stepsError,
     logError: stepLogError,
-  } = useJobSteps(id, runner?.state === "busy");
+  } = useJobSteps(
+    id,
+    runner?.state === "busy",
+    runner?.state === "busy"
+      ? JSON.stringify({
+          startedAt: runner.job_started_at ?? null,
+          name: runner.current_job ?? null,
+          completed: runner.jobs_completed,
+          failed: runner.jobs_failed,
+        })
+      : null,
+  );
   const {
     history,
     loading: historyLoading,
