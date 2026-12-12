@@ -7,7 +7,7 @@ on:
 
 permissions:
   contents: read
-  packages: write
+  packages: read
 
 # Every publisher shares the same lock, including manual retries.
 concurrency:
@@ -16,7 +16,10 @@ concurrency:
 
 jobs:
   build-and-push:
-    if: github.repository == 'lgg/homerun'
+    if: github.repository == 'lgg/homerun' && (github.ref_type == 'tag' || github.ref == 'refs/heads/master')
+    permissions:
+      contents: read
+      packages: write
     name: Build, test and promote runner images
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -73,6 +76,25 @@ jobs:
           BASE_DIGEST: ${{ steps.meta.outputs.base_digest || steps.base.outputs.digest }}
           RUST_DIGEST: ${{ steps.meta.outputs.rust_digest || steps.rust.outputs.digest }}
         run: python3 scripts/ci/promote-runner-images.py smoke
+
+      - name: Install checksum-pinned image scanner
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$(mktemp)"
+          trap 'rm -f "$archive"' EXIT
+          curl --fail --location --retry 3 --max-time 180 \
+            https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz -o "$archive"
+          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  $archive" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/homerun-audit-bin"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/homerun-audit-bin" trivy
+          echo "$RUNNER_TEMP/homerun-audit-bin" >> "$GITHUB_PATH"
+
+      - name: Audit immutable image digests on both architectures
+        env:
+          BASE_DIGEST: ${{ steps.meta.outputs.base_digest || steps.base.outputs.digest }}
+          RUST_DIGEST: ${{ steps.meta.outputs.rust_digest || steps.rust.outputs.digest }}
+        run: python3 scripts/ci/audit-runner-images.py
 
       - name: Preserve version tags and promote the newest trusted pair
         env:
