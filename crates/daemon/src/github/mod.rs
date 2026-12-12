@@ -46,6 +46,88 @@ fn correlation_rejects_stale_and_unassigned_jobs() {
     assert!(!job.matches("runner", "Build", now.timestamp_micros(), false));
 }
 
+#[cfg(test)]
+mod correlation_http_tests {
+    use super::*;
+    use axum::{body::Body, http::{Request, StatusCode}, response::IntoResponse, Router};
+
+    async fn lookup(ambiguous: bool, active: bool, incomplete: bool) -> Result<Option<crate::runner::types::JobContext>> {
+        let start = chrono::Utc::now();
+        let timestamp = start.to_rfc3339();
+        let micros = start.timestamp_micros();
+        let app = Router::new().fallback(move |request: Request<Body>| {
+            let timestamp = timestamp.clone();
+            async move {
+                let path = request.uri().path();
+                let query = request.uri().query().unwrap_or("");
+                let page = query.split('&').find_map(|part| part.strip_prefix("page=")).and_then(|part| part.parse::<u64>().ok()).unwrap_or(1);
+                if path == "/repos/o/r/actions/runs" {
+                    assert_eq!(query.contains("status=in_progress"), active);
+                    let ids: Vec<u64> = match page {
+                        1 => (1..=100).collect(),
+                        2 => vec![101, 102],
+                        _ => vec![],
+                    };
+                    let runs: Vec<_> = ids.into_iter().map(|id| serde_json::json!({
+                        "id": id, "head_branch": "main", "html_url": format!("https://github.com/o/r/actions/runs/{id}"), "pull_requests": []
+                    })).collect();
+                    return axum::Json(serde_json::json!({"workflow_runs":runs})).into_response();
+                }
+                let run_id = path.strip_prefix("/repos/o/r/actions/runs/").and_then(|path| path.strip_suffix("/jobs")).and_then(|id| id.parse::<u64>().ok());
+                if let Some(run_id) = run_id {
+                    if incomplete && run_id == 102 {
+                        return (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({"message":"fixture refused"}))).into_response();
+                    }
+                    assert!(query.contains("filter=all"));
+                    let fixture_job = |id, runner: &str, status: &str| serde_json::json!({
+                        "id":id, "name":"Build", "runner_name":runner, "status":status, "started_at":timestamp
+                    });
+                    let status = if active {"in_progress"} else {"completed"};
+                    let jobs = if run_id == 101 && page == 1 {
+                        (1..=100).map(|id| fixture_job(id, "other", status)).collect::<Vec<_>>()
+                    } else if run_id == 101 && page == 2 {
+                        vec![fixture_job(1001, "runner", status)]
+                    } else if run_id == 102 && ambiguous {
+                        vec![fixture_job(1002, "runner", status)]
+                    } else {
+                        vec![]
+                    };
+                    return axum::Json(serde_json::json!({"jobs":jobs})).into_response();
+                }
+                (StatusCode::NOT_FOUND, "unexpected fixture request").into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = GitHubClient {
+            octocrab: octocrab::Octocrab::builder().base_uri(format!("http://{address}")).unwrap().build().unwrap(),
+            token: "synthetic".into(),
+            http: reqwest::Client::new(),
+        };
+        let result = client.find_job_context("o", "r", "runner", "Build", micros, active).await;
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn correlation_searches_both_run_and_job_pages() {
+        for active in [true, false] {
+            let context = lookup(false, active, false).await.unwrap().unwrap();
+            assert_eq!(context.job_id, Some(1001));
+            assert_eq!(context.run_url, "https://github.com/o/r/actions/runs/101");
+        }
+    }
+
+    #[tokio::test]
+    async fn historical_lookup_rejects_ambiguous_or_incomplete_matches() {
+        let ambiguous = lookup(true, false, false).await.unwrap_err();
+        assert!(format!("{ambiguous:#}").contains("Ambiguous"));
+        let incomplete = lookup(false, false, true).await.unwrap_err();
+        assert!(format!("{incomplete:#}").contains("Cannot list workflow jobs"));
+    }
+}
+
 pub struct GitHubClient {
     octocrab: octocrab::Octocrab,
     token: String,

@@ -1,6 +1,6 @@
 # Audit remediation tracker — #50–#56
 
-Status: **in progress; do not merge or publish yet**. 22 implemented/unverified, 30 partial, 0 open; 0 verified complete.
+Status: **in progress; do not merge or publish yet**. 23 implemented/unverified, 29 partial, 0 open; 0 verified complete.
 
 Base: `8289bd9294b67b77b6df95ac1b7cb36ae977b275`.
 Working branch: `audit/fix-50-56`.
@@ -14,7 +14,7 @@ All 52 original acceptance items remain open in their Issues. This tracker recor
 ## [Issue #50](https://github.com/lgg/homerun/issues/50)
 
 - [ ] **50.1 — High — expired artifacts** — Implemented, unverified. Recovery now searches retained nonempty artifacts for the exact release, otherwise dispatches the missing platform. Python regression cases added; run them and validate real workflow contracts.
-- [ ] **50.2 — High — incomplete GitHub job correlation** — Partial. Bounded run/job pagination, request/time budget, runner/name/status/time correlation and ambiguity rejection. Add mocked pagination and historical lookup integration; refine query window for large repositories.
+- [ ] **50.2 — High — incomplete GitHub job correlation** — Implemented, unverified. Bounded run/job pagination, request/time budget, runner/name/status/time correlation and ambiguity rejection. Loopback GitHub HTTP fixtures exercise second run/job pages, active/historical lookups, ambiguous matches and an incomplete lookup after finding a candidate. Large repositories fail explicitly when the budget is exhausted rather than returning a false match/absence; real GitHub validation remains.
 - [ ] **50.3 — Medium — redundant recovery runs** — Implemented, unverified. Recovery scans eligible earlier successes and preserves active runs. Regression cases added; not executed.
 - [ ] **50.4 — Medium — cross-version publication race** — Implemented, unverified. Global publication concurrency and final Latest recheck added. Validate concurrent releases and pending-run cancellation behavior.
 - [ ] **50.5 — Medium — service API test integrity** — Implemented, unverified. Injected service controller and per-AppState fake exercise failure, postcondition and shared serialization without mutating host services.
