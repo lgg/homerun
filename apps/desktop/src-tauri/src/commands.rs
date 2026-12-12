@@ -62,18 +62,21 @@ pub(crate) async fn do_start_daemon(
     tauri::async_runtime::spawn(async move {
         while let Some(event) = events.recv().await {
             if let CommandEvent::Terminated(payload) = event {
-                exit_tx.send_replace(Some(format!(
+                drop(exit_tx.send_replace(Some(format!(
                     "Daemon exited before startup confirmation (code {:?}, signal {:?})",
                     payload.code, payload.signal
-                )));
+                ))));
                 return;
             }
         }
-        exit_tx.send_replace(Some("Daemon event channel closed; startup unconfirmed".into()));
+        drop(exit_tx.send_replace(Some(
+            "Daemon event channel closed; startup unconfirmed".into(),
+        )));
     });
 
     loop {
-        let probe_deadline = deadline.min(tokio::time::Instant::now() + Duration::from_millis(500));
+        let probe_deadline =
+            deadline.min(tokio::time::Instant::now() + Duration::from_millis(500));
         if matches!(
             tokio::time::timeout_at(probe_deadline, client.health()).await,
             Ok(Ok(_))

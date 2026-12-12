@@ -255,8 +255,10 @@ export function useScan() {
     if (ids.length === 0) return;
     const results = await Promise.allSettled(ids.map((id) => api.cancelScan(id)));
     const failures = results.filter((result) => result.status === "rejected");
-    if (failures.length > 0) {
-      setScanError(`Failed to cancel ${failures.length} scan operation(s).`);
+    if (failures.length > 0 && mounted.current) {
+      setScanError((current) =>
+        [current, `Failed to cancel ${failures.length} scan operation(s).`].filter(Boolean).join("\n"),
+      );
     }
   }, []);
 
