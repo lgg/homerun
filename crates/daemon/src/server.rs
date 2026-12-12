@@ -234,6 +234,7 @@ pub fn create_router(state: AppState) -> Router {
         .route("/service/status", get(api_service::service_status))
         .route("/updates/check", get(api_updates::check_updates))
         .route("/system/docker-status", get(api::system::docker_status))
+        .route("/system/container-secrets/{name}", axum::routing::put(api::system::put_container_secret).delete(api::system::delete_container_secret))
         .route(
             "/preferences",
             get(api::preferences::get_preferences)

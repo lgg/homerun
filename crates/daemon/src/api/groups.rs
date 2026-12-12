@@ -762,6 +762,7 @@ mod tests {
             let container = (mode == RunnerMode::Container).then(|| ContainerConfig {
                 image: "ubuntu:24.04".to_string(),
                 extra_env: vec![("TEST_MODE".to_string(), "yes".to_string())],
+                secret_env: vec![],
             });
             for number in 1..=5 {
                 state

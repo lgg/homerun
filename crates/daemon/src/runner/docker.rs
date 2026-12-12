@@ -131,6 +131,41 @@ pub(super) fn validate_extra_env(extra_env: &[(String, String)]) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn validate_container_environment(config: &super::types::ContainerConfig) -> Result<()> {
+    for (name, _) in &config.extra_env {
+        if super::types::sensitive_environment_name(name) {
+            anyhow::bail!("Sensitive environment variable {name} must use secret_env");
+        }
+    }
+    let mut combined = config.extra_env.clone();
+    for (key, reference) in &config.secret_env {
+        if !crate::auth::keychain::valid_container_secret_name(reference) {
+            anyhow::bail!("Invalid container secret reference for {key}");
+        }
+        combined.push((key.clone(), String::new()));
+    }
+    validate_extra_env(&combined)
+}
+
+pub(super) async fn resolve_container_environment(
+    config: &super::types::ContainerConfig,
+    store: &crate::auth::keychain::ContainerSecretStore,
+) -> Result<Vec<(String, String)>> {
+    validate_container_environment(config)?;
+    let mut resolved = config.extra_env.clone();
+    for (key, reference) in &config.secret_env {
+        let value = store.get(reference).await
+            .map_err(|_| anyhow::anyhow!("Cannot access stored container secret for {key}"))?
+            .with_context(|| format!("Missing stored container secret for {key}"))?;
+        if value.is_empty() || value.contains('\0') {
+            anyhow::bail!("Invalid stored container secret for {key}");
+        }
+        resolved.push((key.clone(), value));
+    }
+    validate_extra_env(&resolved)?;
+    Ok(resolved)
+}
+
 fn runtime_env(extra_env: &[(String, String)]) -> Vec<String> {
     let mut env = vec!["RUNNER_ALLOW_RUNASROOT=1".to_string()];
     env.extend(extra_env.iter().map(|(key, value)| format!("{key}={value}")));
@@ -802,6 +837,31 @@ mod tests {
             assert!(validate_extra_env(&[(key.into(), "synthetic".into())]).is_err());
         }
         assert!(validate_extra_env(&[("EXAMPLE".into(), "1".into()), ("example".into(), "2".into())]).is_err());
+    }
+
+    #[tokio::test]
+    async fn secret_references_resolve_without_serializing_values() {
+        let store = crate::auth::keychain::ContainerSecretStore::default();
+        let config = super::super::types::ContainerConfig {
+            image: "image".into(),
+            extra_env: vec![("MODE".into(), "test".into())],
+            secret_env: vec![("API_TOKEN".into(), "fixture".into())],
+        };
+        assert!(resolve_container_environment(&config, &store).await.is_err());
+        store.put("fixture", "synthetic-private-value").await.unwrap();
+        let environment = resolve_container_environment(&config, &store).await.unwrap();
+        assert_eq!(environment[1], ("API_TOKEN".into(), "synthetic-private-value".into()));
+        let serialized = serde_json::to_string(&config).unwrap();
+        assert!(!serialized.contains("synthetic-private-value"));
+        assert!(serialized.contains("fixture"));
+        let mut duplicate = config.clone();
+        duplicate.secret_env.push(("mode".into(), "fixture".into()));
+        assert!(validate_container_environment(&duplicate).is_err());
+        let mut legacy = config.clone();
+        legacy.extra_env.push(("OLD_PASSWORD".into(), "synthetic".into()));
+        assert!(validate_container_environment(&legacy).is_err());
+        store.delete("fixture").await.unwrap();
+        assert!(resolve_container_environment(&config, &store).await.is_err());
     }
 
     #[test]

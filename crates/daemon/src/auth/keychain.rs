@@ -392,3 +392,54 @@ mod tests {
         assert_eq!(native_get(&service, account).await.unwrap(), None);
     }
 }
+
+
+// Keep container secrets in a distinct native credential namespace. The
+// legacy GitHub token migration must never run for these references.
+#[cfg(not(test))]
+const CONTAINER_SECRET_SERVICE: &str = "com.homerun.container-env";
+
+#[derive(Clone, Default)]
+pub(crate) struct ContainerSecretStore {
+    #[cfg(test)]
+    values: std::sync::Arc<tokio::sync::Mutex<std::collections::HashMap<String, String>>>,
+}
+
+pub(crate) fn valid_container_secret_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 128
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+impl ContainerSecretStore {
+    pub(crate) async fn put(&self, name: &str, value: &str) -> Result<()> {
+        if !valid_container_secret_name(name) || value.is_empty() || value.len() > 2048
+            || value.contains(['\0', '\r', '\n'])
+        {
+            anyhow::bail!("Invalid container secret name or value");
+        }
+        #[cfg(not(test))]
+        { native_store(CONTAINER_SECRET_SERVICE, name, value).await }
+        #[cfg(test)]
+        { self.values.lock().await.insert(name.to_owned(), value.to_owned()); Ok(()) }
+    }
+
+    pub(crate) async fn get(&self, name: &str) -> Result<Option<String>> {
+        if !valid_container_secret_name(name) {
+            anyhow::bail!("Invalid container secret reference");
+        }
+        #[cfg(not(test))]
+        { native_get(CONTAINER_SECRET_SERVICE, name).await }
+        #[cfg(test)]
+        { Ok(self.values.lock().await.get(name).cloned()) }
+    }
+
+    pub(crate) async fn delete(&self, name: &str) -> Result<()> {
+        if !valid_container_secret_name(name) {
+            anyhow::bail!("Invalid container secret reference");
+        }
+        #[cfg(not(test))]
+        { native_delete(CONTAINER_SECRET_SERVICE, name).await }
+        #[cfg(test)]
+        { self.values.lock().await.remove(name); Ok(()) }
+    }
+}

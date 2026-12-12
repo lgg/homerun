@@ -1,6 +1,7 @@
 export interface ContainerConfig {
   image: string;
   extra_env?: [string, string][];
+  secret_env?: [string, string][];
 }
 
 export interface RunnerConfig {

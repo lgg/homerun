@@ -34,6 +34,8 @@ pub struct ContainerConfig {
     pub image: String,
     #[serde(default)]
     pub extra_env: Vec<(String, String)>,
+    #[serde(default)]
+    pub secret_env: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

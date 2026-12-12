@@ -63,7 +63,8 @@ Fields on a container runner's config (`container` object in the API; only `imag
 | Field       | Type                    | Required | Notes                                                                                                  |
 | ----------- | ----------------------- | -------- | ------------------------------------------------------------------------------------------------------ |
 | `image`     | string                  | yes      | Any pullable registry ref, or a locally built/tagged image name.                                       |
-| `extra_env` | array of `[key, value]` | no       | Extra environment variables injected into the container. API-only for now — not yet in the desktop UI. |
+| `extra_env` | array of `[key, value]` | no | Nonsecret environment variables only. API-only. |
+| `secret_env` | array of `[key, reference]` | no | References to native credentials, resolved before registration. API-only. |
 
 Not yet configurable (planned, see [roadmap](../README.md#roadmap)): per-runner CPU/memory limits, ephemeral (per-job) lifecycle.
 
@@ -202,3 +203,7 @@ routed.
 ### Publishing first-party images
 
 The release workflow stages both architectures under run-specific candidate tags, builds Rust against the exact base index digest, and smoke-tests both images before moving release aliases. Only a canonical release tag on master history may create versioned aliases; only the newest such tag may move `ubuntu-24.04` and `rust`. Manual branch dispatch publishes candidate tags only. Existing versioned aliases are never overwritten; legacy Rust images without a verifiable base-digest label require manual inspection instead of automatic retagging. OCI tag updates are not atomic; the workflow attempts to restore previous floating aliases on failure and reports failure if recovery is needed. A first publication or forced cancellation can require a retry. Pin exact image digests when consistency across pulls matters.
+
+### Container credentials
+
+Use `PUT /system/container-secrets/{name}` on the existing user-scoped daemon IPC with a JSON body containing `value` to provision a native credential, and `DELETE` to remove it. There is no GET/list operation for values. Send the body through a secure local client, not command-line arguments, logs, or shell history. Names contain only ASCII letters, digits, dot, underscore or hyphen (1–128 characters); values are single-line, nonempty, and at most 2048 UTF-8 bytes. Configure `secret_env: [["API_TOKEN", "my-build-token"]]` in the runner, using the reference name rather than the credential. Restart the runner after rotating the credential. Existing plaintext `extra_env` values are not automatically migrated: move secret-bearing entries to the native store, remove the original values and any plaintext backups, and rotate exposed credentials. Obvious sensitive variable names are rejected at creation/start and redacted in runner responses. Other `extra_env` values remain public configuration; the application cannot infer all secrets from names. Docker administrators and jobs running inside the configured container can still inspect its runtime environment; use only trusted jobs and scoped credentials.

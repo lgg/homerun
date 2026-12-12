@@ -149,6 +149,7 @@ pub struct RunnerManager {
     /// Serialize group resizing requests across desktop and CLI clients.
     group_mutation_locks: Arc<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
     auth_manager: Option<AuthManager>,
+    pub(crate) container_secrets: crate::auth::keychain::ContainerSecretStore,
     step_watcher: WorkerLogWatcher,
     pub step_log_cache: step_log_cache::StepLogCache,
     job_history: Arc<RwLock<HashMap<String, Vec<types::JobHistoryEntry>>>>,
@@ -238,6 +239,7 @@ impl RunnerManager {
             persistence_lock: Arc::new(Mutex::new(())),
             group_mutation_locks: Arc::new(Mutex::new(HashMap::new())),
             auth_manager: None,
+            container_secrets: crate::auth::keychain::ContainerSecretStore::default(),
             step_watcher: WorkerLogWatcher::new(),
             step_log_cache: step_log_cache::StepLogCache::new(),
             job_history: Arc::new(RwLock::new(HashMap::new())),
@@ -1165,7 +1167,7 @@ impl RunnerManager {
                 Some(config) if config.image.trim().is_empty() => {
                     bail!("Container mode requires a non-empty container image")
                 }
-                Some(config) => docker::validate_extra_env(&config.extra_env)?,
+                Some(config) => docker::validate_container_environment(config)?,
             }
 
             if let Some(name) = name {
@@ -2183,6 +2185,11 @@ impl RunnerManager {
             || config.work_dir.join(".runner_migrated").try_exists()?;
 
         let container_cfg = config.container.as_ref();
+        // Resolve credentials before registration or other external mutations.
+        let resolved_environment = match container_cfg {
+            Some(cc) if config.mode == RunnerMode::Container => Some(docker::resolve_container_environment(cc, &self.container_secrets).await?),
+            _ => None,
+        };
         let docker_client = if config.mode == RunnerMode::Container {
             Some(docker::connect()?)
         } else {
@@ -2298,7 +2305,7 @@ impl RunnerManager {
             Option<BoxedRead>,
             Option<u32>,
             Option<String>,
-        ) = if let (Some(dc), Some(cc), Some((image, _))) = (&docker_client, container_cfg, &resolved_image) {
+        ) = if let (Some(dc), Some(environment), Some((image, _))) = (&docker_client, &resolved_environment, &resolved_image) {
             let container = docker::configure_and_start_container(
                 dc,
                 &config.work_dir,
@@ -2307,7 +2314,7 @@ impl RunnerManager {
                 &reg.token,
                 &config.name,
                 &config.labels,
-                &cc.extra_env,
+                environment,
             )
             .await
             .context("Failed to configure/start container runner")?;
@@ -3870,6 +3877,7 @@ name"
         let container = types::ContainerConfig {
             image: "ghcr.io/lgg/homerun-runner:ubuntu-24.04".to_string(),
             extra_env: vec![],
+            secret_env: vec![],
         };
         manager
             .create(
@@ -6068,6 +6076,7 @@ name"
                 Some(types::ContainerConfig {
                     image: "img:latest".to_string(),
                     extra_env: vec![],
+                    secret_env: vec![],
                 }),
             )
             .await
@@ -6091,6 +6100,7 @@ name"
                 Some(types::ContainerConfig {
                     image: "img:latest".to_string(),
                     extra_env: vec![],
+                    secret_env: vec![],
                 }),
             )
             .await
@@ -6226,6 +6236,7 @@ name"
                 Some(types::ContainerConfig {
                     image: "   ".to_string(),
                     extra_env: vec![],
+                    secret_env: vec![],
                 }),
             )
             .await
@@ -6246,6 +6257,7 @@ name"
                 Some(types::ContainerConfig {
                     image: "img:latest".to_string(),
                     extra_env: vec![],
+                    secret_env: vec![],
                 }),
             )
             .await
