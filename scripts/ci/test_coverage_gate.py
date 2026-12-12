@@ -33,6 +33,12 @@ class CoverageGateTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "frontend/functions"):
             gate.validate(actual, baseline)
 
+    def test_rejects_empty_line_baseline(self):
+        baseline = {suite: {"lines": [1, 2], "functions": [0, 0], "branches": [0, 0]} for suite in gate.SUITES}
+        baseline["tauri"]["lines"] = [0, 0]
+        with self.assertRaisesRegex(ValueError, "measured lines"):
+            gate.validate(baseline, baseline)
+
     def test_rejects_missing_suite_or_invalid_baseline(self):
         with self.assertRaises(ValueError):
             gate.validate({}, {})

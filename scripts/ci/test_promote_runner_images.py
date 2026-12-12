@@ -64,6 +64,22 @@ class ImagePromotionTest(unittest.TestCase):
         promotion.floating_pair(registry, BASE, RUST)
         self.assertEqual(registry.tags, {"ubuntu-24.04": BASE, "rust": RUST})
 
+    def test_pair_pointer_survives_interrupted_convenience_aliases(self):
+        registry = FakeRegistry({"paired": OLD_RUST, "ubuntu-24.04": OLD_BASE, "rust": OLD_RUST}, fail="rust")
+        promotion.publish_pair_pointer(registry, RUST)
+        with self.assertRaises(RuntimeError):
+            promotion.floating_pair(registry, BASE, RUST)
+        self.assertEqual(registry.get("paired"), RUST)
+        self.assertEqual(registry.get("rust"), OLD_RUST)
+        promotion.publish_pair_pointer(registry, RUST)
+        self.assertEqual(registry.writes.count(("paired", RUST)), 1)
+
+    def test_failed_pointer_update_leaves_previous_pair(self):
+        registry = FakeRegistry({"paired": OLD_RUST}, fail="paired")
+        with self.assertRaises(RuntimeError):
+            promotion.publish_pair_pointer(registry, RUST)
+        self.assertEqual(registry.get("paired"), OLD_RUST)
+
     def test_pair_is_promoted_and_retry_is_idempotent(self):
         registry = FakeRegistry()
         promotion.floating_pair(registry, BASE, RUST)

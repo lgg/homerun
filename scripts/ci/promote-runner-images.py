@@ -105,6 +105,15 @@ def immutable_pair(registry, tag, base, rust):
             registry.put(name, digest)
 
 
+def publish_pair_pointer(registry, rust):
+    """The Rust image labels identify the exact base index. Resolve once."""
+    rust = require_digest(rust)
+    if registry.get("paired") != rust:
+        registry.put("paired", rust)
+    if registry.get("paired") != rust:
+        raise RuntimeError("Published pair pointer verification failed")
+
+
 def floating_pair(registry, base, rust):
     desired = (("ubuntu-24.04", base), ("rust", rust))
     previous = {name: registry.get(name) for name, _ in desired}
@@ -172,6 +181,8 @@ def promote():
     if tag != latest:
         print(f"Older release {tag}: floating aliases unchanged (newest: {latest}).")
         return
+    # Commit the coherent pair before touching convenience aliases.
+    publish_pair_pointer(registry, rust)
     floating_pair(registry, base, rust)
 
 

@@ -516,7 +516,23 @@ pub async fn stop_orphan(identity: ProcessIdentity) -> Result<()> {
     anyhow::bail!("Process {pid} is still running after termination")
 }
 
+pub const NATIVE_SCRIPT_PENDING: &str = ".homerun-native-script-pending";
+
+/// A failed script can leave descendants whose executables do not match the runner.
+pub fn ensure_native_script_clear(runner_dir: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(runner_dir.join(NATIVE_SCRIPT_PENDING)) {
+        Ok(_) => anyhow::bail!(
+            "Native script cleanup unconfirmed in {}; verify remaining processes and explicitly clear {} before retrying",
+            runner_dir.display(),
+            NATIVE_SCRIPT_PENDING
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("Cannot inspect native script ownership marker"),
+    }
+}
+
 pub async fn kill_orphaned_processes(runner_dir: &Path) -> Result<()> {
+    ensure_native_script_clear(runner_dir)?;
     for identity in discover_runner_processes(runner_dir).await? {
         stop_orphan(identity).await?;
     }

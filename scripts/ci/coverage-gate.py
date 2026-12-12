@@ -60,6 +60,8 @@ def validate(actual, baseline):
                 raise ValueError(f"{suite}/{metric}: invalid baseline counts")
             hit, total = actual[suite][metric]
             old_hit, old_total = previous
+            if metric == "lines" and old_total == 0:
+                raise ValueError(f"{suite}: reviewed baseline must contain measured lines")
             if old_total and (not total or Fraction(hit, total) < Fraction(old_hit, old_total)):
                 failures.append(f"{suite}/{metric}: coverage regressed ({hit}/{total} vs {old_hit}/{old_total})")
     if failures:
@@ -73,10 +75,22 @@ def main():
     parser.add_argument("--baseline", required=True, type=Path)
     parser.add_argument("--candidate", required=True, type=Path)
     parser.add_argument("--require-baseline", action="store_true")
+    parser.add_argument("--revision", help="Exact Git revision for measurement provenance")
     args = parser.parse_args()
     actual = {suite: read_lcov(getattr(args, suite)) for suite in SUITES}
     args.candidate.parent.mkdir(parents=True, exist_ok=True)
     args.candidate.write_text(json.dumps(actual, indent=2) + "\n", encoding="utf-8")
+    if args.revision:
+        import hashlib
+        import re
+        if not re.fullmatch(r"[0-9a-f]{40}", args.revision):
+            raise ValueError("Invalid coverage source revision")
+        evidence = {"revision": args.revision, "reports": {
+            suite: hashlib.sha256(getattr(args, suite).read_bytes()).hexdigest()
+            for suite in SUITES
+        }}
+        args.candidate.with_name("measurement-provenance.json").write_text(
+            json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
     for suite, metrics in actual.items():
         print(suite + ": " + ", ".join(
             f"{metric} {hit}/{total} ({hit/total:.2%})" if total else f"{metric} unavailable"

@@ -5,7 +5,10 @@ use std::path::Path;
 use std::process::Stdio;
 use tokio::process::Command;
 
-use crate::platform::process::{config_script, spawn_owned, run_script, OwnedChild};
+use crate::platform::process::{
+    config_script, ensure_native_script_clear, run_script, spawn_owned, OwnedChild,
+    NATIVE_SCRIPT_PENDING,
+};
 use crate::platform::shell::SHELL_PATH;
 
 pub use crate::platform::process::{find_runner_pid, kill_orphaned_processes};
@@ -73,6 +76,36 @@ async fn run_script_bounded(command: &mut Command, deadline: Duration) -> Result
     }
 }
 
+/// Persistent admission guard. Cancellation and uncertain cleanup leave it intact.
+struct NativeScriptGuard {
+    path: std::path::PathBuf,
+}
+
+impl NativeScriptGuard {
+    fn begin(directory: &Path) -> Result<Self> {
+        use std::io::Write;
+        ensure_native_script_clear(directory)?;
+        let path = directory.join(NATIVE_SCRIPT_PENDING);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .context("Cannot reserve native script ownership")?;
+        file.write_all(b"Native script operation in progress; verify process cleanup before removal.\n")?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        std::fs::File::open(directory)?.sync_all()?;
+        Ok(Self { path })
+    }
+
+    fn complete(self) -> Result<()> {
+        std::fs::remove_file(&self.path).context("Cannot clear native script ownership marker")?;
+        #[cfg(unix)]
+        std::fs::File::open(self.path.parent().context("Missing marker parent")?)?.sync_all()?;
+        Ok(())
+    }
+}
+
 fn redact_detail(output: &ScriptOutput, token: &str) -> String {
     let detail = if !output.stderr.trim().is_empty() {
         output.stderr.trim()
@@ -92,8 +125,13 @@ pub async fn configure_runner(
     // Newer GitHub Actions runner versions may leave `.runner_migrated`
     // instead of `.runner`. Keep all stale-config cleanup in one helper so
     // every configure path handles the same complete set of files.
+    let guard = NativeScriptGuard::begin(runner_dir)?;
     let work_dir = runner_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || clean_runner_config(&work_dir)).await??;
+    let clean = tokio::task::spawn_blocking(move || clean_runner_config(&work_dir)).await?;
+    if let Err(error) = clean {
+        guard.complete()?;
+        return Err(error);
+    }
 
     let labels_str = labels.join(",");
     let dir_str = runner_dir.to_string_lossy().to_string();
@@ -120,6 +158,7 @@ pub async fn configure_runner(
         ])
         .current_dir(runner_dir);
     let output = run_script_bounded(&mut config_cmd, CONFIG_TIMEOUT).await?;
+    guard.complete()?;
 
     if !output.status.success() {
         let detail = redact_detail(&output, token);
@@ -189,6 +228,7 @@ where F: FnMut() -> Fut,
 }
 
 pub async fn start_runner(runner_dir: &Path) -> Result<OwnedChild> {
+    ensure_native_script_clear(runner_dir)?;
     let dir_str = runner_dir.to_string_lossy().to_string();
     let mut cmd = Command::new(runner_dir.join(run_script()));
     cmd.current_dir(runner_dir)
@@ -230,7 +270,9 @@ pub async fn remove_runner(runner_dir: &Path, token: &str) -> Result<()> {
     let script = config_script();
     let mut command = Command::new(runner_dir.join(&script));
     command.args(["remove", "--token", token]).current_dir(runner_dir);
+    let guard = NativeScriptGuard::begin(runner_dir)?;
     let output = run_script_bounded(&mut command, CONFIG_TIMEOUT).await?;
+    guard.complete()?;
 
     if !output.status.success() {
         let detail = redact_detail(&output, token);
@@ -247,6 +289,26 @@ pub async fn remove_runner(runner_dir: &Path, token: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_script_reservation_blocks_reentry_until_explicit_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = NativeScriptGuard::begin(dir.path()).unwrap();
+        assert!(NativeScriptGuard::begin(dir.path()).is_err());
+        drop(guard);
+        assert!(ensure_native_script_clear(dir.path()).is_err());
+        std::fs::remove_file(dir.path().join(NATIVE_SCRIPT_PENDING)).unwrap();
+        NativeScriptGuard::begin(dir.path()).unwrap().complete().unwrap();
+        assert!(ensure_native_script_clear(dir.path()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn pending_script_prevents_native_cleanup_and_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = NativeScriptGuard::begin(dir.path()).unwrap();
+        assert!(kill_orphaned_processes(dir.path()).await.is_err());
+        assert!(start_runner(dir.path()).await.is_err());
+    }
 
     #[tokio::test]
     async fn capture_drains_large_output_with_bounded_memory() {
