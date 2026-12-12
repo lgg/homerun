@@ -52,6 +52,24 @@ runs:
       run: |
         mkdir -p "$RUNNER_TEMP/homerun-coverage"
         cargo llvm-cov --locked --workspace --all-targets --no-fail-fast --lcov --output-path "$RUNNER_TEMP/homerun-coverage/"workspace.info
+    - name: Exercise delegated Linux process containment
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Run the actual ignored acceptance fixture inside a transient,
+        # delegated service as the runner account, not as root.
+        sudo systemd-run --wait --pipe --collect \
+          --property=Delegate=yes --property=User="$(id -un)" \
+          --property=WorkingDirectory="$GITHUB_WORKSPACE" \
+          --setenv="PATH=$PATH" --setenv="HOME=$HOME" \
+          --setenv="CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
+          --setenv="RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+          bash -c 'set -euo pipefail
+            cg=$(sed -n "s/^0:://p" /proc/self/cgroup)
+            test -n "$cg"
+            export HOMERUN_CGROUP_ROOT="/sys/fs/cgroup$cg"
+            cargo test --locked -p homerund linux_delegated_cgroup_cleans_untagged_detached_child -- --ignored --nocapture'
     - name: Run Rust tests on other platforms
       if: runner.os != 'Linux'
       shell: bash

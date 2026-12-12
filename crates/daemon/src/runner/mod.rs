@@ -798,7 +798,10 @@ impl RunnerManager {
                     Ok(identity) => break identity,
                     Err(error) => {
                         tracing::warn!(runner_id = %rid, %error, "Cannot identify reattached process");
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        tokio::select! {
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                            _ = kill_signal.notified() => { break None; }
+                        }
                     }
                 }
             };
@@ -2277,6 +2280,13 @@ impl RunnerManager {
             None
         };
 
+        // Prove native ownership is clear before copying any runner files
+        // or modifying registration. Missing configuration is not proof of
+        // absence of an old runner.
+        if config.mode != RunnerMode::Container {
+            kill_orphaned_processes(&config.work_dir).await?;
+        }
+
         if !already_configured {
             // First-time setup: download binary and copy to work_dir. Container
             // runners always need the Linux build — even bind-mounted into a
@@ -2306,13 +2316,6 @@ impl RunnerManager {
 
         if let Some((_, arch)) = &resolved_image {
             docker::verify_listener_arch(&config.work_dir, arch)?;
-        }
-
-        // Kill any orphaned runner processes from a previous daemon session
-        // BEFORE reconfiguring, so the old process releases the GitHub session.
-        // Not applicable to container runners — nothing native was ever spawned.
-        if config.mode != RunnerMode::Container {
-            kill_orphaned_processes(&config.work_dir).await?;
         }
 
         let gh = GitHubClient::new(Some(auth_token.to_string()))?;

@@ -702,6 +702,19 @@ impl NativeRunScope {
         Ok(Self { path, id })
     }
 
+    /// Only call this when no child was ever launched or its entire
+    /// ownership has been conclusively cleaned. An admission failure must
+    /// not certify an older, unrelated legacy migration.
+    fn abandon_unstarted(&self) -> Result<()> {
+        let directory = self.path.parent().context("Missing native ownership directory")?;
+        anyhow::ensure!(
+            read_native_run_scope(directory)?.as_deref() == Some(self.id.as_str()),
+            "Native runtime ownership changed during admission rollback"
+        );
+        std::fs::remove_file(&self.path)?;
+        crate::persistence::sync_parent(&self.path)
+    }
+
     fn complete(&self) -> Result<()> {
         let directory = self.path.parent().context("Missing native ownership directory")?;
         let current = read_native_run_scope(directory)?;
@@ -1214,7 +1227,8 @@ mod windows_job {
         Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
         System::{
             Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32},
-            JobObjects::{AssignProcessToJobObject, CreateJobObjectW, OpenJobObjectW, IsProcessInJob, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject, JOB_OBJECT_QUERY, JOB_OBJECT_TERMINATE, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE},
+            JobObjects::{AssignProcessToJobObject, CreateJobObjectW, OpenJobObjectW, IsProcessInJob, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE},
+            SystemServices::{JOB_OBJECT_QUERY, JOB_OBJECT_TERMINATE},
             Threading::{OpenProcess, OpenThread, ResumeThread, GetProcessIdOfThread, WaitForSingleObject, PROCESS_SET_QUOTA, PROCESS_TERMINATE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, THREAD_SUSPEND_RESUME, THREAD_QUERY_LIMITED_INFORMATION, CREATE_SUSPENDED, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW},
         },
     };
@@ -1389,6 +1403,10 @@ mod windows_job {
 
     fn spawn_suspended(command: &mut tokio::process::Command, scope: Option<&str>, preserve: bool) -> Result<super::OwnedChild> {
         let job = Job::new(scope)?;
+        spawn_in_job(command, job, preserve)
+    }
+
+    fn spawn_in_job(command: &mut tokio::process::Command, job: Job, preserve: bool) -> Result<super::OwnedChild> {
         command.creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP).kill_on_drop(!preserve);
         let mut child = command.spawn()?;
         if let Err(error) = job.assign(child.id().context("Missing suspended runner PID")?) {
@@ -1413,8 +1431,32 @@ mod windows_job {
         preserve: bool,
     ) -> Result<super::OwnedChild> {
         use tokio::io::AsyncReadExt;
-        let mut owned = spawn_suspended(command, Some(&ownership.id), preserve)?;
-        let pid = owned.id().context("Missing suspended root")?;
+        let job = match Job::new(Some(&ownership.id)) {
+            Ok(job) => job,
+            Err(error) => {
+                ownership.abandon_unstarted()?;
+                return Err(error);
+            }
+        };
+        command.creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP).kill_on_drop(!preserve);
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                ownership.abandon_unstarted()?;
+                return Err(error.into());
+            }
+        };
+        let pid = child.id().context("Missing suspended root")?;
+        if let Err(error) = job.assign(pid) {
+            // The unassigned root was never resumed. Only release the record
+            // after its exit is observed, not merely after start_kill.
+            child.start_kill().context("Cannot terminate unassigned suspended root")?;
+            tokio::time::timeout(Duration::from_secs(10), child.wait())
+                .await.context("Unassigned suspended root termination unconfirmed")??;
+            ownership.abandon_unstarted()?;
+            return Err(error);
+        }
+        let mut owned = super::OwnedChild { child, job, runtime: None };
         let scope = ownership.id.clone();
         let result: Result<()> = async {
             // Publish only after assignment and before allowing the root to
@@ -1452,11 +1494,12 @@ mod windows_job {
             Ok(())
         }.await;
         if let Err(error) = result {
-            // Terminate the entire assigned Job, even if the guardian has
-            // acquired an independent handle. Preserve the durable record.
+            // A successful Job termination confirms the entire assigned tree
+            // is gone, including a root resumed by a guardian.
             if let Err(cleanup) = owned.job.terminate().await {
                 return Err(error.context(format!("Windows Job cleanup unconfirmed: {cleanup:#}")));
             }
+            ownership.abandon_unstarted()?;
             return Err(error);
         }
         owned.runtime = Some(ownership);
@@ -1558,10 +1601,20 @@ pub async fn spawn_owned_runtime(
     {
         let _ = preserve;
         #[cfg(target_os = "linux")]
-        native_cgroup::prepare(command, directory, &ownership.id)?;
+        let prepared = native_cgroup::prepare(command, directory, &ownership.id);
         #[cfg(target_os = "macos")]
-        macos_lineage::prepare(directory, &ownership.id)?;
-        let mut child = spawn_owned_scoped(command, &ownership.id)?;
+        let prepared = macos_lineage::prepare(directory, &ownership.id);
+        if let Err(error) = prepared {
+            rollback_unstarted_runtime(directory, &ownership).await?;
+            return Err(error);
+        }
+        let mut child = match spawn_owned_scoped(command, &ownership.id) {
+            Ok(child) => child,
+            Err(error) => {
+                rollback_unstarted_runtime(directory, &ownership).await?;
+                return Err(error);
+            }
+        };
         #[cfg(target_os = "macos")]
         {
             let capture = child.id().context("Missing native runtime root")
@@ -1582,6 +1635,17 @@ pub async fn spawn_owned_runtime(
         child.runtime = Some(ownership);
         Ok(child)
     }
+}
+
+#[cfg(unix)]
+async fn rollback_unstarted_runtime(directory: &Path, ownership: &NativeRunScope) -> Result<()> {
+    // No executable has been admitted. Linux's pre-exec failure is reported
+    // by spawn after the failed child is collected.
+    #[cfg(target_os = "linux")]
+    native_cgroup::cleanup(directory, &ownership.id).await?;
+    #[cfg(target_os = "macos")]
+    macos_lineage::rollback_unstarted(directory, &ownership.id)?;
+    ownership.abandon_unstarted()
 }
 
 #[cfg(windows)]
@@ -1759,6 +1823,19 @@ mod tests {
         assert!(environment_contains_scope(b"OTHER=x\0HOMERUN_PROCESS_SCOPE=fixture\0", "fixture"));
         assert!(!environment_contains_scope(b"OTHER=HOMERUN_PROCESS_SCOPE=fixture\0", "fixture"));
         assert!(!environment_contains_scope(b"HOMERUN_PROCESS_SCOPE=fixture2\0", "fixture"));
+    }
+
+    #[tokio::test]
+    async fn missing_executable_does_not_leave_runtime_admission_fence() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut command = tokio::process::Command::new(directory.path().join("nonexistent-runner-fixture"));
+        assert!(spawn_owned_runtime(&mut command, directory.path(), false).await.is_err());
+        assert!(read_native_run_scope(directory.path()).unwrap().is_none());
+        assert!(migration_status(directory.path()).unwrap().is_none());
+        #[cfg(target_os = "macos")]
+        macos_lineage::ensure_no_record(directory.path()).unwrap();
+        #[cfg(target_os = "linux")]
+        native_cgroup::ensure_no_record(directory.path()).unwrap();
     }
 
     #[tokio::test]

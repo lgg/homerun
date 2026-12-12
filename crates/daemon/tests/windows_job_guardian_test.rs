@@ -14,8 +14,9 @@ use windows_sys::Win32::{
             QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
             JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
             JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_QUERY, JOB_OBJECT_TERMINATE,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         },
+        SystemServices::{JOB_OBJECT_QUERY, JOB_OBJECT_TERMINATE},
         Threading::{
             OpenProcess, CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED,
             PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,

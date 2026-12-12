@@ -163,6 +163,14 @@ pub(super) async fn cleanup(directory: &Path, scope: &str) -> Result<()> {
     }
 }
 
+pub(super) fn rollback_unstarted(directory: &Path, scope: &str) -> Result<()> {
+    if let Some(record) = read(directory, scope)? {
+        anyhow::ensure!(record.known.is_empty(), "Darwin root identity already committed");
+        finish(directory, scope)?;
+    }
+    Ok(())
+}
+
 pub(super) fn finish(directory: &Path, scope: &str) -> Result<()> {
     if read(directory, scope)?.is_some() {
         let path = directory.join(RECORD);
