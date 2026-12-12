@@ -552,6 +552,9 @@ impl RunnerManager {
             // A pending configuration/removal must not be mistaken for an
             // offline runner, or for a service that is safe to reattach.
             crate::platform::process::recover_pending_native_script(&config.work_dir).await?;
+            crate::platform::process::prepare_legacy_native_migration(
+                &config.work_dir, was_running || may_have_process,
+            ).await?;
             if config.mode == RunnerMode::Service {
                 match find_runner_pid(&config.work_dir).await? {
                     Some(pid) if was_running => return Ok((RunnerState::Online, Some(pid))),

@@ -1,6 +1,9 @@
 use anyhow::{Context, Result};
 use std::path::Path;
 
+#[cfg(target_os = "linux")]
+mod native_cgroup;
+
 // ── Script name helpers ──────────────────────────────────────────────
 
 #[cfg(unix)]
@@ -176,7 +179,7 @@ pub async fn find_runner_pid(runner_dir: &Path) -> Result<Option<u32>> {
             if !identity.is_current().await? {
                 continue;
             }
-            if !native_scope_member(identity.pid, &scope)? {
+            if !runtime_scope_member(runner_dir, identity.pid, &scope)? {
                 if identity.is_current().await? {
                     anyhow::bail!("Cannot verify native runner ownership for PID {}", identity.pid);
                 }
@@ -231,7 +234,7 @@ pub async fn runner_process_identity(
         if !identity.is_current().await? {
             return Ok(None);
         }
-        anyhow::ensure!(native_scope_member(pid, &scope)?, "Reattached listener ownership changed");
+        anyhow::ensure!(runtime_scope_member(runner_dir, pid, &scope)?, "Reattached listener ownership changed");
         if !identity.is_current().await? {
             return Ok(None);
         }
@@ -592,6 +595,43 @@ pub fn ensure_native_script_clear(runner_dir: &Path) -> Result<()> {
 }
 
 const NATIVE_RUN_SCOPE: &str = ".homerun-native-run-scope";
+const NATIVE_LEGACY_MIGRATION: &str = ".homerun-native-migration";
+
+fn migration_status(directory: &Path) -> Result<Option<String>> {
+    let path = directory.join(NATIVE_LEGACY_MIGRATION);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => anyhow::ensure!(meta.is_file() && !meta.file_type().is_symlink() && meta.len() <= 64,
+            "Invalid native migration record"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let status = std::fs::read_to_string(path)?;
+    anyhow::ensure!(matches!(status.as_str(), "pending-v1\n" | "confirmed-v1\n"), "Invalid native migration status");
+    Ok(Some(status))
+}
+
+fn ensure_legacy_native_clear(directory: &Path) -> Result<()> {
+    anyhow::ensure!(migration_status(directory)?.as_deref() != Some("pending-v1\n"),
+        "Legacy native ownership is unconfirmed in {}; stop the previous runner and all its job processes, then explicitly confirm migration in {}",
+        directory.display(), NATIVE_LEGACY_MIGRATION);
+    Ok(())
+}
+
+/// Older active snapshots contain no durable tree identity. An empty
+/// executable-name scan cannot establish that their descendants are gone.
+pub async fn prepare_legacy_native_migration(directory: &Path, previous_activity: bool) -> Result<()> {
+    ensure_legacy_native_clear(directory)?;
+    if read_native_run_scope(directory)?.is_some() || migration_status(directory)?.is_some() {
+        return Ok(());
+    }
+    let identities = discover_runner_processes(directory).await?;
+    if previous_activity || !identities.is_empty() {
+        std::fs::create_dir_all(directory)?;
+        crate::persistence::atomic_write(&directory.join(NATIVE_LEGACY_MIGRATION), b"pending-v1\n", Some(0o600))?;
+        ensure_legacy_native_clear(directory)?;
+    }
+    Ok(())
+}
 #[cfg(unix)]
 const PROCESS_SCOPE_ENV: &str = "HOMERUN_PROCESS_SCOPE";
 
@@ -607,6 +647,9 @@ impl NativeRunScope {
     fn begin(directory: &Path) -> Result<Self> {
         use std::io::Write;
         ensure_native_script_clear(directory)?;
+        ensure_legacy_native_clear(directory)?;
+        #[cfg(target_os = "linux")]
+        native_cgroup::ensure_no_record(directory)?;
         let path = directory.join(NATIVE_RUN_SCOPE);
         let id = uuid::Uuid::new_v4().to_string();
         let mut file = std::fs::OpenOptions::new()
@@ -625,7 +668,12 @@ impl NativeRunScope {
         let directory = self.path.parent().context("Missing native ownership directory")?;
         let current = read_native_run_scope(directory)?;
         match current.as_deref() {
-            Some(id) if id == self.id => std::fs::remove_file(&self.path)?,
+            Some(id) if id == self.id => {
+                // Commit the migration/version stamp before removing active
+                // ownership. A crash between the two cannot lose the scope.
+                crate::persistence::atomic_write(&directory.join(NATIVE_LEGACY_MIGRATION), b"confirmed-v1\n", Some(0o600))?;
+                std::fs::remove_file(&self.path)?;
+            },
             None => {},
             _ => anyhow::bail!("Native runtime ownership changed during cleanup"),
         }
@@ -1003,10 +1051,28 @@ pub async fn recover_pending_native_script(runner_dir: &Path) -> Result<()> {
     ensure_native_script_clear(runner_dir)
 }
 
+#[cfg(unix)]
+fn runtime_scope_member(directory: &Path, pid: u32, scope: &str) -> Result<bool> {
+    #[cfg(target_os = "linux")]
+    if let Some(member) = native_cgroup::member(directory, scope, pid)? {
+        return Ok(member);
+    }
+    #[cfg(target_os = "macos")]
+    let _ = directory;
+    native_scope_member(pid, scope)
+}
+
 pub async fn kill_orphaned_processes(runner_dir: &Path) -> Result<()> {
     ensure_native_script_clear(runner_dir)?;
+    ensure_legacy_native_clear(runner_dir)?;
     let identities = discover_runner_processes(runner_dir).await?;
     let Some(scope) = read_native_run_scope(runner_dir)? else {
+        #[cfg(target_os = "linux")]
+        native_cgroup::ensure_no_record(runner_dir)?;
+        if !identities.is_empty() && migration_status(runner_dir)?.is_none() {
+            crate::persistence::atomic_write(&runner_dir.join(NATIVE_LEGACY_MIGRATION), b"pending-v1\n", Some(0o600))?;
+            ensure_legacy_native_clear(runner_dir)?;
+        }
         anyhow::ensure!(identities.is_empty(), "Legacy native processes remain in {}; ownership cannot be proven, stop the runner and its jobs externally before retrying", runner_dir.display());
         return Ok(());
     };
@@ -1016,12 +1082,15 @@ pub async fn kill_orphaned_processes(runner_dir: &Path) -> Result<()> {
         #[cfg(target_os = "macos")]
         anyhow::ensure!(supports_live_native_reattachment(), "Previous macOS runtime ownership cannot be recovered on this system; independently confirm cleanup before clearing its record");
         for identity in identities {
-            if identity.is_current().await? && !native_scope_member(identity.pid, &scope)? {
+            if identity.is_current().await? && !runtime_scope_member(runner_dir, identity.pid, &scope)? {
                 anyhow::bail!("Unverified legacy native process {} remains in {}", identity.pid, runner_dir.display());
             }
         }
         #[cfg(target_os = "linux")]
-        cleanup_linux_scope(&scope).await?;
+        {
+            native_cgroup::cleanup(runner_dir, &scope).await?;
+            cleanup_linux_scope(&scope).await?;
+        }
         #[cfg(target_os = "macos")]
         cleanup_macos_scope(&scope).await?;
         anyhow::ensure!(discover_runner_processes(runner_dir).await?.is_empty(), "Runner processes remain in {}", runner_dir.display());
@@ -1415,6 +1484,8 @@ pub async fn spawn_owned_runtime(
     #[cfg(unix)]
     {
         let _ = preserve;
+        #[cfg(target_os = "linux")]
+        native_cgroup::prepare(command, directory, &ownership.id)?;
         let mut child = spawn_owned_scoped(command, &ownership.id)?;
         child.runtime = Some(ownership);
         Ok(child)
@@ -1438,7 +1509,12 @@ impl OwnedChild {
             // Retry scope cleanup even if a previous supervision call already
             // reaped the leader. Session membership alone misses setsid().
             #[cfg(target_os = "linux")]
-            cleanup_linux_scope(&self.scope).await?;
+            {
+                if let Some(ownership) = self.runtime.as_ref() {
+                    native_cgroup::cleanup(ownership.path.parent().context("Missing ownership directory")?, &self.scope).await?;
+                }
+                cleanup_linux_scope(&self.scope).await?;
+            }
             #[cfg(target_os = "macos")]
             cleanup_macos_scope(&self.scope).await?;
             status
@@ -1582,6 +1658,23 @@ mod tests {
         assert!(environment_contains_scope(b"OTHER=x\0HOMERUN_PROCESS_SCOPE=fixture\0", "fixture"));
         assert!(!environment_contains_scope(b"OTHER=HOMERUN_PROCESS_SCOPE=fixture\0", "fixture"));
         assert!(!environment_contains_scope(b"HOMERUN_PROCESS_SCOPE=fixture2\0", "fixture"));
+    }
+
+    #[tokio::test]
+    async fn legacy_active_snapshot_requires_explicit_migration_confirmation() {
+        let directory = tempfile::tempdir().unwrap();
+        assert!(prepare_legacy_native_migration(directory.path(), true).await.is_err());
+        assert_eq!(migration_status(directory.path()).unwrap().as_deref(), Some("pending-v1\n"));
+        assert!(prepare_legacy_native_migration(directory.path(), false).await.is_err());
+        assert!(NativeRunScope::begin(directory.path()).is_err());
+        assert!(kill_orphaned_processes(directory.path()).await.is_err());
+        // Model the administrator's explicit confirmation after inspecting
+        // all legacy processes. This fixture has no real legacy processes.
+        std::fs::write(directory.path().join(NATIVE_LEGACY_MIGRATION), b"confirmed-v1\n").unwrap();
+        prepare_legacy_native_migration(directory.path(), true).await.unwrap();
+        let ownership = NativeRunScope::begin(directory.path()).unwrap();
+        ownership.complete().unwrap();
+        prepare_legacy_native_migration(directory.path(), true).await.unwrap();
     }
 
     #[test]
