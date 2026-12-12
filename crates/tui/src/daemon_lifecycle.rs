@@ -4,9 +4,7 @@ use std::time::Duration;
 use std::os::unix::process::CommandExt;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-#[cfg(test)]
-use std::process::Child;
+use std::process::{Child, Command, Stdio};
 
 use anyhow::{bail, Context, Result};
 
@@ -35,71 +33,12 @@ fn classify_shutdown_error(message: &str, daemon_healthy: bool) -> ShutdownError
 
 #[cfg(unix)]
 fn configure_spawned_daemon(command: &mut Command) {
-    // Give the daemon its own process group so failed startup cleanup can
-    // terminate any runner children it spawned before becoming healthy.
+    // Detach the daemon from the CLI's terminal process group.
     command.process_group(0);
 }
 
 #[cfg(windows)]
 fn configure_spawned_daemon(_command: &mut Command) {}
-
-#[cfg(all(test, unix))]
-fn terminate_daemon_process_tree(child: &mut Child) -> Result<()> {
-    let pid = child.id() as i32;
-    // The daemon was spawned in its own process group, so a negative PID targets
-    // the whole startup tree instead of only the homerund parent process.
-    unsafe extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    let result = unsafe { kill(-pid, 9) };
-    if result != 0
-        && child
-            .try_wait()
-            .context("Failed to inspect homerund after process-group cleanup")?
-            .is_none()
-    {
-        return Err(std::io::Error::last_os_error())
-            .context("Failed to terminate timed-out homerund process group");
-    }
-    Ok(())
-}
-
-#[cfg(all(test, windows))]
-fn terminate_daemon_process_tree(child: &mut Child) -> Result<()> {
-    let pid = child.id().to_string();
-    let status = Command::new("taskkill")
-        .args(["/T", "/F", "/PID", &pid])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .context("Failed to invoke taskkill for timed-out homerund process tree")?;
-    if !status.success()
-        && child
-            .try_wait()
-            .context("Failed to inspect homerund after taskkill")?
-            .is_none()
-    {
-        bail!("taskkill failed to terminate timed-out homerund process tree");
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-fn terminate_spawned_daemon(child: &mut Child) -> Result<()> {
-    if child
-        .try_wait()
-        .context("Failed to inspect spawned homerund process")?
-        .is_some()
-    {
-        return Ok(());
-    }
-    terminate_daemon_process_tree(child)?;
-    child
-        .wait()
-        .context("Failed to reap timed-out homerund process")?;
-    Ok(())
-}
 
 #[cfg(unix)]
 fn socket_path_from_home(home: Option<PathBuf>) -> Result<PathBuf> {
@@ -150,10 +89,13 @@ pub async fn start_daemon() -> Result<()> {
         .spawn()
         .context("Failed to spawn homerund")?;
 
+    wait_for_startup(&client, &mut child, deadline).await
+}
+
+async fn wait_for_startup(client: &DaemonClient, child: &mut Child, deadline: tokio::time::Instant) -> Result<()> {
     loop {
-        if matches!(tokio::time::timeout_at(deadline, client.health()).await, Ok(Ok(_))) {
-            // The daemon now owns its own lifetime. Dropping the Child handle is
-            // intentional here; only failed starts are cleaned up by this CLI.
+        let probe_deadline = deadline.min(tokio::time::Instant::now() + Duration::from_millis(500));
+        if matches!(tokio::time::timeout_at(probe_deadline, client.health()).await, Ok(Ok(_))) {
             return Ok(());
         }
 
@@ -184,15 +126,14 @@ pub async fn stop_daemon() -> Result<()> {
         bail!("Daemon is not running (no socket file)");
     }
 
-    #[cfg(windows)]
-    if !is_daemon_running().await {
-        bail!("Daemon is not running");
-    }
-
     #[cfg(unix)]
     let client = DaemonClient::new(socket.clone());
     #[cfg(windows)]
     let client = DaemonClient::default_socket()?;
+    #[cfg(windows)]
+    if !client.socket_exists() {
+        bail!("Daemon is not running");
+    }
 
     let active_runners = match client.shutdown().await {
         Ok(count) => count,
@@ -273,8 +214,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn cleanup_accepts_already_exited_child() {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_reports_already_exited_child() {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("--list")
             .stdin(Stdio::null())
@@ -283,33 +225,35 @@ mod tests {
             .spawn()
             .unwrap();
         child.wait().unwrap();
-        terminate_spawned_daemon(&mut child).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let client = DaemonClient::new(dir.path().join("missing.sock"));
+        let error = wait_for_startup(&client, &mut child, tokio::time::Instant::now() + Duration::from_secs(1)).await.unwrap_err();
+        assert!(error.to_string().contains("exited before becoming healthy"));
     }
 
-    #[test]
-    fn cleanup_terminates_running_child() {
-        #[cfg(unix)]
-        let mut command = {
-            let mut command = Command::new("sh");
-            command.args(["-c", "sleep 30"]);
-            configure_spawned_daemon(&mut command);
-            command
-        };
-        #[cfg(windows)]
-        let mut command = {
-            let mut command = Command::new("cmd");
-            command.args(["/C", "ping -n 30 127.0.0.1 >NUL"]);
-            configure_spawned_daemon(&mut command);
-            command
-        };
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_timeout_does_not_kill_unconfirmed_daemon() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exec sleep 30"]);
+        configure_spawned_daemon(&mut command);
         let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        terminate_spawned_daemon(&mut child).unwrap();
-        assert!(child.try_wait().unwrap().is_some());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let client = DaemonClient::new(path);
+        let result = wait_for_startup(&client, &mut child, tokio::time::Instant::now() + Duration::from_millis(50)).await;
+        let alive = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(listener);
+        assert!(alive);
+        assert!(result.unwrap_err().to_string().contains("not confirmed"));
     }
 
     #[cfg(unix)]

@@ -3,6 +3,8 @@ use std::sync::Arc;
 
 use crate::api::{service as api_service, updates as api_updates};
 use anyhow::Result;
+#[cfg(unix)]
+use anyhow::Context;
 use axum::{
     routing::{delete, get, patch, post},
     Json, Router,

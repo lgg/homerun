@@ -513,7 +513,7 @@ mod windows_job {
         System::{
             Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32},
             JobObjects::{AssignProcessToJobObject, CreateJobObjectW, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE},
-            Threading::{OpenProcess, OpenThread, ResumeThread, PROCESS_SET_QUOTA, PROCESS_TERMINATE, THREAD_SUSPEND_RESUME, CREATE_SUSPENDED, CREATE_NEW_PROCESS_GROUP},
+            Threading::{OpenProcess, OpenThread, ResumeThread, GetProcessIdOfThread, PROCESS_SET_QUOTA, PROCESS_TERMINATE, THREAD_SUSPEND_RESUME, THREAD_QUERY_LIMITED_INFORMATION, CREATE_SUSPENDED, CREATE_NEW_PROCESS_GROUP},
         },
     };
 
@@ -565,7 +565,8 @@ mod windows_job {
             if error.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
                 return Err(error).context("Cannot enumerate suspended runner thread");
             }
-            let thread = owned(unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, thread_id.context("Missing suspended runner thread")?) })?;
+            let thread = owned(unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION, 0, thread_id.context("Missing suspended runner thread")?) })?;
+            anyhow::ensure!(unsafe { GetProcessIdOfThread(thread.as_raw_handle()) } == pid, "Suspended runner thread identity changed");
             let previous = unsafe { ResumeThread(thread.as_raw_handle()) };
             anyhow::ensure!(previous == 1, "Cannot resume owned runner thread (suspend count {previous})");
             Ok(())

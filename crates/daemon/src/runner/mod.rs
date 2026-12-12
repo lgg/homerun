@@ -681,20 +681,7 @@ impl RunnerManager {
                 for (runner_id, entries) in &hist {
                     if let Some(last) = entries.last() {
                         if let Some(r) = runners.get_mut(runner_id) {
-                            let duration_secs =
-                                (last.completed_at - last.started_at).num_seconds().max(0) as u64;
-                            r.last_completed_job = Some(types::CompletedJob {
-                                job_name: last.job_name.clone(),
-                                succeeded: last.succeeded,
-                                completed_at: last.completed_at,
-                                duration_secs,
-                                branch: last.branch.clone(),
-                                pr_number: last.pr_number,
-                                run_url: last.run_url.clone(),
-                                error_message: last.error_message.clone(),
-                                latest_attempt: None,
-                run_attempt: last.run_attempt,
-                            });
+                            r.last_completed_job = Some(history::completed_job(last));
                         }
                     }
                 }
@@ -985,11 +972,11 @@ impl RunnerManager {
                             .filter(|r| r.state == RunnerState::Busy).and_then(|r| r.job_started_at) else { continue; };
                         // Capture steps before stopping the watcher
                         let steps = step_watcher
-                            .get_steps(runner_id)
+                            .get_steps_for_job(runner_id, completing_job)
                             .await
                             .map(|s| s.steps)
                             .unwrap_or_default();
-                        step_watcher.stop_watching(runner_id).await;
+                        step_watcher.stop_watching_for_job(runner_id, completing_job).await;
 
                         // Fetch job context if the poller didn't get it in time
                         let fetched_ctx = {
@@ -1085,7 +1072,7 @@ impl RunnerManager {
                                     error_message: error_message.clone(),
                                     steps,
                                     latest_attempt: None,
-                run_attempt: r.job_context.as_ref().and_then(|context| context.run_attempt),
+                                    run_attempt: r.job_context.as_ref().and_then(|context| context.run_attempt),
                                     job_number: 0,
                                 };
 
@@ -2506,11 +2493,11 @@ impl RunnerManager {
                             let Some(completing_job) = runners.read().await.get(&rid)
                                 .filter(|r| r.state == RunnerState::Busy && r.started_at == Some(process_started_at)).and_then(|r| r.job_started_at) else { continue; };
                             let steps_data = step_watcher
-                                .get_steps(&rid)
+                                .get_steps_for_job(&rid, completing_job)
                                 .await
                                 .map(|s| s.steps)
                                 .unwrap_or_default();
-                            step_watcher.stop_watching(&rid).await;
+                            step_watcher.stop_watching_for_job(&rid, completing_job).await;
 
                             let mut error_message = if succeeded { None } else { Some(result) };
 
@@ -2623,7 +2610,7 @@ impl RunnerManager {
                                         error_message: error_message.clone(),
                                         steps: steps_data,
                                         latest_attempt: None,
-                run_attempt: r.job_context.as_ref().and_then(|context| context.run_attempt),
+                                        run_attempt: r.job_context.as_ref().and_then(|context| context.run_attempt),
                                         job_number: 0,
                                     };
 
@@ -6004,7 +5991,7 @@ name"
             error_message: None,
             steps: vec![],
             latest_attempt: None,
-                run_attempt: None,
+            run_attempt: None,
             job_number: 0,
         };
 
@@ -6116,7 +6103,7 @@ name"
             error_message: Some("exit 1".to_string()),
             steps: vec![],
             latest_attempt: None,
-                run_attempt: None,
+            run_attempt: None,
             job_number: 1,
         };
         {
@@ -6136,7 +6123,7 @@ name"
             error_message: None,
             steps: vec![],
             latest_attempt: None,
-                run_attempt: None,
+            run_attempt: None,
             job_number: 0,
         };
 

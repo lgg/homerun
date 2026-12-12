@@ -174,6 +174,13 @@ impl WorkerLogWatcher {
         self.step_state.write().await.remove(runner_id);
     }
 
+    pub(super) async fn stop_watching_for_job(&self, runner_id: &str, started_at: DateTime<Utc>) {
+        let mut map = self.step_state.write().await;
+        if map.get(runner_id).is_some_and(|state| state.job_started_at == Some(started_at)) {
+            map.remove(runner_id);
+        }
+    }
+
     /// Poll a runner's Worker log for new step events.
     ///
     /// Returns `false` if the runner is not being watched (signal to stop polling).
@@ -379,6 +386,20 @@ fn find_latest_worker_log(work_dir: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[tokio::test]
+    async fn stale_completion_cannot_remove_new_step_watcher() {
+        let watcher = WorkerLogWatcher::new();
+        let dir = tempfile::tempdir().unwrap();
+        let first = Utc::now();
+        let next = first + chrono::Duration::seconds(1);
+        watcher.start_watching_for_job("runner", "first", dir.path(), Some(first)).await;
+        watcher.start_watching_for_job("runner", "next", dir.path(), Some(next)).await;
+        watcher.stop_watching_for_job("runner", first).await;
+        assert_eq!(watcher.get_steps_for_job("runner", next).await.unwrap().job_name, "next");
+        watcher.stop_watching_for_job("runner", next).await;
+        assert!(watcher.get_steps("runner").await.is_none());
+    }
 
     #[tokio::test]
     async fn stale_job_cannot_read_new_job_steps() {
