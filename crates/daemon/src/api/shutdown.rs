@@ -159,20 +159,37 @@ async fn drain_and_shutdown(state: &AppState, preserve_services: bool) -> anyhow
             .collect::<Vec<_>>();
         anyhow::bail!("Cannot confirm runner termination: {}", details.join("; "));
     }
-    // Do not acknowledge graceful shutdown while job history is known to be
-    // memory-only. Keep admission/recovery consistent with a failed stop.
-    if let Err(error) = state.runner_manager.retry_dirty_history().await {
-        state.runner_manager.cancel_shutdown_operation().await;
-        state.reopen_mutation_admission();
-        drop(admitted);
-        for id in stopped {
-            state.runner_manager.schedule_recovery(id);
-        }
-        return Err(error.context("Cannot persist job history; daemon remains running"));
-    }
     state.scan_state.cancel_all().await;
     state.scan_state.wait_for_commits().await;
     state.auth.cancel_pending_attempts().await;
+    // Finish producers that already observed completions, including service
+    // mode runners that survive shutdown. Hold the barrier until cancellation.
+    let history = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        state.runner_manager.drain_history_producers(),
+    ).await;
+    let history = match history {
+        Ok(mut barrier) => match state.runner_manager.retry_dirty_history().await {
+            Ok(()) => {
+                *barrier = true;
+                Ok(barrier)
+            }
+            Err(error) => Err(error.context("Cannot persist job history; daemon remains running")),
+        },
+        Err(_) => Err(anyhow::anyhow!("Timed out draining history producers; daemon remains running")),
+    };
+    let _history_barrier = match history {
+        Ok(barrier) => barrier,
+        Err(error) => {
+            state.runner_manager.cancel_shutdown_operation().await;
+            state.reopen_mutation_admission();
+            drop(admitted);
+            for id in stopped {
+                state.runner_manager.schedule_recovery(id);
+            }
+            return Err(error);
+        }
+    };
     state.shutdown.cancel();
     Ok(())
 }

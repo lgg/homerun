@@ -154,6 +154,10 @@ pub struct RunnerManager {
     pub step_log_cache: step_log_cache::StepLogCache,
     job_history: Arc<RwLock<HashMap<String, Vec<types::JobHistoryEntry>>>>,
     dirty_history: Arc<Mutex<HashSet<String>>>,
+    /// A completion holds a read permit from observation through persistence.
+    /// Shutdown takes the write permit after stops, then closes the gate only
+    /// after every admitted completion has committed or entered the dirty set.
+    history_producers: Arc<RwLock<bool>>,
     #[cfg(test)]
     _test_directory: Option<Arc<tempfile::TempDir>>,
 }
@@ -244,6 +248,7 @@ impl RunnerManager {
             step_log_cache: step_log_cache::StepLogCache::new(),
             job_history: Arc::new(RwLock::new(HashMap::new())),
             dirty_history: Arc::new(Mutex::new(HashSet::new())),
+            history_producers: Arc::new(RwLock::new(false)),
             #[cfg(test)]
             _test_directory: None,
         }
@@ -824,6 +829,9 @@ impl RunnerManager {
                 }
             }
 
+            // A completion already being correlated must finish before the
+            // monitor clears its job identity. Do not hold this across recovery.
+            let completion_barrier = manager.history_producers.write().await;
             let (exists, unexpected) = {
                 let mut runners = manager.runners.write().await;
                 if let Some(runner) = runners.get_mut(&rid) {
@@ -846,6 +854,7 @@ impl RunnerManager {
                     (false, false)
                 }
             };
+            drop(completion_barrier);
             manager.step_watcher.stop_watching(&rid).await;
             manager.processes.write().await.remove(&rid);
             if exists {
@@ -1003,6 +1012,7 @@ impl RunnerManager {
                         });
                     }
                     Some(JobEvent::Completed { succeeded, result }) => {
+                        let Some(_completion) = manager.begin_history_completion().await else { return; };
                         let Some(completing_job) = manager.runners.read().await.get(runner_id)
                             .filter(|r| r.state == RunnerState::Busy).and_then(|r| r.job_started_at) else { continue; };
                         // Capture steps before stopping the watcher
@@ -2563,6 +2573,7 @@ impl RunnerManager {
                             }
                         }
                         Some(JobEvent::Completed { succeeded, result }) => {
+                            let Some(_completion) = auth_manager_for_logs.begin_history_completion().await else { break; };
                             let Some(completing_job) = runners.read().await.get(&rid)
                                 .filter(|r| r.state == RunnerState::Busy && r.started_at == Some(process_started_at)).and_then(|r| r.job_started_at) else { continue; };
                             let steps_data = step_watcher
@@ -2845,6 +2856,7 @@ impl RunnerManager {
             // Update state before notifying stop callers. This guarantees that a
             // successful stop wait never returns while the old process is still
             // represented as running.
+            let completion_barrier = manager.history_producers.write().await;
             let unexpected = {
                 let mut runners = manager.runners.write().await;
                 if let Some(r) = runners.get_mut(&runner_id) {
@@ -2869,6 +2881,7 @@ impl RunnerManager {
                     false
                 }
             };
+            drop(completion_barrier);
             manager.step_watcher.stop_watching(&runner_id).await;
             manager.processes.write().await.remove(&runner_id);
             if let Some(runner) = manager.get(&runner_id).await {
@@ -3305,6 +3318,17 @@ impl RunnerManager {
             data: serde_json::json!({"state": state}),
             timestamp: chrono::Utc::now(),
         });
+    }
+
+    async fn begin_history_completion(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<bool>> {
+        let permit = self.history_producers.clone().read_owned().await;
+        if *permit { None } else { Some(permit) }
+    }
+
+    /// Wait for all admitted history producers. The caller owns the barrier
+    /// until shutdown either commits (set true) or aborts (drop unchanged).
+    pub(crate) async fn drain_history_producers(&self) -> tokio::sync::OwnedRwLockWriteGuard<bool> {
+        self.history_producers.clone().write_owned().await
     }
 
     /// Record a completed job in history and retry a failed persistence write.
@@ -6135,6 +6159,33 @@ name"
         manager.delete_job_history(runner_id).await.unwrap();
         manager.retry_dirty_history().await.unwrap();
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn history_shutdown_barrier_waits_for_admitted_completion_and_fences_late_producers() {
+        let manager = create_test_manager();
+        let runner = manager.create("owner/repo", None, None, None, None, None).await.unwrap();
+        let id = runner.config.id;
+        let permit = manager.begin_history_completion().await.unwrap();
+        let next = manager.clone();
+        let mut drain = tokio::spawn(async move { next.drain_history_producers().await });
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), &mut drain).await.is_err());
+        manager.record_job_history(&id, types::JobHistoryEntry {
+            job_name: "completed".into(), started_at: chrono::Utc::now(), completed_at: chrono::Utc::now(),
+            succeeded: true, branch: None, pr_number: None, run_url: None, error_message: None,
+            steps: vec![], latest_attempt: None, run_attempt: None, job_number: 0,
+        }).await;
+        drop(permit);
+        let mut barrier = tokio::time::timeout(std::time::Duration::from_secs(2), drain).await.unwrap().unwrap();
+        manager.retry_dirty_history().await.unwrap();
+        assert_eq!(history::load_all(&manager.config.history_dir()).unwrap()[&id].len(), 1);
+        // An aborted shutdown drops the write permit without changing admission.
+        drop(barrier);
+        assert!(manager.begin_history_completion().await.is_some());
+        barrier = manager.drain_history_producers().await;
+        *barrier = true;
+        drop(barrier);
+        assert!(manager.begin_history_completion().await.is_none());
     }
 
     #[tokio::test]
