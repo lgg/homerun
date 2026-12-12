@@ -72,6 +72,12 @@ pub fn start_ws_forwarding(
     refresh: Arc<Notify>,
     client: crate::client::DaemonClient,
 ) {
+    spawn_ws_forwarding(tx, refresh, client);
+}
+
+fn spawn_ws_forwarding(
+    tx: mpsc::Sender<AppEvent>, refresh: Arc<Notify>, client: crate::client::DaemonClient,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut backoff = Duration::from_secs(1);
         loop {
@@ -102,7 +108,7 @@ pub fn start_ws_forwarding(
             }
             backoff = next_backoff(backoff);
         }
-    });
+    })
 }
 
 fn next_backoff(current: Duration) -> Duration {
@@ -112,6 +118,31 @@ fn next_backoff(current: Duration) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn websocket_reconnects_after_initial_failure_and_disconnect() {
+        use futures::SinkExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.sock");
+        let (tx, rx) = mpsc::channel(8);
+        let refresh = Arc::new(Notify::new());
+        let task = spawn_ws_forwarding(tx, refresh.clone(), crate::client::DaemonClient::new(path.clone()));
+        // Initially there is no socket. The retry loop must survive this.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (first, _) = tokio::time::timeout(Duration::from_secs(4), listener.accept()).await.unwrap().unwrap();
+        let mut ws = tokio_tungstenite::accept_async(first).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), refresh.notified()).await.unwrap();
+        ws.send(WsMessage::Text("event".into())).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), refresh.notified()).await.unwrap();
+        drop(ws);
+        let (second, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+        let _second_ws = tokio_tungstenite::accept_async(second).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), refresh.notified()).await.unwrap();
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+    }
 
     #[test]
     fn reconnect_backoff_is_bounded() {

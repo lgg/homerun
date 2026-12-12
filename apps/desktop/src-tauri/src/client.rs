@@ -530,22 +530,27 @@ impl DaemonClient {
         path: &str,
         body: Option<String>,
     ) -> Result<String, String> {
+        let seconds = if method == "GET" || path.ends_with("/run-status") { 15 } else { 360 };
+        self.request_with_timeout(method, path, body, std::time::Duration::from_secs(seconds)).await
+    }
+
+    async fn request_with_timeout(
+        &self, method: &str, path: &str, body: Option<String>, timeout: std::time::Duration,
+    ) -> Result<String, String> {
         // A timed-out mutation may have been accepted by the daemon.
         // Never retry it automatically: reconcile state with a subsequent read.
         let read = async {
             let response = self.send_request(method, path, body).await?;
             let status = response.status();
-            let collected = response
-                .into_body()
+            let collected = http_body_util::Limited::new(response.into_body(), 64 * 1024 * 1024)
                 .collect()
                 .await
                 .map_err(|e| format!("Failed to read response body: {e}"))?;
             Ok::<_, String>((status, collected))
         };
         let read_only = method == "GET" || path.ends_with("/run-status");
-        let seconds = if read_only { 15 } else { 360 };
         let (status, collected) =
-            tokio::time::timeout(std::time::Duration::from_secs(seconds), read)
+            tokio::time::timeout(timeout, read)
                 .await
                 .map_err(|_| {
                     if read_only {
@@ -1022,6 +1027,41 @@ impl DaemonClient {
 mod tests {
     #[cfg(unix)]
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn request_deadline_covers_headers_and_body_without_replaying_mutations() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use std::time::Duration;
+        for send_headers in [false, true] {
+            let directory = std::env::temp_dir().join(format!("homerun-ipc-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&directory).unwrap();
+            let socket = directory.join("fixture.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = accepted.clone();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                assert!(request.starts_with(b"POST /mutation "));
+                if send_headers {
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial").await.unwrap();
+                }
+                std::future::pending::<()>().await;
+            });
+            let client = DaemonClient::new(socket);
+            let error = client.request_with_timeout("POST", "/mutation", None, Duration::from_millis(250)).await.unwrap_err();
+            assert!(error.contains("outcome unknown"));
+            assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+            server.abort();
+            let _ = server.await;
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
 
     #[cfg(unix)]
     #[test]

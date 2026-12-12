@@ -1,6 +1,6 @@
 # Audit remediation tracker — #50–#56
 
-Status: **in progress; do not merge or publish yet**. 21 implemented/unverified, 31 partial, 0 open; 0 verified complete.
+Status: **in progress; do not merge or publish yet**. 22 implemented/unverified, 30 partial, 0 open; 0 verified complete.
 
 Base: `8289bd9294b67b77b6df95ac1b7cb36ae977b275`.
 Working branch: `audit/fix-50-56`.
@@ -42,7 +42,7 @@ All 52 original acceptance items remain open in their Issues. This tracker recor
 - [ ] **53.3 — Medium — failed logout displays unauthenticated state without confirmation** — Implemented, unverified. Logout errors preserve confirmed state and reconcile; polling fenced during mutations. Added regressions for failed reconciliation, confirmed-still-authenticated, overlapping mutations and delayed refresh supersession.
 - [ ] **53.4 — Medium — native window transitions can hide the only visible window and report success** — Implemented, unverified. Activate and verify target window before hiding source; recreate missing main window and propagate hide errors. Injected transition failure regression added.
 - [ ] **53.5 — Medium — tray panel placement ignores actual monitor work area** — Partial. Monitor under tray point, physical work-area origin and monitor scale used for clamped placement; negative-coordinate tests added. Native mixed-DPI and side-taskbar verification remains.
-- [ ] **53.6 — Medium — IPC request and startup deadlines do not cover the whole operation** — Partial. Bounded request/header deadlines, absolute startup budget and strict shutdown parsing. Need stalled transport/body and unknown-outcome regressions.
+- [ ] **53.6 — Medium — IPC request and startup deadlines do not cover the whole operation** — Partial. Bounded request/header deadlines, absolute startup budget and strict shutdown parsing. Desktop and TUI request deadlines now cover bounded response collection; isolated Unix socket fixtures cover stalled headers/body and mutation unknown outcome without automatic replay. Remaining startup and native pipe validation.
 
 ## [Issue #54](https://github.com/lgg/homerun/issues/54)
 
@@ -53,7 +53,7 @@ All 52 original acceptance items remain open in their Issues. This tracker recor
 - [ ] **54.5 — Medium — one native restore error aborts the entire daemon startup** — Partial. Native restore reports per-runner errors and continues. Need mixed-result restore and ownership/termination tests.
 - [ ] **54.6 — Medium — Docker log demultiplexer stops permanently on stream or single-channel failure** — Partial. Independent cancellable channel streams, timestamp cursor with equal-timestamp replay prefix, capped reconnect backoff and explicit daemon diagnostics added. Unit regressions cover cursor, retry and channel cancellation. Real interrupted Docker stream tests, rotation/clock-discontinuity behavior and structured telemetry visibility remain.
 - [ ] **54.7 — Medium — TUI auth state is never refreshed during normal polling** — Partial. TUI polls auth state and distinguishes unknown from unauthenticated; stale polling aborted on login completion. Header regression updated; external login/logout and reconnect integration tests still needed.
-- [ ] **54.8 — Medium — TUI WebSocket never reconnects** — Partial. Single cancellable websocket retry loop, bounded exponential delay, refresh on reconnect. Backoff unit test added; disconnect/reconnect integration tests still needed.
+- [ ] **54.8 — Medium — TUI WebSocket never reconnects** — Implemented, unverified. Single cancellable websocket retry loop, bounded exponential delay, refresh on reconnect. Isolated Unix socket integration regression covers initial absence, events, disconnect/reconnect and receiver shutdown; backoff/coalescing tests retained.
 
 ## [Issue #55](https://github.com/lgg/homerun/issues/55)
 

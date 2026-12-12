@@ -493,7 +493,7 @@ impl DaemonClient {
         };
 
         let status = response.status().as_u16();
-        let collected = http_body_util::BodyExt::collect(response.into_body())
+        let collected = http_body_util::BodyExt::collect(http_body_util::Limited::new(response.into_body(), 64 * 1024 * 1024))
             .await
             .context("Failed to read response body")?;
         let bytes = collected.to_bytes();
@@ -502,13 +502,18 @@ impl DaemonClient {
     }
 
     async fn request(&self, method: &str, path: &str, body: Option<String>) -> Result<String> {
-        let timeout = if method == "GET" { 15 } else { 120 };
-        let (status_code, text) = tokio::time::timeout(
-            std::time::Duration::from_secs(timeout),
-            self.send_request(method, path, body),
-        )
-        .await
-        .context("Daemon request timed out; operation result is unknown")??;
+        let timeout = if method == "GET" { 15 } else { 360 };
+        self.request_with_timeout(method, path, body, std::time::Duration::from_secs(timeout)).await
+    }
+
+    async fn request_with_timeout(&self, method: &str, path: &str, body: Option<String>, timeout: std::time::Duration) -> Result<String> {
+        let (status_code, text) = tokio::time::timeout(timeout, self.send_request(method, path, body))
+            .await
+            .with_context(|| if method == "GET" {
+                format!("Daemon request timed out: {path}")
+            } else {
+                format!("Daemon request timed out: {path}; outcome unknown, refresh state before retrying")
+            })??;
         let status = hyper::StatusCode::from_u16(status_code)
             .unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
 
@@ -854,6 +859,30 @@ mod tests {
         assert!(error
             .to_string()
             .contains("Cannot determine home directory"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn request_deadline_includes_stalled_response_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("fixture.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial").await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let client = DaemonClient::new(socket);
+        let error = client.request_with_timeout("GET", "/health", None, std::time::Duration::from_millis(250)).await.unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        assert!(!error.to_string().contains("outcome unknown"));
+        server.abort();
+        let _ = server.await;
     }
 
     #[tokio::test]
