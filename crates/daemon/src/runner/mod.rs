@@ -1658,7 +1658,16 @@ impl RunnerManager {
 
     /// Get the current step progress for a running job on the given runner.
     pub async fn get_steps(&self, runner_id: &str) -> Option<StepsResponse> {
-        self.step_watcher.get_steps(runner_id).await
+        let started_at = {
+            let runners = self.runners.read().await;
+            let runner = runners.get(runner_id)?;
+            if runner.state != RunnerState::Busy { return None; }
+            runner.job_started_at?
+        };
+        let response = self.step_watcher.get_steps_for_job(runner_id, started_at).await?;
+        let runners = self.runners.read().await;
+        let runner = runners.get(runner_id)?;
+        (runner.state == RunnerState::Busy && runner.job_started_at == Some(started_at)).then_some(response)
     }
 
     /// Get the log lines for a specific step of a running job.

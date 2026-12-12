@@ -1,3 +1,4 @@
+use super::bounded_logs::MAX_LINE_BYTES;
 use std::io::SeekFrom;
 use std::path::Path;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -40,7 +41,7 @@ pub(super) async fn read_appended(path: &Path, cursor: &mut TailCursor) -> std::
     let rest = &bytes[start..];
     let consumed = match rest.iter().rposition(|byte| *byte == b'\n') {
         Some(index) => index + 1,
-        None if bytes.len() as u64 == MAX_READ && start == 0 => {
+        None if rest.len() > MAX_LINE_BYTES => {
             cursor.dropping_line = true;
             rest.len()
         }
@@ -53,6 +54,9 @@ pub(super) async fn read_appended(path: &Path, cursor: &mut TailCursor) -> std::
     // Invalid UTF-8 is not a trusted event line.
     let mut result = String::new();
     for line in rest[..consumed].split_inclusive(|byte| *byte == b'\n') {
+        if line.len().saturating_sub(1) > MAX_LINE_BYTES {
+            continue;
+        }
         if let Ok(line) = std::str::from_utf8(line) {
             result.push_str(line);
         }
@@ -101,6 +105,17 @@ mod tests {
         assert_eq!(read_appended(&path, &mut cursor).await.unwrap(), "");
         assert_eq!(read_appended(&path, &mut cursor).await.unwrap(), "real\n");
         assert!(!cursor.dropping_line);
+    }
+
+    #[tokio::test]
+    async fn oversized_complete_record_in_one_chunk_is_not_an_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runner.log");
+        let mut bytes = vec![b'x'; MAX_LINE_BYTES + 1];
+        bytes.extend_from_slice(b"WRITE LINE: Running job: fake\nreal\n");
+        tokio::fs::write(&path, bytes).await.unwrap();
+        let mut cursor = TailCursor::default();
+        assert_eq!(read_appended(&path, &mut cursor).await.unwrap(), "real\n");
     }
 
     #[tokio::test]

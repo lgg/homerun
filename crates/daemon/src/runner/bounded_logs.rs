@@ -2,7 +2,7 @@ use super::LogEntry;
 use std::collections::{HashMap, VecDeque};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
-const MAX_LINE_BYTES: usize = 16 * 1024;
+pub(super) const MAX_LINE_BYTES: usize = 16 * 1024;
 const MAX_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BUFFER_ENTRIES: usize = 4096;
 const TRUNCATED: &str = " [truncated]";
@@ -27,6 +27,7 @@ pub(super) async fn read_line<R: AsyncBufRead + Unpin>(
 ) -> std::io::Result<Option<(String, bool)>> {
     let mut bytes = Vec::new();
     let mut overflow = false;
+    let mut terminated = false;
     loop {
         let chunk = reader.fill_buf().await?;
         if chunk.is_empty() {
@@ -42,6 +43,7 @@ pub(super) async fn read_line<R: AsyncBufRead + Unpin>(
         overflow |= count > available;
         reader.consume(count + usize::from(newline.is_some()));
         if newline.is_some() {
+            terminated = true;
             break;
         }
     }
@@ -53,7 +55,7 @@ pub(super) async fn read_line<R: AsyncBufRead + Unpin>(
     if overflow {
         line.push_str(TRUNCATED);
     }
-    Ok(Some((limit_line(line), !overflow && valid_utf8)))
+    Ok(Some((limit_line(line), terminated && !overflow && valid_utf8)))
 }
 
 fn size(entry: &LogEntry) -> usize {
@@ -102,6 +104,13 @@ mod tests {
         assert!(line.len() <= MAX_LINE_BYTES);
         assert!(line.ends_with(TRUNCATED));
         assert_eq!(read_line(&mut reader).await.unwrap(), Some(("next".into(), true)));
+        assert!(read_line(&mut reader).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn unterminated_record_is_not_a_control_event() {
+        let mut reader = tokio::io::BufReader::new(&b"Running job: fake"[..]);
+        assert_eq!(read_line(&mut reader).await.unwrap(), Some(("Running job: fake".into(), false)));
         assert!(read_line(&mut reader).await.unwrap().is_none());
     }
 
