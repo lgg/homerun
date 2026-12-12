@@ -41,17 +41,42 @@ async fn run_script_bounded(command: &mut Command, deadline: Duration) -> Result
     let mut child = command.spawn()?;
     let stdout = child.stdout.take().context("Script stdout unavailable")?;
     let stderr = child.stderr.take().context("Script stderr unavailable")?;
+    #[cfg(target_os = "linux")]
+    let stop = tokio::sync::Notify::new();
     let outcome = tokio::time::timeout(deadline, async {
+        // On Linux the unreaped root anchors the group identity until all
+        // ordinary descendants are gone. Do not reap it just because stdout
+        // or stderr is still held open by a surviving grandchild.
+        #[cfg(target_os = "linux")]
+        let wait = crate::platform::process::supervise_owned_linux_group(&mut child, &stop, "configuration script");
+        #[cfg(not(target_os = "linux"))]
+        let wait = async { child.wait().await.map_err(anyhow::Error::from) };
         let (status, stdout, stderr) = tokio::try_join!(
-            child.wait(), capture_bounded(stdout), capture_bounded(stderr)
+            wait,
+            async { capture_bounded(stdout).await.map_err(anyhow::Error::from) },
+            async { capture_bounded(stderr).await.map_err(anyhow::Error::from) }
         )?;
-        Ok::<_, std::io::Error>(ScriptOutput { status, stdout, stderr })
+        Ok::<_, anyhow::Error>(ScriptOutput { status, stdout, stderr })
     }).await;
     match outcome {
         Ok(Ok(output)) => Ok(output),
         failure => {
             // Only signal a root whose child handle still owns its PID.
             // If it has already been reaped we cannot prove descendants are gone.
+            #[cfg(target_os = "linux")]
+            let cleanup = if child.id().is_some() {
+                stop.notify_one();
+                match tokio::time::timeout(
+                    Duration::from_secs(12),
+                    crate::platform::process::supervise_owned_linux_group(&mut child, &stop, "configuration cleanup"),
+                ).await {
+                    Ok(result) => result.map(|_| ()),
+                    Err(_) => Err(anyhow::anyhow!("Owned configuration process tree cleanup timed out")),
+                }
+            } else {
+                Err(anyhow::anyhow!("Root script already exited; remaining output producer cannot be confirmed"))
+            };
+            #[cfg(not(target_os = "linux"))]
             let cleanup = if let Some(pid) = child.id() {
                 #[cfg(unix)]
                 let stopped = crate::platform::process::signal_process_group(pid, libc::SIGKILL);
@@ -219,6 +244,32 @@ mod tests {
         command.args(["-c", "exec sleep 30"]);
         let error = run_script_bounded(&mut command, Duration::from_millis(100)).await.err().unwrap();
         assert!(error.to_string().contains("timed out"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn script_root_exit_does_not_leave_inherited_output_pipe_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("child");
+        let mut command = Command::new("sh");
+        command.args(["-c", "trap '' TERM; sleep 30 & echo $! > \"$1\"; exit 0", "fixture"]).arg(&marker);
+        let output = run_script_bounded(&mut command, Duration::from_secs(15)).await.unwrap();
+        assert!(output.status.success());
+        let pid = std::fs::read_to_string(marker).unwrap();
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())) {
+            let state = stat.rsplit_once(')').unwrap().1.split_whitespace().next().unwrap();
+            assert!(matches!(state, "Z" | "X" | "x"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn configuration_nonzero_status_preserves_bounded_redacted_diagnostic() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf 'synthetic-token' >&2; exit 7"]);
+        let output = run_script_bounded(&mut command, Duration::from_secs(10)).await.unwrap();
+        assert_eq!(output.status.code(), Some(7));
+        assert_eq!(redact_detail(&output, "synthetic-token"), "[redacted]");
     }
 
     #[tokio::test]
