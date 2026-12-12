@@ -147,6 +147,48 @@ pub(super) fn validate_container_environment(config: &super::types::ContainerCon
     validate_extra_env(&combined)
 }
 
+/// Prepare a legacy configuration without mutating its plaintext source.
+/// Stable per-runner references make a crash between keychain and JSON writes
+/// retryable. Never replace a different pre-existing credential.
+pub(super) async fn migrate_legacy_environment(
+    runner_id: &str,
+    config: &super::types::ContainerConfig,
+    store: &crate::auth::keychain::ContainerSecretStore,
+) -> Result<Option<super::types::ContainerConfig>> {
+    use sha2::{Digest, Sha256};
+    let mut next = config.clone();
+    let mut legacy = Vec::new();
+    next.extra_env.retain(|(name, value)| {
+        if super::types::sensitive_environment_name(name) {
+            legacy.push((name.clone(), value.clone()));
+            false
+        } else {
+            true
+        }
+    });
+    if legacy.is_empty() { return Ok(None); }
+    let mut credentials = Vec::new();
+    for (name, value) in legacy {
+        let digest = Sha256::digest(format!("{}:{}:{}", runner_id.len(), runner_id, name.to_ascii_uppercase()).as_bytes());
+        let reference = format!("legacy-{:x}", digest);
+        next.secret_env.push((name, reference.clone()));
+        credentials.push((reference, value));
+    }
+    // Validate the entire destination and every value before writing anything.
+    validate_container_environment(&next)?;
+    for (reference, value) in &credentials {
+        crate::auth::keychain::validate_container_secret(reference, value)?;
+    }
+    for (reference, value) in credentials {
+        match store.get(&reference).await.context("Cannot inspect legacy migration credential")? {
+            Some(existing) => anyhow::ensure!(existing == value, "Legacy migration credential conflicts with existing secure value"),
+            None => store.put(&reference, &value).await.context("Cannot save legacy migration credential")?,
+        }
+        anyhow::ensure!(store.get(&reference).await?.as_deref() == Some(value.as_str()), "Cannot verify migrated credential");
+    }
+    Ok(Some(next))
+}
+
 pub(super) async fn resolve_container_environment(
     config: &super::types::ContainerConfig,
     store: &crate::auth::keychain::ContainerSecretStore,
@@ -967,6 +1009,27 @@ mod tests {
         std::fs::write(dir.path().join("bin/Runner.Listener"), header).unwrap();
         assert!(verify_listener_arch(dir.path(), "arm64").is_ok());
         assert!(verify_listener_arch(dir.path(), "x64").is_err());
+    }
+
+    #[tokio::test]
+    async fn legacy_secret_migration_is_retryable_and_never_overwrites_conflicting_credentials() {
+        let store = crate::auth::keychain::ContainerSecretStore::default();
+        let original = super::super::types::ContainerConfig {
+            image: "fixture".into(),
+            extra_env: vec![("BUILD_TOKEN".into(), "synthetic-old".into()), ("MODE".into(), "test".into())],
+            secret_env: vec![],
+        };
+        let migrated = migrate_legacy_environment("r1", &original, &store).await.unwrap().unwrap();
+        assert_eq!(migrated.extra_env, vec![("MODE".into(), "test".into())]);
+        let reference = &migrated.secret_env[0].1;
+        assert!(!serde_json::to_string(&migrated).unwrap().contains("synthetic-old"));
+        assert_eq!(store.get(reference).await.unwrap().as_deref(), Some("synthetic-old"));
+        assert_eq!(migrate_legacy_environment("r1", &original, &store).await.unwrap(), Some(migrated.clone()));
+        assert!(migrate_legacy_environment("r1", &migrated, &store).await.unwrap().is_none());
+        store.put(reference, "rotated").await.unwrap();
+        assert!(migrate_legacy_environment("r1", &original, &store).await.is_err());
+        assert_eq!(store.get(reference).await.unwrap().as_deref(), Some("rotated"));
+        assert_eq!(original.extra_env[0].1, "synthetic-old");
     }
 
     #[test]

@@ -410,13 +410,15 @@ pub(crate) fn valid_container_secret_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+pub(crate) fn validate_container_secret(name: &str, value: &str) -> Result<()> {
+    anyhow::ensure!(valid_container_secret_name(name) && !value.is_empty() && value.len() <= 2048
+        && !value.contains(['\0', '\r', '\n']), "Invalid container secret name or value");
+    Ok(())
+}
+
 impl ContainerSecretStore {
     pub(crate) async fn put(&self, name: &str, value: &str) -> Result<()> {
-        if !valid_container_secret_name(name) || value.is_empty() || value.len() > 2048
-            || value.contains(['\0', '\r', '\n'])
-        {
-            anyhow::bail!("Invalid container secret name or value");
-        }
+        validate_container_secret(name, value)?;
         #[cfg(not(test))]
         { native_store(CONTAINER_SECRET_SERVICE, name, value).await }
         #[cfg(test)]

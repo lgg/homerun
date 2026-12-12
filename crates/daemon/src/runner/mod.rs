@@ -579,7 +579,30 @@ impl RunnerManager {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error).context("Cannot load saved runner state"),
         };
-        let persisted: Vec<PersistedRunner> = serde_json::from_str(&json)?;
+        let mut persisted: Vec<PersistedRunner> = serde_json::from_str(&json)?;
+        // Migrate before starting or reattaching any runner. Successfully
+        // verified credentials are committed in one atomic state replacement.
+        // On a locked store, preserve the original values and leave the
+        // affected runner blocked by normal environment validation.
+        let mut migrated = false;
+        for entry in &mut persisted {
+            if let Some(config) = &entry.config.container {
+                match docker::migrate_legacy_environment(&entry.config.id, config, &self.container_secrets).await {
+                    Ok(Some(next)) => {
+                        entry.config.container = Some(next);
+                        migrated = true;
+                    }
+                    Ok(None) => {}
+                    Err(_) => tracing::warn!(runner_id = %entry.config.id, "Legacy container credential migration deferred; unlock credential store and restart daemon"),
+                }
+            }
+        }
+        if migrated {
+            let bytes = serde_json::to_vec_pretty(&persisted)?;
+            let destination = path.clone();
+            tokio::task::spawn_blocking(move || crate::persistence::atomic_write(&destination, &bytes, Some(0o600)))
+                .await.context("Legacy credential migration persistence task failed")??;
+        }
         let mut need_restart = Vec::new();
         let mut desired_running = HashSet::new();
         let mut restored_runners = HashMap::new();
