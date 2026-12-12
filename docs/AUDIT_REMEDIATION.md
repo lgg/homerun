@@ -1,6 +1,6 @@
 # Audit remediation tracker — #50–#56
 
-Status: **in progress; do not merge or publish yet**. 12 implemented/unverified, 34 partial, 6 open; 0 verified complete.
+Status: **in progress; do not merge or publish yet**. 13 implemented/unverified, 33 partial, 6 open; 0 verified complete.
 
 Base: `8289bd9294b67b77b6df95ac1b7cb36ae977b275`.
 Working branch: `audit/fix-50-56`.
@@ -23,7 +23,7 @@ All 52 original acceptance items remain open in their Issues. This tracker recor
 
 - [ ] **51.1 — High — macOS service install is not transactional** — Partial. Transactional LaunchAgent installation snapshots prior plist and rolls back failed load after checking/unloading candidate; refuses conflicting loaded configuration and handles loaded service without plist. Regression tests added; native launchd verification and self-unload lifecycle remain.
 - [ ] **51.2 — High — legacy scan endpoints bypass admission and cancellation** — Implemented, unverified. Legacy local/remote scans share registered admission, cancellation and cleanup. Added cancellation/conflict regression; not executed.
-- [ ] **51.3 — Medium — runner archive validation stops at compressed size** — Partial. ZIP expanded-byte/entry bounds, path checks, SHA-256 metadata verification, cache marker migration and tar deadline added. Still need tar expanded-byte/entry bounds and bounded ZIP extraction time; test real official archives and old-cache migration.
+- [ ] **51.3 — Medium — runner archive validation stops at compressed size** — Partial. ZIP expanded-byte/entry bounds, path checks, SHA-256 metadata verification, cache marker migration and tar deadline added. ZIP parsing and extraction now also check a cooperative absolute deadline; malformed/expired fixtures added. Still need tar expanded-byte/entry bounds and real official archive and old-cache migration tests.
 - [ ] **51.4 — Medium — partial log writes corrupt record framing** — Partial. Complete record serialization, interrupted-tail repair and rollback with writable files on Windows. Added incomplete-tail regression. Still need deterministic injected partial-write failure coverage.
 - [ ] **51.5 — Low — test temporary directory leakage** — Implemented, unverified. Temporary directory ownership retained by test manager clones, including runner unit-test helper. Lifetime regression added.
 
@@ -77,8 +77,8 @@ All 52 original acceptance items remain open in their Issues. This tracker recor
 - [ ] **56.6 — High — secret-bearing Docker environment is persisted and returned as ordinary config** — Partial. Registration token confined to short-lived helper; runtime receives no registration credential, reserved environment overrides rejected. Secret references/storage/redaction for ordinary extra_env remain.
 - [ ] **56.7 — Medium — container runner architecture follows application host, not Docker image** — Partial. Inspect actual Linux image architecture and immutable ID, use corresponding x64/arm64 cache, verify installed listener ELF architecture before launch; reject mismatches. Unit regressions added; real multi-architecture Docker and existing-runner migration verification remain.
 - [ ] **56.8 — Medium — private-registry pull does not use Docker login credentials** — Partial. Private-registry pre-pull requirement explicitly documented and surfaced on pull errors. Need mocked Docker success/error regression.
-- [ ] **56.9 — High — first-time development setup creates an invalid configuration** — Partial. Removed invalid first-time config creation from setup. Daemon initializes its schema; existing configuration untouched. Need fresh-home and existing-settings regression.
-- [ ] **56.10 — Medium — documented source build prerequisites contradict resolved dependencies** — Partial. README now specifies stable Rust without unproven MSRV and Node 24 (CI major); locked builds/npm ci, setup checks Node/Cargo and only checks Xcode on macOS. Verify resolved prerequisites and fresh-home setup.
+- [ ] **56.9 — High — first-time development setup creates an invalid configuration** — Implemented, unverified. Removed invalid first-time config creation from setup. Daemon initializes its schema; existing configuration untouched. Added isolated fresh-home and existing-settings/permissions shell regressions with stubbed build/install commands; native startup remains to verify.
+- [ ] **56.10 — Medium — documented source build prerequisites contradict resolved dependencies** — Partial. README now specifies stable Rust without unproven MSRV and Node 24 (CI major); locked builds/npm ci, setup checks Node/Cargo and only checks Xcode on macOS. Added isolated setup test for unsupported Node and locked build/install invocation; verify resolved prerequisites and actual clean build.
 - [ ] **56.11 — Medium — coverage reporting excludes major application areas and has no enforced floor** — Partial. Frontend coverage scope expanded to shipped TS/TSX; native bridge coverage, measured baseline and thresholds remain.
 - [ ] **56.12 — Medium — native credential persistence is replaced by a no-op in unit tests** — Partial. Per-manager fake credential store supports real roundtrip, failure injection and deletion; native opt-in synthetic credential contract added. Migration/locked-store and OS integration tests remain.
 - [ ] **56.13 — Medium — release artifacts lack packaged-runtime acceptance checks** — Open. Complete the original acceptance criteria.

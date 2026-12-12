@@ -172,19 +172,78 @@ where
 const MAX_EXPANDED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 50_000;
 
+const EXTRACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+struct DeadlineReader<R> {
+    inner: R,
+    deadline: std::time::Instant,
+}
+
+impl<R> DeadlineReader<R> {
+    fn check(&self) -> std::io::Result<()> {
+        check_extraction_deadline(self.deadline)
+    }
+}
+
+fn check_extraction_deadline(deadline: std::time::Instant) -> std::io::Result<()> {
+    if std::time::Instant::now() >= deadline {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "Runner archive extraction timed out",
+        ));
+    }
+    Ok(())
+}
+
+impl<R: std::io::Read> std::io::Read for DeadlineReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.check()?;
+        self.inner.read(buf)
+    }
+}
+
+impl<R: std::io::Seek> std::io::Seek for DeadlineReader<R> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.check()?;
+        self.inner.seek(pos)
+    }
+}
+
 fn extract_zip<R: std::io::Read + std::io::Seek>(
     reader: R,
     destination: &Path,
     max_bytes: u64,
     max_entries: usize,
 ) -> Result<()> {
-    use std::io::Read;
-    let mut archive = zip::ZipArchive::new(reader)?;
+    extract_zip_until(
+        reader,
+        destination,
+        max_bytes,
+        max_entries,
+        std::time::Instant::now() + EXTRACTION_TIMEOUT,
+    )
+}
+
+fn extract_zip_until<R: std::io::Read + std::io::Seek>(
+    reader: R,
+    destination: &Path,
+    max_bytes: u64,
+    max_entries: usize,
+    deadline: std::time::Instant,
+) -> Result<()> {
+    use std::io::{Read, Write};
+
+    check_extraction_deadline(deadline)?;
+    let mut archive = zip::ZipArchive::new(DeadlineReader {
+        inner: reader,
+        deadline,
+    })?;
     if archive.len() > max_entries {
         anyhow::bail!("Runner ZIP contains too many entries");
     }
     let mut remaining = max_bytes;
     for index in 0..archive.len() {
+        check_extraction_deadline(deadline)?;
         let entry = archive.by_index(index)?;
         let relative = entry
             .enclosed_name()
@@ -213,12 +272,27 @@ fn extract_zip<R: std::io::Read + std::io::Seek>(
             .write(true)
             .create_new(true)
             .open(&output)?;
-        let written = std::io::copy(&mut entry.take(remaining + 1), &mut file)?;
+        let mut bounded = entry.take(remaining.saturating_add(1));
+        let mut written = 0u64;
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            check_extraction_deadline(deadline)?;
+            let count = bounded.read(&mut chunk)?;
+            if count == 0 {
+                break;
+            }
+            written += count as u64;
+            if written > remaining || written > expected {
+                anyhow::bail!("Runner ZIP contains an oversized or inconsistent entry");
+            }
+            file.write_all(&chunk[..count])?;
+        }
         if written > remaining || written != expected {
             anyhow::bail!("Runner ZIP contains an oversized or inconsistent entry");
         }
         remaining -= written;
     }
+    check_extraction_deadline(deadline)?;
     Ok(())
 }
 
@@ -237,6 +311,27 @@ fn zip_extraction_rejects_expansion_and_entry_limits() {
     assert!(extract_zip(Cursor::new(&bytes), dir.path(), 10, 0).is_err());
     extract_zip(Cursor::new(bytes), dir.path(), 10, 10).unwrap();
     assert_eq!(std::fs::read(dir.path().join("file.txt")).unwrap(), b"12345");
+}
+
+#[cfg(test)]
+#[test]
+fn zip_extraction_rejects_expired_deadline_and_malformed_archive() {
+    use std::io::Cursor;
+    let dir = tempfile::tempdir().unwrap();
+    let error = extract_zip_until(
+        Cursor::new(Vec::<u8>::new()),
+        dir.path(),
+        1024,
+        10,
+        std::time::Instant::now(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::TimedOut
+    );
+    assert!(extract_zip(Cursor::new(b"not a zip"), dir.path(), 1024, 10).is_err());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
 #[derive(serde::Deserialize)]
