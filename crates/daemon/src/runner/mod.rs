@@ -3530,6 +3530,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_container_migration_preserves_file_on_locked_store_then_commits_on_restart() {
+        let manager = create_test_manager();
+        let path = manager.config.runners_json_path();
+        let fixture = serde_json::json!([{
+            "id": "legacy", "name": "legacy", "repo_owner": "o", "repo_name": "r",
+            "labels": [], "mode": "container", "work_dir": manager.config.runners_dir().join("legacy"),
+            "was_running": false, "may_have_process": false,
+            "container": {"image":"fixture","extra_env":[["CI_TOKEN","synthetic-legacy"],["MODE","test"]]}
+        }]);
+        tokio::fs::write(&path, serde_json::to_vec(&fixture).unwrap()).await.unwrap();
+        manager.container_secrets.locked.store(true, std::sync::atomic::Ordering::SeqCst);
+        manager.load_from_disk().await.unwrap();
+        assert!(tokio::fs::read_to_string(&path).await.unwrap().contains("synthetic-legacy"));
+        assert!(!serde_json::to_string(&manager.get("legacy").await.unwrap()).unwrap().contains("synthetic-legacy"));
+        manager.container_secrets.locked.store(false, std::sync::atomic::Ordering::SeqCst);
+        manager.load_from_disk().await.unwrap();
+        let json = tokio::fs::read_to_string(&path).await.unwrap();
+        assert!(!json.contains("synthetic-legacy"));
+        let runner = manager.get("legacy").await.unwrap();
+        let config = runner.config.container.unwrap();
+        assert_eq!(config.extra_env, vec![("MODE".into(), "test".into())]);
+        assert_eq!(docker::resolve_container_environment(&config, &manager.container_secrets).await.unwrap(),
+            vec![("MODE".into(), "test".into()), ("CI_TOKEN".into(), "synthetic-legacy".into())]);
+    }
+
+    #[tokio::test]
     async fn mixed_native_restore_keeps_failed_and_healthy_runner_intents() {
         let manager = create_test_manager();
         let broken = manager.create("owner/repo", Some("broken".into()), None, Some(RunnerMode::App), None, None).await.unwrap();

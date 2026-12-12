@@ -30,26 +30,59 @@ pub async fn store_token(service: &str, account: &str, token: &str) -> Result<()
     Ok(())
 }
 
-#[cfg(not(test))]
-pub async fn get_token(service: &str, account: &str) -> Result<Option<String>> {
-    if let Some(token) = native_get(service, account).await? {
-        if let Err(error) = remove_legacy().await {
+/// Restore a legacy credential only after a confirmed missing secure value.
+/// The caller supplies the real native write/readback or an isolated fixture.
+async fn restore_legacy<F, Fut>(
+    path: &std::path::Path,
+    secure: Result<Option<String>>,
+    persist_and_verify: F,
+) -> Result<Option<String>>
+where F: FnOnce(String) -> Fut,
+      Fut: std::future::Future<Output = Result<()>>,
+{
+    async fn cleanup(path: &std::path::Path) -> Result<()> {
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).context("Cannot remove legacy plaintext credential"),
+        }
+    }
+    if let Some(token) = secure? {
+        if let Err(error) = cleanup(path).await {
             tracing::error!(%error, "Legacy plaintext credential cleanup requires attention");
         }
         return Ok(Some(token));
     }
-    let token = match tokio::fs::read_to_string(legacy_path()?).await {
-        Ok(token) => token.trim().to_owned(),
+    let file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("Cannot read legacy credential"),
     };
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    file.take(16 * 1024 + 1).read_to_end(&mut bytes).await?;
+    anyhow::ensure!(bytes.len() <= 16 * 1024, "Legacy credential exceeds size limit");
+    let token = String::from_utf8(bytes).context("Invalid legacy credential encoding")?;
+    let token = token.trim().to_owned();
     if token.is_empty() {
-        remove_legacy().await?;
+        cleanup(path).await?;
         return Ok(None);
     }
-    // Migration never removes the old credential before the native store accepts it.
-    store_token(service, account, &token).await?;
+    persist_and_verify(token.clone()).await?;
+    if let Err(error) = cleanup(path).await {
+        tracing::error!(%error, "Credential migrated securely, but legacy plaintext cleanup requires attention");
+    }
     Ok(Some(token))
+}
+
+#[cfg(not(test))]
+pub async fn get_token(service: &str, account: &str) -> Result<Option<String>> {
+    let path = legacy_path()?;
+    restore_legacy(&path, native_get(service, account).await, |value| async move {
+        native_store(service, account, &value).await?;
+        anyhow::ensure!(native_get(service, account).await?.as_deref() == Some(value.as_str()), "Cannot verify migrated native credential");
+        Ok(())
+    }).await
 }
 
 #[cfg(not(test))]
@@ -356,6 +389,39 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn legacy_restore_never_deletes_plaintext_on_locked_store_or_failed_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        tokio::fs::write(&path, "synthetic-legacy\n").await.unwrap();
+        let locked = restore_legacy(&path, Err(anyhow::anyhow!("locked")), |_| async {
+            panic!("must not attempt migration if secure presence is unknown");
+        }).await;
+        assert!(locked.is_err());
+        assert!(path.exists());
+        let failed = restore_legacy(&path, Ok(None), |_| async {
+            anyhow::bail!("injected write or readback failure");
+        }).await;
+        assert!(failed.is_err());
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "synthetic-legacy\n");
+        let store = CredentialStore::default();
+        let clone = store.clone();
+        let result = restore_legacy(&path, Ok(None), |value| async move {
+            clone.store("fixture", "account", &value).await?;
+            anyhow::ensure!(clone.get("fixture", "account").await?.as_deref() == Some(value.as_str()));
+            Ok(())
+        }).await.unwrap();
+        assert_eq!(result.as_deref(), Some("synthetic-legacy"));
+        assert!(!path.exists());
+        assert_eq!(store.get("fixture", "account").await.unwrap(), result);
+        tokio::fs::write(&path, "outdated").await.unwrap();
+        let result = restore_legacy(&path, Ok(Some("secure-new".into())), |_| async {
+            panic!("existing secure credential must win");
+        }).await.unwrap();
+        assert_eq!(result.as_deref(), Some("secure-new"));
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
     async fn test_isolated_store_roundtrip_and_failed_mutations() {
         let store = CredentialStore::default();
         let other = CredentialStore::default();
@@ -403,6 +469,8 @@ const CONTAINER_SECRET_SERVICE: &str = "com.homerun.container-env";
 pub(crate) struct ContainerSecretStore {
     #[cfg(test)]
     values: std::sync::Arc<tokio::sync::Mutex<std::collections::HashMap<String, String>>>,
+    #[cfg(test)]
+    pub(crate) locked: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub(crate) fn valid_container_secret_name(name: &str) -> bool {
@@ -422,7 +490,10 @@ impl ContainerSecretStore {
         #[cfg(not(test))]
         { native_store(CONTAINER_SECRET_SERVICE, name, value).await }
         #[cfg(test)]
-        { self.values.lock().await.insert(name.to_owned(), value.to_owned()); Ok(()) }
+        {
+            anyhow::ensure!(!self.locked.load(std::sync::atomic::Ordering::SeqCst), "Injected locked store");
+            self.values.lock().await.insert(name.to_owned(), value.to_owned()); Ok(())
+        }
     }
 
     pub(crate) async fn get(&self, name: &str) -> Result<Option<String>> {
@@ -432,7 +503,10 @@ impl ContainerSecretStore {
         #[cfg(not(test))]
         { native_get(CONTAINER_SECRET_SERVICE, name).await }
         #[cfg(test)]
-        { Ok(self.values.lock().await.get(name).cloned()) }
+        {
+            anyhow::ensure!(!self.locked.load(std::sync::atomic::Ordering::SeqCst), "Injected locked store");
+            Ok(self.values.lock().await.get(name).cloned())
+        }
     }
 
     pub(crate) async fn delete(&self, name: &str) -> Result<()> {
@@ -442,6 +516,9 @@ impl ContainerSecretStore {
         #[cfg(not(test))]
         { native_delete(CONTAINER_SECRET_SERVICE, name).await }
         #[cfg(test)]
-        { self.values.lock().await.remove(name); Ok(()) }
+        {
+            anyhow::ensure!(!self.locked.load(std::sync::atomic::Ordering::SeqCst), "Injected locked store");
+            self.values.lock().await.remove(name); Ok(())
+        }
     }
 }
