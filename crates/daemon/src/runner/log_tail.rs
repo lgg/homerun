@@ -252,6 +252,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pinned_tail_rejects_in_place_truncation_without_advancing_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker.log");
+        tokio::fs::write(&path, "original worker record\n")
+            .await
+            .unwrap();
+        let mut cursor = TailCursor::default();
+        assert_eq!(
+            read_appended_pinned(&path, &mut cursor).await.unwrap(),
+            "original worker record\n"
+        );
+        let previous = cursor.clone();
+        tokio::fs::write(&path, "new\n").await.unwrap();
+        assert_eq!(
+            read_appended_pinned(&path, &mut cursor)
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(cursor.offset, previous.offset);
+        assert_eq!(cursor.anchor, previous.anchor);
+        tokio::fs::remove_file(&path).await.unwrap();
+        assert_eq!(
+            read_appended_pinned(&path, &mut cursor)
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(cursor.offset, previous.offset);
+        assert_eq!(cursor.anchor, previous.anchor);
+    }
+
+    #[tokio::test]
     async fn reads_only_complete_lines_and_handles_truncation() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("runner.log");

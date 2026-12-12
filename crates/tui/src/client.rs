@@ -939,6 +939,36 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_admission_rejects_non_socket_paths_and_dangling_links() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("daemon.sock");
+        let client = DaemonClient::new(path.clone());
+
+        assert!(client.may_start_daemon().await);
+        assert!(!client.socket_exists());
+
+        std::fs::write(&path, "preserve this file").unwrap();
+        assert!(!client.may_start_daemon().await);
+        assert!(client.socket_exists());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "preserve this file");
+        std::fs::remove_file(&path).unwrap();
+
+        std::fs::create_dir(&path).unwrap();
+        assert!(!client.may_start_daemon().await);
+        assert!(client.socket_exists());
+        std::fs::remove_dir(&path).unwrap();
+
+        std::os::unix::fs::symlink(directory.path().join("missing"), &path).unwrap();
+        assert!(!client.may_start_daemon().await);
+        assert!(client.socket_exists());
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn test_default_socket_reports_missing_home() {
         let error = match DaemonClient::default_socket_from_home(None) {

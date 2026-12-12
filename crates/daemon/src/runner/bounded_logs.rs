@@ -127,6 +127,53 @@ mod tests {
         assert!(read_line(&mut reader).await.unwrap().is_none());
     }
 
+    #[tokio::test]
+    async fn crlf_and_invalid_utf8_preserve_record_boundaries() {
+        let mut reader = tokio::io::BufReader::new(&b"first\r\n\xffbad\nnext\n"[..]);
+        assert_eq!(
+            read_line(&mut reader).await.unwrap(),
+            Some(("first".into(), true))
+        );
+        assert_eq!(
+            read_line(&mut reader).await.unwrap(),
+            Some(("\u{fffd}bad".into(), false))
+        );
+        assert_eq!(
+            read_line(&mut reader).await.unwrap(),
+            Some(("next".into(), true))
+        );
+        assert!(read_line(&mut reader).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn truncation_preserves_utf8_at_a_multibyte_boundary() {
+        let prefix = "x".repeat(MAX_LINE_BYTES - TRUNCATED.len() - 1);
+        let line = limit_line(format!("{prefix}🦀{}", "y".repeat(MAX_LINE_BYTES)));
+        assert_eq!(line, format!("{prefix}{TRUNCATED}"));
+        assert!(line.len() <= MAX_LINE_BYTES);
+    }
+
+    #[test]
+    fn per_runner_budget_evicts_oldest_records_only() {
+        let mut logs = HashMap::new();
+        for (runner_id, line) in [("a", "old"), ("b", "keep"), ("a", "new")] {
+            insert(
+                &mut logs,
+                LogEntry {
+                    runner_id: runner_id.into(),
+                    timestamp: chrono::Utc::now(),
+                    line: line.into(),
+                    stream: "stdout".into(),
+                },
+                1,
+            );
+        }
+        assert_eq!(logs["a"].len(), 1);
+        assert_eq!(logs["a"][0].line, "new");
+        assert_eq!(logs["b"].len(), 1);
+        assert_eq!(logs["b"][0].line, "keep");
+    }
+
     #[test]
     fn global_budget_applies_across_runners() {
         let mut logs = HashMap::new();
