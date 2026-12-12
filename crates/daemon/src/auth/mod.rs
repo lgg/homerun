@@ -64,7 +64,7 @@ struct AuthState {
 struct PendingDeviceFlow {
     code: String,
     generation: u64,
-    deadline: std::time::Instant,
+    deadline: tokio::time::Instant,
     interval: u64,
 }
 
@@ -270,6 +270,7 @@ impl AuthManager {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(20))
             .build()?;
+        let requested_at = tokio::time::Instant::now();
         let response = client
             .post(DEVICE_CODE_URL)
             .header("Accept", "application/json")
@@ -285,19 +286,22 @@ impl AuthManager {
         }
 
         let mut flow: DeviceFlowResponse = response.json().await?;
-        flow.expires_in = effective_device_flow_expiry(flow.expires_in);
+        let deadline = requested_at + std::time::Duration::from_secs(effective_device_flow_expiry(flow.expires_in));
         let _commit = self.commit_lock.lock().await;
         if !self.is_current_attempt(generation) {
             return Err(AuthFailure::Superseded.into());
         }
-        if flow.device_code.is_empty() || flow.expires_in == 0 || flow.interval == 0 {
+        flow.expires_in = deadline.saturating_duration_since(tokio::time::Instant::now()).as_secs();
+        if flow.device_code.is_empty() || flow.interval == 0 {
             return Err(AuthFailure::Upstream.into());
+        }
+        if flow.expires_in == 0 {
+            return Err(AuthFailure::Expired.into());
         }
         *self.pending_device_flow.lock().await = Some(PendingDeviceFlow {
             code: flow.device_code.clone(),
             generation,
-            deadline: std::time::Instant::now()
-                + std::time::Duration::from_secs(flow.expires_in),
+            deadline,
             interval: flow.interval,
         });
         Ok(flow)
@@ -314,7 +318,7 @@ impl AuthManager {
         if flow.code != device_code || !self.is_current_attempt(flow.generation) {
             return Err(AuthFailure::Superseded.into());
         }
-        if std::time::Instant::now() >= flow.deadline {
+        if tokio::time::Instant::now() >= flow.deadline {
             *pending = None;
             return Err(AuthFailure::Expired.into());
         }
@@ -324,6 +328,10 @@ impl AuthManager {
     }
 
     pub async fn poll_device_flow(&self, device_code: &str, _interval: u64) -> Result<GitHubUser> {
+        self.poll_device_flow_at(device_code, ACCESS_TOKEN_URL).await
+    }
+
+    async fn poll_device_flow_at(&self, device_code: &str, endpoint: &str) -> Result<GitHubUser> {
         let flow = self.claim_device_flow(device_code).await?;
         let generation = flow.generation;
         let client = reqwest::Client::builder()
@@ -336,44 +344,51 @@ impl AuthManager {
             if !self.is_current_attempt(generation) {
                 return Err(AuthFailure::Superseded.into());
             }
-            if std::time::Instant::now() > deadline {
+            if tokio::time::Instant::now() >= deadline {
                 return Err(AuthFailure::Expired.into());
             }
 
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             tokio::time::sleep(std::time::Duration::from_secs(poll_interval).min(remaining)).await;
-            if std::time::Instant::now() >= deadline {
+            if tokio::time::Instant::now() >= deadline {
                 return Err(AuthFailure::Expired.into());
             }
             if !self.is_current_attempt(generation) {
                 return Err(AuthFailure::Superseded.into());
             }
 
-            let response = client
-                .post(ACCESS_TOKEN_URL)
-                .header("Accept", "application/json")
-                .form(&[
-                    ("client_id", GITHUB_CLIENT_ID),
-                    ("device_code", device_code),
-                    ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-                ])
-                .send()
-                .await?;
-
-            let poll: PollResponse = response.error_for_status()?.json().await?;
-            if std::time::Instant::now() >= deadline {
+            let poll: PollResponse = tokio::time::timeout_at(deadline, async {
+                let response = client
+                    .post(endpoint)
+                    .header("Accept", "application/json")
+                    .form(&[
+                        ("client_id", GITHUB_CLIENT_ID),
+                        ("device_code", device_code),
+                        ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                    ])
+                    .send()
+                    .await?;
+                response.error_for_status()?.json().await
+            })
+            .await
+            .map_err(|_| AuthFailure::Expired)??;
+            if !self.is_current_attempt(generation) {
+                return Err(AuthFailure::Superseded.into());
+            }
+            if tokio::time::Instant::now() >= deadline {
                 return Err(AuthFailure::Expired.into());
             }
 
             if let Some(token) = poll.access_token {
                 let user = tokio::time::timeout_at(
-                    tokio::time::Instant::from_std(deadline),
+                    deadline,
                     self.validate_token(&token),
                 )
                 .await
                 .map_err(|_| AuthFailure::Expired)??;
-                let _commit = self.commit_lock.lock().await;
-                if std::time::Instant::now() >= deadline {
+                let _commit = tokio::time::timeout_at(deadline, self.commit_lock.lock())
+                    .await.map_err(|_| AuthFailure::Expired)?;
+                if tokio::time::Instant::now() >= deadline {
                     return Err(AuthFailure::Expired.into());
                 }
                 if !self.is_current_attempt(generation) {
@@ -670,6 +685,84 @@ mod tests {
         assert_eq!(status.user.unwrap().login, "specific_login_name");
     }
 
+    async fn device_fixture(manager: &AuthManager, seconds: u64) {
+        let generation = manager.reserve_attempt().await;
+        *manager.pending_device_flow.lock().await = Some(PendingDeviceFlow {
+            code: "fixture".into(),
+            generation,
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(seconds),
+            interval: 1,
+        });
+        *manager.validation.lock().await = Ok(GitHubUser {
+            login: "fixture".into(),
+            avatar_url: String::new(),
+        });
+    }
+
+    #[tokio::test]
+    async fn device_poll_transport_cannot_outlive_code() {
+        use axum::{routing::post, Router};
+        let manager = AuthManager::new();
+        device_fixture(&manager, 3).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let received = Arc::new(tokio::sync::Notify::new());
+        let signal = received.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/", post(move || {
+                let signal = signal.clone();
+                async move {
+                    signal.notify_one();
+                    std::future::pending::<()>().await;
+                    axum::Json(serde_json::json!({"access_token": "fixture"}))
+                }
+            }))).await.unwrap();
+        });
+        let endpoint = format!("http://{address}");
+        let m = manager.clone();
+        let task = tokio::spawn(async move { m.poll_device_flow_at("fixture", &endpoint).await });
+        tokio::time::timeout(std::time::Duration::from_secs(2), received.notified()).await.unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(4), task).await.unwrap().unwrap();
+        assert_eq!(result.unwrap_err().downcast_ref::<AuthFailure>(), Some(&AuthFailure::Expired));
+        assert!(!manager.status().await.authenticated);
+        assert!(manager.credentials.get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).await.unwrap().is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn device_poll_maps_denial_expiry_and_success_from_real_http() {
+        use axum::{routing::post, Router};
+        for (body, expected) in [
+            (serde_json::json!({"error":"access_denied"}), Some(AuthFailure::Denied)),
+            (serde_json::json!({"error":"expired_token"}), Some(AuthFailure::Expired)),
+            (serde_json::json!({"error":"unknown"}), Some(AuthFailure::Upstream)),
+            (serde_json::json!({"access_token":"synthetic"}), None),
+        ] {
+            let manager = AuthManager::new();
+            device_fixture(&manager, 10).await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, Router::new().route("/", post(move || {
+                    let body = body.clone();
+                    async move { axum::Json(body) }
+                }))).await.unwrap();
+            });
+            let result = manager.poll_device_flow_at("fixture", &format!("http://{addr}")).await;
+            match expected {
+                Some(error) => {
+                    assert_eq!(result.unwrap_err().downcast_ref::<AuthFailure>(), Some(&error));
+                    assert!(!manager.status().await.authenticated);
+                }
+                None => {
+                    assert_eq!(result.unwrap().login, "fixture");
+                    assert_eq!(manager.credentials.get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).await.unwrap().as_deref(), Some("synthetic"));
+                }
+            }
+            server.abort();
+        }
+    }
+
     #[tokio::test]
     async fn stale_device_code_cannot_claim_or_supersede_new_flow() {
         let manager = AuthManager::new();
@@ -677,7 +770,7 @@ mod tests {
         *manager.pending_device_flow.lock().await = Some(PendingDeviceFlow {
             code: "new".into(),
             generation,
-            deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(60),
             interval: 5,
         });
         assert!(manager.claim_device_flow("old").await.is_err());

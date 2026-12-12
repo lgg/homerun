@@ -1,6 +1,6 @@
 # Audit remediation tracker — #50–#56
 
-Status: **in progress; do not merge or publish yet**. 18 implemented/unverified, 34 partial, 0 open; 0 verified complete.
+Status: **in progress; do not merge or publish yet**. 20 implemented/unverified, 32 partial, 0 open; 0 verified complete.
 
 Base: `8289bd9294b67b77b6df95ac1b7cb36ae977b275`.
 Working branch: `audit/fix-50-56`.
@@ -31,8 +31,8 @@ All 52 original acceptance items remain open in their Issues. This tracker recor
 
 - [ ] **52.1 — High — step logs can be associated with the wrong job or step** — Partial. Job start identity binds watcher and step logs; recheck current job, reject duplicate step names and ambiguous sections. Worker discovery now rejects ambiguous timestamp candidates, pins the selected log, uses bounded line parsing and fences old job poll tasks; synthetic old/ambiguous-log regression added. Exact worker-to-job identity and native timing verification remain.
 - [ ] **52.2 — Medium — nested log groups lose data** — Implemented, unverified. Nested groups retain outer content; parser regressions added. Step identity itself remains item 1.
-- [ ] **52.3 — Medium — authentication failures misclassified as unauthorized** — Partial. Typed failures distinguish invalid credentials, denial, expiry, supersession, upstream failure, storage and timeout. Deterministic PAT/storage tests added; device-flow transport fixtures and all status contracts still need execution.
-- [ ] **52.4 — Medium — device-flow expiry contract is inconsistent** — Partial. Effective expiry returned and deadline checked after validation. Added expiry cap regression; controlled-time in-flight tests still needed.
+- [ ] **52.3 — Medium — authentication failures misclassified as unauthorized** — Implemented, unverified. Typed failure categories and HTTP status contracts, PAT/storage tests and loopback device-flow HTTP fixtures for denial, expiry, unknown response and successful credential commit. Execution remains.
+- [ ] **52.4 — Medium — device-flow expiry contract is inconsistent** — Implemented, unverified. Expiry includes initiation latency, response body, validation and commit-lock admission. Uses Tokio monotonic deadline; loopback stalled-response fixture asserts expiration and no credential commit. Native credential writes admitted before expiry are allowed to finish; they cannot safely be cancelled mid-write.
 - [ ] **52.5 — Medium — preferences persistence test does not verify persistence** — Implemented, unverified. Disk roundtrip, live state and failed-write regression added; run tests.
 
 ## [Issue #53](https://github.com/lgg/homerun/issues/53)
