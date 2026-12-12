@@ -188,8 +188,7 @@ async fn run_tui() -> Result<()> {
 
     // Initial data load
     if let Ok(runners) = bounded_poll(client.list_runners()).await {
-        app.runners = runners;
-        app.rebuild_display_items();
+        app.replace_runners(runners);
     }
     if let Ok(auth) = bounded_poll(client.auth_status()).await {
         app.auth_status = Some(auth);
@@ -313,9 +312,12 @@ async fn run_tui() -> Result<()> {
                             } else {
                                 false
                             };
-                        let selected = app
-                            .selected_runner()
-                            .map(|runner| (runner.config.id.clone(), runner.state == "busy"));
+                        let selected = app.selected_runner().map(|runner| SelectedRunner {
+                            id: runner.config.id.clone(),
+                            busy: runner.state == "busy",
+                            job: runner.current_job.clone(),
+                            started_at: runner.job_started_at.clone(),
+                        });
                         let log_filter = (app.active_tab == homerun::app::Tab::Daemon)
                             .then(|| (app.daemon_log_level.clone(), app.daemon_search.clone()));
                         let client = client.clone();
@@ -383,10 +385,17 @@ async fn run_tui() -> Result<()> {
     Ok(())
 }
 
+struct SelectedRunner {
+    id: String,
+    busy: bool,
+    job: Option<String>,
+    started_at: Option<String>,
+}
+
 struct PollSnapshot {
     auth: Result<homerun::client::AuthStatus>,
     runners: Result<Vec<homerun::client::RunnerInfo>>,
-    selected: Option<String>,
+    selected: Option<SelectedRunner>,
     steps: Option<Result<homerun::client::StepsResponse>>,
     history: Option<Result<Vec<homerun::client::JobHistoryEntry>>>,
     metrics: Option<Result<homerun::client::MetricsResponse>>,
@@ -402,7 +411,7 @@ async fn bounded_poll<T>(future: impl std::future::Future<Output = Result<T>>) -
 impl PollSnapshot {
     async fn fetch(
         client: DaemonClient,
-        selected: Option<(String, bool)>,
+        selected: Option<SelectedRunner>,
         log_filter: Option<(String, String)>,
         include_metrics: bool,
         include_repos: bool,
@@ -412,13 +421,13 @@ impl PollSnapshot {
             bounded_poll(client.list_runners()),
             async {
                 match selected.as_ref() {
-                    Some((id, true)) => Some(bounded_poll(client.get_runner_steps(id)).await),
+                    Some(selected) if selected.busy => Some(bounded_poll(client.get_runner_steps(&selected.id)).await),
                     _ => None,
                 }
             },
             async {
                 match selected.as_ref() {
-                    Some((id, _)) => Some(bounded_poll(client.get_job_history(id)).await),
+                    Some(selected) => Some(bounded_poll(client.get_job_history(&selected.id)).await),
                     None => None,
                 }
             },
@@ -453,7 +462,7 @@ impl PollSnapshot {
         Self {
             auth,
             runners,
-            selected: selected.map(|(id, _)| id),
+            selected,
             steps,
             history,
             metrics,
@@ -468,27 +477,30 @@ impl PollSnapshot {
         match self.runners {
             Ok(runners) => {
                 app.daemon_connected = true;
-                app.runners = runners;
-                app.selected_runner_index = app
-                    .selected_runner_index
-                    .min(app.runners.len().saturating_sub(1));
-                app.rebuild_display_items();
+                app.replace_runners(runners);
             }
             Err(error) => {
                 app.daemon_connected = false;
                 app.status_message = Some(format!("Refresh failed: {error}"));
             }
         }
-        let current = app
-            .selected_runner()
-            .map(|runner| runner.config.id.as_str());
-        if current == self.selected.as_deref() {
-            match self.steps {
-                Some(Ok(steps)) => app.selected_runner_steps = Some(steps),
-                Some(Err(error)) => {
-                    app.status_message = Some(format!("Steps unavailable: {error}"))
+        let same_runner = self.selected.as_ref().zip(app.selected_runner())
+            .is_some_and(|(requested, current)| requested.id == current.config.id);
+        let same_job = self.selected.as_ref().zip(app.selected_runner())
+            .is_some_and(|(requested, current)| {
+                requested.busy == (current.state == "busy")
+                    && requested.job == current.current_job
+                    && requested.started_at == current.job_started_at
+            });
+        if same_runner {
+            if same_job {
+                match self.steps {
+                    Some(Ok(steps)) => app.selected_runner_steps = Some(steps),
+                    Some(Err(error)) => {
+                        app.status_message = Some(format!("Steps unavailable: {error}"));
+                    }
+                    None => app.selected_runner_steps = None,
                 }
-                None => app.selected_runner_steps = None,
             }
             match self.history {
                 Some(Ok(history)) => app.selected_runner_history = history,
@@ -734,8 +746,7 @@ fn apply_action_result(
     match effect {
         ActionEffect::None => {}
         ActionEffect::Runners(runners) => {
-            app.runners = runners;
-            app.rebuild_display_items();
+            app.replace_runners(runners);
         }
         ActionEffect::Repos(repos) => app.repos = repos,
         ActionEffect::Metrics(metrics) => app.metrics = Some(metrics),

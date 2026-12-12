@@ -188,6 +188,15 @@ impl GitHubClient {
         let http = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                // Logs can redirect to a signed object-storage URL. Never
+                // follow a downgrade to plaintext or a redirect loop.
+                if attempt.url().scheme() != "https" || attempt.previous().len() >= 10 {
+                    attempt.error("Unsafe or excessive GitHub redirect")
+                } else {
+                    attempt.follow()
+                }
+            }))
             .build()?;
         Ok(Self {
             octocrab,
@@ -532,9 +541,10 @@ impl GitHubClient {
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "homerun")
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
 
-        response.error_for_status()?;
+        response.error_for_status().map_err(reqwest::Error::without_url)?;
         Ok(())
     }
 
@@ -562,7 +572,8 @@ impl GitHubClient {
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "homerun")
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
 
         if !response.status().is_success() {
             bail!(
@@ -571,21 +582,7 @@ impl GitHubClient {
             );
         }
 
-        const MAX_LOG_BYTES: usize = 8 * 1024 * 1024;
-        if response
-            .content_length()
-            .is_some_and(|size| size > MAX_LOG_BYTES as u64)
-        {
-            bail!("Job log exceeds the 8 MiB retrieval limit");
-        }
-        let mut response = response;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if bytes.len().saturating_add(chunk.len()) > MAX_LOG_BYTES {
-                bail!("Job log exceeds the 8 MiB retrieval limit");
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = read_bounded_response(response, 8 * 1024 * 1024, "Job log").await?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
@@ -605,12 +602,36 @@ impl GitHubClient {
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "homerun")
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
 
-        let response = response.error_for_status()?;
-        let body = response.text().await?;
-        extract_annotation_message(&body)
+        let response = response.error_for_status().map_err(reqwest::Error::without_url)?;
+        let bytes = read_bounded_response(response, 2 * 1024 * 1024, "Job annotations").await?;
+        extract_annotation_message(std::str::from_utf8(&bytes)?)
     }
+}
+
+/// Bound the actual streamed bytes even when Content-Length is absent or
+/// dishonest. Strip request URLs from transport errors, since redirected job
+/// log URLs can contain short-lived access credentials.
+async fn read_bounded_response(
+    mut response: reqwest::Response,
+    limit: usize,
+    kind: &str,
+) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        !response.content_length().is_some_and(|size| size > limit as u64),
+        "{kind} exceeds retrieval limit ({limit} bytes)"
+    );
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(reqwest::Error::without_url)? {
+        anyhow::ensure!(
+            chunk.len() <= limit.saturating_sub(bytes.len()),
+            "{kind} exceeds retrieval limit ({limit} bytes)"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 /// Extract the first annotation message from a GitHub check-run annotations JSON response.
@@ -925,6 +946,26 @@ mod tests {
     #[tokio::test]
     async fn test_list_workflows_with_labels_empty_token_returns_error() {
         assert!(GitHubClient::new(Some(String::new())).is_err());
+    }
+
+    #[tokio::test]
+    async fn annotation_body_limit_applies_to_streamed_bytes() {
+        use axum::{body::Body, response::Response, routing::get, Router};
+        let app = Router::new().route("/", get(|| async {
+            let stream = futures::stream::iter([
+                Ok::<_, std::io::Error>("1234"),
+                Ok::<_, std::io::Error>("5678"),
+            ]);
+            Response::new(Body::from_stream(stream))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let response = reqwest::get(format!("http://{address}/")).await.unwrap();
+        assert!(read_bounded_response(response, 7, "fixture").await.unwrap_err().to_string().contains("exceeds retrieval limit"));
+        let response = reqwest::get(format!("http://{address}/")).await.unwrap();
+        assert_eq!(read_bounded_response(response, 8, "fixture").await.unwrap(), b"12345678");
+        task.abort();
     }
 
     #[test]
