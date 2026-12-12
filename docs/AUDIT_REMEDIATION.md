@@ -1,6 +1,6 @@
 # Audit remediation tracker — #50–#56
 
-Status: **in progress; do not merge or publish yet**. 13 implemented/unverified, 34 partial, 5 open; 0 verified complete.
+Status: **in progress; do not merge or publish yet**. 13 implemented/unverified, 35 partial, 4 open; 0 verified complete.
 
 Base: `8289bd9294b67b77b6df95ac1b7cb36ae977b275`.
 Working branch: `audit/fix-50-56`.
@@ -51,7 +51,7 @@ All 52 original acceptance items remain open in their Issues. This tracker recor
 - [ ] **54.3 — High — native process termination can leave non-runner descendants alive** — Open. Complete the original acceptance criteria.
 - [ ] **54.4 — High — native configuration/removal scripts lack bounded lifecycle** — Partial. Native configuration/removal scripts use deadlines, bounded output and explicit cleanup uncertainty; Docker helper bounded. Add owned process-tree tracking and Windows descendant tests.
 - [ ] **54.5 — Medium — one native restore error aborts the entire daemon startup** — Partial. Native restore reports per-runner errors and continues. Need mixed-result restore and ownership/termination tests.
-- [ ] **54.6 — Medium — Docker log demultiplexer stops permanently on stream or single-channel failure** — Open. Complete the original acceptance criteria.
+- [ ] **54.6 — Medium — Docker log demultiplexer stops permanently on stream or single-channel failure** — Partial. Independent cancellable channel streams, timestamp cursor with equal-timestamp replay prefix, capped reconnect backoff and explicit daemon diagnostics added. Unit regressions cover cursor, retry and channel cancellation. Real interrupted Docker stream tests, rotation/clock-discontinuity behavior and structured telemetry visibility remain.
 - [ ] **54.7 — Medium — TUI auth state is never refreshed during normal polling** — Partial. TUI polls auth state and distinguishes unknown from unauthenticated; stale polling aborted on login completion. Header regression updated; external login/logout and reconnect integration tests still needed.
 - [ ] **54.8 — Medium — TUI WebSocket never reconnects** — Partial. Single cancellable websocket retry loop, bounded exponential delay, refresh on reconnect. Backoff unit test added; disconnect/reconnect integration tests still needed.
 

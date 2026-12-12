@@ -491,50 +491,230 @@ async fn pull_image(docker: &Docker, image: &str) -> Result<()> {
     Ok(())
 }
 
-/// Demultiplexes Docker's combined stdout/stderr log stream into two
-/// independent `AsyncRead` handles, so the caller can treat them exactly
-/// like `ChildStdout`/`ChildStderr` (`BufReader::new(..).lines()`).
+/// Each channel has independent backpressure and lifetime. Dropping one
+/// reader cannot terminate the other channel or leave a silent follow task.
+struct DockerLogReader {
+    stream: tokio::io::DuplexStream,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+impl AsyncRead for DockerLogReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl Drop for DockerLogReader {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct LogCursor {
+    last: Option<chrono::DateTime<chrono::Utc>>,
+    count: usize,
+}
+
+impl LogCursor {
+    fn since(self) -> i32 {
+        // The API takes seconds, not nanoseconds. Include the boundary
+        // second again and suppress the already-delivered prefix.
+        self.last
+            .and_then(|time| i32::try_from(time.timestamp().saturating_sub(1)).ok())
+            .unwrap_or(0)
+            .max(0)
+    }
+
+    fn should_replay_skip(self, time: chrono::DateTime<chrono::Utc>, seen: &mut usize) -> bool {
+        match self.last {
+            Some(last) if time < last => true,
+            Some(last) if time == last && *seen < self.count => {
+                *seen += 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn delivered(&mut self, time: chrono::DateTime<chrono::Utc>) {
+        if self.last == Some(time) {
+            self.count = self.count.saturating_add(1);
+        } else {
+            self.last = Some(time);
+            self.count = 1;
+        }
+    }
+}
+
+fn timestamped_log_frame(message: &[u8]) -> Result<(chrono::DateTime<chrono::Utc>, &[u8])> {
+    let split = message
+        .iter()
+        .take(64)
+        .position(|byte| *byte == b' ')
+        .context("Docker log frame has no timestamp separator")?;
+    let timestamp = std::str::from_utf8(&message[..split])?;
+    let time = chrono::DateTime::parse_from_rfc3339(timestamp)?.with_timezone(&chrono::Utc);
+    Ok((time, &message[split + 1..]))
+}
+
+fn next_log_retry(delay: Duration) -> Duration {
+    (delay * 2).min(Duration::from_secs(30))
+}
+
+fn spawn_log_channel(docker: Docker, container_id: String, stdout: bool) -> DockerLogReader {
+    let (reader, mut writer) = duplex(64 * 1024);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let task_cancel = cancel.clone();
+    tokio::spawn(async move {
+        let channel = if stdout { "stdout" } else { "stderr" };
+        let mut cursor = LogCursor::default();
+        let mut retry = Duration::from_secs(1);
+        loop {
+            let replay = cursor;
+            let mut seen = 0usize;
+            let options = LogsOptionsBuilder::new()
+                .follow(true)
+                .stdout(stdout)
+                .stderr(!stdout)
+                .timestamps(true)
+                .since(replay.since())
+                .build();
+            let mut stream = docker.logs(&container_id, Some(options));
+            let clean_end = loop {
+                let frame = tokio::select! {
+                    _ = task_cancel.cancelled() => return,
+                    frame = stream.next() => frame,
+                };
+                let message = match frame {
+                    Some(Ok(LogOutput::StdOut { message })) if stdout => message,
+                    Some(Ok(LogOutput::StdErr { message })) if !stdout => message,
+                    Some(Ok(_)) => {
+                        tracing::warn!(container = %container_id, channel, "Unexpected Docker log channel; telemetry may be incomplete");
+                        continue;
+                    }
+                    Some(Err(error)) => {
+                        tracing::warn!(container = %container_id, channel, %error, "Docker log stream interrupted; retrying");
+                        break false;
+                    }
+                    None => break true,
+                };
+                let (time, payload) = match timestamped_log_frame(&message) {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        tracing::error!(container = %container_id, channel, %error, "Cannot safely resume Docker log stream; frame omitted");
+                        continue;
+                    }
+                };
+                if replay.should_replay_skip(time, &mut seen) {
+                    continue;
+                }
+                if cursor.last.is_some_and(|last| time < last) {
+                    tracing::warn!(container = %container_id, channel, "Docker log timestamps moved backwards; telemetry may be incomplete");
+                    continue;
+                }
+                let written = tokio::select! {
+                    _ = task_cancel.cancelled() => return,
+                    result = writer.write_all(payload) => result,
+                };
+                if written.is_err() {
+                    return;
+                }
+                cursor.delivered(time);
+                retry = Duration::from_secs(1);
+            };
+            drop(stream);
+            let inspected = tokio::select! {
+                _ = task_cancel.cancelled() => return,
+                result = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    docker.inspect_container(&container_id, None),
+                ) => result,
+            };
+            match inspected {
+                Ok(Ok(container)) if clean_end && container.state
+                    .as_ref()
+                    .and_then(|state| state.running) == Some(false) => return,
+                Ok(Err(bollard::errors::Error::DockerResponseServerError {
+                    status_code: 404, ..
+                })) => {
+                    tracing::warn!(container = %container_id, channel, "Docker log source no longer exists");
+                    return;
+                }
+                Ok(Err(error)) => tracing::warn!(container = %container_id, channel, %error, "Cannot inspect Docker log source"),
+                Err(error) => tracing::warn!(container = %container_id, channel, %error, "Docker log source inspection timed out"),
+                _ => {}
+            }
+            tracing::warn!(container = %container_id, channel, ?retry, "Docker telemetry unavailable; reconnect scheduled");
+            tokio::select! {
+                _ = task_cancel.cancelled() => return,
+                _ = tokio::time::sleep(retry) => {}
+            }
+            retry = next_log_retry(retry);
+        }
+    });
+    DockerLogReader { stream: reader, cancel }
+}
+
 fn spawn_log_demux(
     docker: Docker,
     container_id: String,
 ) -> (impl AsyncRead + Send, impl AsyncRead + Send) {
-    let (stdout_reader, mut stdout_writer) = duplex(64 * 1024);
-    let (stderr_reader, mut stderr_writer) = duplex(64 * 1024);
-
-    tokio::spawn(async move {
-        let options = LogsOptionsBuilder::new()
-            .follow(true)
-            .stdout(true)
-            .stderr(true)
-            .build();
-        let mut stream = docker.logs(&container_id, Some(options));
-        while let Some(next) = stream.next().await {
-            match next {
-                Ok(LogOutput::StdOut { message }) => {
-                    if stdout_writer.write_all(&message).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(LogOutput::StdErr { message }) => {
-                    if stderr_writer.write_all(&message).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!("Container {} log stream ended: {e}", container_id);
-                    break;
-                }
-            }
-        }
-    });
-
-    (stdout_reader, stderr_reader)
+    (
+        spawn_log_channel(docker.clone(), container_id.clone(), true),
+        spawn_log_channel(docker, container_id, false),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_replay_skips_delivered_prefix_but_preserves_equal_timestamp_records() {
+        let (first, payload) = timestamped_log_frame(b"2026-01-02T03:04:05.123456789Z first\n").unwrap();
+        assert_eq!(payload, b"first\n");
+        let (second, _) = timestamped_log_frame(b"2026-01-02T03:04:05.123456790Z second\n").unwrap();
+        assert!(timestamped_log_frame(b"malformed frame\n").is_err());
+        let mut cursor = LogCursor::default();
+        cursor.delivered(first);
+        cursor.delivered(first);
+        let mut seen = 0;
+        assert!(cursor.should_replay_skip(first, &mut seen));
+        assert!(cursor.should_replay_skip(first, &mut seen));
+        assert!(!cursor.should_replay_skip(first, &mut seen));
+        assert!(!cursor.should_replay_skip(second, &mut seen));
+        assert_eq!(cursor.since() as i64, first.timestamp() - 1);
+    }
+
+    #[test]
+    fn log_retry_is_bounded() {
+        let mut delay = Duration::from_secs(1);
+        for _ in 0..20 {
+            delay = next_log_retry(delay);
+        }
+        assert_eq!(delay, Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn dropping_one_log_reader_cancels_only_its_channel() {
+        let (stdout, _stdout_writer) = duplex(64);
+        let (stderr, _stderr_writer) = duplex(64);
+        let out_cancel = tokio_util::sync::CancellationToken::new();
+        let err_cancel = tokio_util::sync::CancellationToken::new();
+        let out = DockerLogReader { stream: stdout, cancel: out_cancel.clone() };
+        let err = DockerLogReader { stream: stderr, cancel: err_cancel.clone() };
+        drop(err);
+        assert!(err_cancel.is_cancelled());
+        assert!(!out_cancel.is_cancelled());
+        drop(out);
+        assert!(out_cancel.is_cancelled());
+    }
+
 
     /// A `Docker` handle that constructs successfully (points at a real
     /// file, so `connect_with_unix`'s existence check passes) but fails
