@@ -67,7 +67,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn verified_connection_accepts_same_account_socket() {
-        let path = std::env::temp_dir().join(format!(
+        use std::os::unix::fs::DirBuilderExt;
+        #[cfg(target_os = "macos")]
+        let temp_root = std::path::PathBuf::from("/tmp");
+        #[cfg(not(target_os = "macos"))]
+        let temp_root = std::env::temp_dir();
+        let directory = temp_root.join(format!(
             "homerun-ipc-peer-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -75,11 +80,16 @@ mod tests {
                 .unwrap()
                 .as_nanos(),
         ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let path = directory.join("s");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let connection = super::connect_verified(&path).await;
-        std::fs::remove_file(&path).unwrap();
-        assert!(connection.is_ok());
         drop(listener);
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert!(connection.is_ok());
     }
 
     #[cfg(windows)]

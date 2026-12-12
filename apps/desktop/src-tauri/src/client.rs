@@ -1083,12 +1083,21 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn request_deadline_covers_headers_and_body_without_replaying_mutations() {
+        use std::os::unix::fs::DirBuilderExt;
         use std::time::Duration;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Darwin's sockaddr_un has a 104-byte path limit. Its default
+        // TMPDIR may already consume most of that limit on CI.
+        #[cfg(target_os = "macos")]
+        let temp_root = std::path::PathBuf::from("/tmp");
+        #[cfg(not(target_os = "macos"))]
+        let temp_root = std::env::temp_dir();
         for send_headers in [false, true] {
-            let directory =
-                std::env::temp_dir().join(format!("homerun-ipc-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir(&directory).unwrap();
+            let directory = temp_root.join(format!("homerun-ipc-{}", uuid::Uuid::new_v4()));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&directory)
+                .unwrap();
             let socket = directory.join("fixture.sock");
             let listener = tokio::net::UnixListener::bind(&socket).unwrap();
             let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));

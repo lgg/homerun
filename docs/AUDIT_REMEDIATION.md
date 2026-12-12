@@ -1,6 +1,6 @@
 # Audit remediation tracker — #50–#56
 
-Status: **in progress; do not merge or publish yet**. 50 implemented/unverified, 2 partial, 0 open; 0 verified complete.
+Status: **CI validation in progress; do not merge or publish yet**. See the latest CI checkpoint below for platform evidence and outstanding acceptance. Original issue checkboxes remain open pending their individual acceptance.
 
 Base: `8289bd9294b67b77b6df95ac1b7cb36ae977b275`.
 Working branch: `audit/fix-50-56`.
@@ -235,3 +235,14 @@ Maintainer authorized the CI validation phase. The quality action now runs manda
 ## First native CI remediation — run 48927004777
 
 All four frontend suites passed (169 tests each). Windows and both macOS jobs failed compiling the TUI because the limited HTTP body returns a boxed dynamic error without anyhow's Context extension. Convert it with anyhow::Error::from_boxed before adding context, retaining the body limit and error chain. Ubuntu's workspace cargo-audit reported nine vulnerabilities (rustls, serde_json, url, zip) plus repairable rustix/Tokio unsoundness and yanked serde/pin-project-lite packages. Both lockfiles were updated using exact crates.io-index release metadata, checksums and dependency requirements, including zip's new target-specific nix dependency and URL's form_urlencoded requirement. Cargo's actual locked resolution and advisory audit still need to pass. The unmaintained chrono and unsafe-libyaml advisories have no fixed upgrade; do not claim a warning-free audit. Actual CI rustfmt hunks (workspace and Tauri) and pre-commit non-Rust formatting diffs were applied against exact source contexts. The first run did not reach independent Rust/Tauri coverage measurements. Move mandatory dependency audits after the other gates and execute both Rust lockfile audits independently even if one fails; errors still fail the job. No gates waived, no release.
+
+
+### CI checkpoint: 48932800675 and reviewed coverage floors
+
+Source revision `af93475098b21be4bc03689b0b927cc43d4ca02c`. [CI run](https://github.com/lgg/homerun/actions/runs/48932800675): Ubuntu x64 and Windows x64 passed the complete quality job, including Tauri, Clippy, and formatting. Both macOS architectures passed the workspace Rust suite (including the Darwin process-termination and delayed-health regressions), Clippy, and CLI smoke, but the Tauri deadline fixture failed before exercising its assertion because the Unix socket path exceeded Darwin's SUN_LEN. Use a short private test directory on macOS, not a longer TMPDIR pathname; leave the production socket policy and timeout assertions unchanged. New revision still requires all four quality receipts.
+
+The required Linux delegated cgroup acceptance ran all three fixtures successfully. This confirms those fixtures, not arbitrary detached-process containment on native macOS or the full real Windows service guardian/restart/upgrade acceptance in 54.3. No new containment guarantee is asserted. Those remaining criteria and any other native package/installation acceptance remain open.
+
+For 56.11, the successful Linux quality job [150499015544](https://github.com/lgg/homerun/actions/runs/48932800675/job/150499015544) printed independent measured counts and uploaded the [measured-coverage artifact](https://github.com/lgg/homerun/actions/runs/48932800675/artifacts/16598602561) (SHA-256 `b5c07c9bd9d2f1c3bbac43c04d56fc8f963fe76ef41941159ff19368e9026bcb`). The committed baseline uses the exact counts from that job's coverage-gate output: workspace 20785/26868 lines and 2313/2872 functions; Tauri 393/2068 lines and 45/448 functions; frontend 1180/2114 lines, 278/649 functions and 825/2043 branches. Rust branch metrics were unavailable; no floor is invented. These are non-regression floors, not adequate-coverage targets: Tauri bridge coverage is particularly low (19.00% lines, 10.04% functions). Both CI and the manual coverage workflow now require the baseline to exist, and compare exact fractions separately. The next CI must verify the floors on the updated revision.
+
+Cargo advisory audit passed; npm audit at the existing high-severity threshold passed, with three moderate Vitest-related findings still reported. Existing Rust unmaintained/unsound/yanked warnings remain visible. No audit suppression added. No release requested or published.

@@ -73,7 +73,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        python3 scripts/ci/coverage-gate.py --workspace "$RUNNER_TEMP/homerun-coverage/"workspace.info --tauri "$RUNNER_TEMP/homerun-coverage/"tauri.info --frontend apps/desktop/coverage/lcov.info --baseline scripts/ci/coverage-baseline.json --candidate "$RUNNER_TEMP/homerun-coverage/"baseline-candidate.json --revision "$(git rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+        python3 scripts/ci/coverage-gate.py --workspace "$RUNNER_TEMP/homerun-coverage/"workspace.info --tauri "$RUNNER_TEMP/homerun-coverage/"tauri.info --frontend apps/desktop/coverage/lcov.info --baseline scripts/ci/coverage-baseline.json --candidate "$RUNNER_TEMP/homerun-coverage/"baseline-candidate.json --require-baseline --revision "$(git rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
     - name: Upload independent coverage measurements
       if: runner.os == 'Linux'
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
