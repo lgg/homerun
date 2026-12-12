@@ -178,7 +178,7 @@ pub async fn find_runner_pid(runner_dir: &Path) -> Result<Option<u32>> {
             if !identity.is_current().await? {
                 continue;
             }
-            if !runtime_scope_member(runner_dir, identity.pid, &scope)? {
+            if !runtime_scope_member(runner_dir, identity.pid, &scope).await? {
                 if identity.is_current().await? {
                     anyhow::bail!("Cannot verify native runner ownership for PID {}", identity.pid);
                 }
@@ -234,7 +234,7 @@ pub async fn runner_process_identity(
         if !identity.is_current().await? {
             return Ok(None);
         }
-        anyhow::ensure!(runtime_scope_member(runner_dir, pid, &scope)?, "Reattached listener ownership changed");
+        anyhow::ensure!(runtime_scope_member(runner_dir, pid, &scope).await?, "Reattached listener ownership changed");
         if !identity.is_current().await? {
             return Ok(None);
         }
@@ -1162,10 +1162,19 @@ pub async fn recover_pending_native_script(runner_dir: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn runtime_scope_member(directory: &Path, pid: u32, scope: &str) -> Result<bool> {
+async fn runtime_scope_member(directory: &Path, pid: u32, scope: &str) -> Result<bool> {
+    let directory = directory.to_owned();
+    let scope = scope.to_owned();
+    tokio::task::spawn_blocking(move || runtime_scope_member_blocking(&directory, pid, &scope))
+        .await
+        .context("Native ownership inspection task failed")?
+}
+
+#[cfg(unix)]
+fn runtime_scope_member_blocking(directory: &Path, pid: u32, scope: &str) -> Result<bool> {
     #[cfg(target_os = "linux")]
-    if let Some(member) = native_cgroup::member(directory, scope, pid)? {
-        return Ok(member);
+    if native_cgroup::member(directory, scope, pid)? == Some(true) {
+        return Ok(true);
     }
     #[cfg(target_os = "macos")]
     if macos_lineage::member(directory, scope, pid)? {
@@ -1197,7 +1206,7 @@ pub async fn kill_orphaned_processes(runner_dir: &Path) -> Result<()> {
         anyhow::ensure!(supports_live_native_reattachment() || macos_lineage::has_record(runner_dir)?,
             "Previous macOS runtime ownership cannot be recovered on this system; independently confirm cleanup before clearing its record");
         for identity in identities {
-            if identity.is_current().await? && !runtime_scope_member(runner_dir, identity.pid, &scope)? {
+            if identity.is_current().await? && !runtime_scope_member(runner_dir, identity.pid, &scope).await? {
                 anyhow::bail!("Unverified legacy native process {} remains in {}", identity.pid, runner_dir.display());
             }
         }
@@ -1761,14 +1770,15 @@ async fn supervise_delegated_cgroup(
                 }
             }
         }
-        // The kernel owns the whole delegated tree, including detached and
-        // unmarked descendants. Do not require a global session-table scan.
-        native_cgroup::cleanup(directory, scope, kind).await?;
-        // A root that moved out of the delegated cgroup still has our
-        // unreaped identity. Terminate it via the anchored group as well.
+        // Stop the original group before draining the delegated tree,
+        // including a root that moved out of the cgroup. Its unreaped
+        // identity still anchors the group ID.
         if !unix_child_exited_unreaped(pid)? {
             signal_owned_unix_group(pid, libc::SIGKILL)?;
         }
+        // The kernel owns the delegated tree, including detached and
+        // unmarked descendants. No global session-table scan is required.
+        native_cgroup::cleanup(directory, scope, kind).await?;
     } else {
         native_cgroup::cleanup(directory, scope, kind).await?;
     }

@@ -14,6 +14,15 @@ const IDS_PER_PAGE: u64 = 4096;
 const PAGE_BYTES: usize = (IDS_PER_PAGE / 8) as usize;
 const MAX_RECORD_BYTES: u64 = 2 * 1024 * 1024;
 
+// A cancelled async caller cannot cancel an already-running blocking scan.
+// Serialize read/extend/flush and retirement so a late observer cannot
+// overwrite a newer page or recreate pages after cleanup.
+static JOURNAL_TRANSACTION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn journal_transaction() -> Result<std::sync::MutexGuard<'static, ()>> {
+    JOURNAL_TRANSACTION.lock().map_err(|_| anyhow::anyhow!("Darwin lineage transaction poisoned"))
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
@@ -79,6 +88,7 @@ fn save(directory: &Path, record: &Record) -> Result<()> {
 }
 
 pub(super) fn prepare(directory: &Path, scope: &str) -> Result<()> {
+    let _transaction = journal_transaction()?;
     ensure_no_record(directory)?;
     let record = Record {
         scope: scope.to_owned(),
@@ -90,6 +100,7 @@ pub(super) fn prepare(directory: &Path, scope: &str) -> Result<()> {
 }
 
 pub(super) fn capture_root(directory: &Path, scope: &str, pid: u32) -> Result<()> {
+    let _transaction = journal_transaction()?;
     let mut record = read(directory, scope)?.context("Missing pending Darwin lineage record")?;
     anyhow::ensure!(record.boot == boot_session()? && record.known.is_empty() && !record.finished, "Darwin lineage admission changed");
     let root = Identity::read_owned_root(pid)?.context("Cannot identify owned Darwin root")?;
@@ -198,6 +209,7 @@ impl Journal {
 }
 
 pub(super) fn observe(directory: &Path, scope: &str) -> Result<Vec<Identity>> {
+    let _transaction = journal_transaction()?;
     let Some(record) = read(directory, scope)? else { return Ok(Vec::new()); };
     // Process unique IDs are boot-local. Never signal using a previous
     // boot's IDs. A reboot terminates every process of that old lineage.
@@ -272,6 +284,7 @@ pub(super) fn rollback_unstarted(directory: &Path, scope: &str) -> Result<()> {
 }
 
 pub(super) fn finish(directory: &Path, scope: &str) -> Result<()> {
+    let _transaction = journal_transaction()?;
     if let Some(mut record) = read(directory, scope)? {
         if !record.finished {
             record.finished = true;

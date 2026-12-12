@@ -34,6 +34,10 @@ struct Record {
     root_ino: u64,
     group_dev: u64,
     group_ino: u64,
+    // Persist verified drainage before removing the kernel directory.
+    // Older records have not established this proof.
+    #[serde(default)]
+    drained: bool,
 }
 
 fn boot_id() -> Result<String> {
@@ -135,8 +139,9 @@ impl VerifiedGroup {
 
 impl Record {
     /// Pin the actual cgroup directory before opening control files.
-    /// A vanished group on the same verified root cannot contain processes:
-    /// the kernel only permits removing an empty cgroup.
+    /// A missing path is not by itself evidence of removal: Linux also
+    /// allows renaming a cgroup. Only our durable drainage record or a
+    /// different boot permits treating an absent group as cleaned.
     fn verified_group(&self) -> Result<Option<VerifiedGroup>> {
         if self.boot != boot_id()? {
             return Ok(None);
@@ -158,7 +163,13 @@ impl Record {
         };
         if fd < 0 {
             let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::NotFound { return Ok(None); }
+            if error.kind() == std::io::ErrorKind::NotFound {
+                anyhow::ensure!(
+                    self.drained,
+                    "Native cgroup disappeared before verified drainage; it may have been renamed"
+                );
+                return Ok(None);
+            }
             return Err(error.into());
         }
         let directory = unsafe { File::from_raw_fd(fd) };
@@ -192,6 +203,7 @@ pub(super) fn prepare(
             scope: scope.to_owned(), boot: boot_id()?, root,
             root_dev: root_meta.dev(), root_ino: root_meta.ino(),
             group_dev: group_meta.dev(), group_ino: group_meta.ino(),
+            drained: false,
         };
         let verified = record.verified_group()?.context("New cgroup vanished before admission")?;
         anyhow::ensure!(!verified.populated()?, "New native cgroup unexpectedly populated");
@@ -206,9 +218,16 @@ pub(super) fn prepare(
     let membership = match prepared {
         Ok(membership) => membership,
         Err(error) => {
-            // No child has been spawned. An empty directory can be removed.
-            if let Err(cleanup) = std::fs::remove_dir(&group) {
-                tracing::warn!(%cleanup, path = %group.display(), "Cannot remove unstarted native cgroup");
+            // If ownership was already committed, the caller's normal
+            // cleanup must drain it and persist proof before unlinking it.
+            // Only a definitely unrecorded, never-admitted group is removed here.
+            if matches!(
+                std::fs::symlink_metadata(kind.record(directory)),
+                Err(ref inspection) if inspection.kind() == std::io::ErrorKind::NotFound
+            ) {
+                if let Err(cleanup) = std::fs::remove_dir(&group) {
+                    tracing::warn!(%cleanup, path = %group.display(), "Cannot remove unstarted native cgroup");
+                }
             }
             return Err(error.context("Delegated native cgroup setup failed"));
         }
@@ -274,7 +293,8 @@ pub(super) fn member(directory: &Path, scope: &str, pid: u32) -> Result<Option<b
 }
 
 pub(super) async fn cleanup(directory: &Path, scope: &str, kind: Kind) -> Result<()> {
-    let Some(record) = read_record(directory, scope, kind)? else { return Ok(()); };
+    let Some(mut record) = read_record(directory, scope, kind)? else { return Ok(()); };
+    let path = kind.record(directory);
     if let Some(group) = record.verified_group()? {
         group.kill().context("Cannot kill owned native cgroup")?;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
@@ -282,9 +302,11 @@ pub(super) async fn cleanup(directory: &Path, scope: &str, kind: Kind) -> Result
             anyhow::ensure!(tokio::time::Instant::now() < deadline, "Native cgroup remains populated");
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
+        record.drained = true;
+        crate::persistence::atomic_write(&path, &serde_json::to_vec(&record)?, Some(0o600))?;
+        crate::persistence::sync_parent(&path)?;
         group.remove_empty().context("Cannot remove empty native cgroup")?;
     }
-    let path = kind.record(directory);
     std::fs::remove_file(&path)?;
     crate::persistence::sync_parent(&path)?;
     Ok(())
@@ -293,6 +315,37 @@ pub(super) async fn cleanup(directory: &Path, scope: &str, kind: Kind) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires an explicitly delegated writable cgroup v2; exercised by the required Linux quality step"]
+    async fn linux_delegated_cgroup_missing_path_requires_drainage_proof() {
+        let directory = tempfile::tempdir().unwrap();
+        let scope = uuid::Uuid::new_v4().to_string();
+        let mut command = tokio::process::Command::new("unused-fixture");
+        prepare(&mut command, directory.path(), &scope, Kind::Runtime).unwrap();
+        let mut record = read_record(directory.path(), &scope, Kind::Runtime).unwrap().unwrap();
+        let group = record.root.join(group_name(&scope).unwrap());
+        let renamed = record.root.join(format!("renamed-{scope}"));
+        std::fs::rename(&group, &renamed).unwrap();
+        let result = cleanup(directory.path(), &scope, Kind::Runtime).await;
+        // Restore the fixture even if the assertion below will fail.
+        std::fs::rename(&renamed, &group).unwrap();
+        assert!(result.is_err());
+        assert!(!read_record(directory.path(), &scope, Kind::Runtime).unwrap().unwrap().drained);
+
+        // Model interruption after verified drainage and directory removal,
+        // but before deleting the durable record.
+        let verified = record.verified_group().unwrap().unwrap();
+        verified.kill().unwrap();
+        assert!(!verified.populated().unwrap());
+        record.drained = true;
+        let path = Kind::Runtime.record(directory.path());
+        crate::persistence::atomic_write(&path, &serde_json::to_vec(&record).unwrap(), Some(0o600)).unwrap();
+        crate::persistence::sync_parent(&path).unwrap();
+        verified.remove_empty().unwrap();
+        cleanup(directory.path(), &scope, Kind::Runtime).await.unwrap();
+        ensure_no_record(directory.path(), Kind::Runtime).unwrap();
+    }
 
     #[test]
     fn script_and_runtime_records_are_independent() {
