@@ -198,3 +198,7 @@ enter a **Custom** image). The runner registers with the `rust` label, and
 To run HomeRun's own CI you keep at least one **`rust`** runner and one base
 **`docker`** runner online — see `.github/workflows/ci.yml` for how jobs are
 routed.
+
+### Publishing first-party images
+
+The release workflow stages both architectures under run-specific candidate tags, builds Rust against the exact base index digest, and smoke-tests both images before moving release aliases. Only a canonical release tag on master history may create versioned aliases; only the newest such tag may move `ubuntu-24.04` and `rust`. Manual branch dispatch publishes candidate tags only. Existing versioned aliases are never overwritten; legacy Rust images without a verifiable base-digest label require manual inspection instead of automatic retagging. OCI tag updates are not atomic; the workflow attempts to restore previous floating aliases on failure and reports failure if recovery is needed. A first publication or forced cancellation can require a retry. Pin exact image digests when consistency across pulls matters.

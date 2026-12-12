@@ -3,25 +3,37 @@ name: Docker Runner Image
 on:
   push:
     tags: ["v*"]
-  # Allow publishing the runner images (base + rust) on demand, without
-  # waiting for a release tag — e.g. to make a new/updated image available to
-  # runners before the next release. Uses github.ref_name for the extra tag.
   workflow_dispatch:
 
 permissions:
   contents: read
   packages: write
 
+# Every publisher shares the same lock, including manual retries.
 concurrency:
-  group: docker-runner-image-${{ github.ref }}
-  cancel-in-progress: true
+  group: homerun-runner-image-publication
+  cancel-in-progress: false
 
 jobs:
   build-and-push:
-    name: Build and push runner images
+    if: github.repository == 'lgg/homerun'
+    name: Build, test and promote runner images
     runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      IMAGE_REPO: ghcr.io/lgg/homerun-runner
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate release ref and resolve immutable images
+        id: meta
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/ci/promote-runner-images.py prepare
+
       - name: Log in to GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
@@ -33,47 +45,38 @@ jobs:
         uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      # Only a release tag or a build from master may move the floating
-      # `:ubuntu-24.04` / `:rust` tags that every runner pulls by default. A
-      # workflow_dispatch from any other branch publishes ONLY a branch-scoped
-      # tag, so an ad-hoc build can be tested without silently shipping an
-      # unintended image to all runners. ref_name is slash-sanitized for tags.
-      - name: Compute image tags
-        id: meta
-        run: |
-          # GHCR repository names must be lowercase; github.repository_owner
-          # preserves the account's original case (e.g. "aGallea").
-          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          REPO="ghcr.io/${OWNER}/homerun-runner"
-          SAFE_REF="${GITHUB_REF_NAME//\//-}"
-          if [ "${{ github.ref_type }}" = "tag" ] || [ "${{ github.ref_name }}" = "master" ]; then
-            BASE_IMAGE="${REPO}:${SAFE_REF}"
-            BASE_TAGS="${REPO}:ubuntu-24.04"$'\n'"${REPO}:${SAFE_REF}"
-            RUST_TAGS="${REPO}:rust"$'\n'"${REPO}:rust-${SAFE_REF}"
-          else
-            BASE_IMAGE="${REPO}:branch-${SAFE_REF}"
-            BASE_TAGS="${REPO}:branch-${SAFE_REF}"
-            RUST_TAGS="${REPO}:rust-branch-${SAFE_REF}"
-          fi
-          {
-            echo "base_image=$BASE_IMAGE"
-            echo "base_tags<<EOF"; printf '%s\n' "$BASE_TAGS"; echo "EOF"
-            echo "rust_tags<<EOF"; printf '%s\n' "$RUST_TAGS"; echo "EOF"
-          } >> "$GITHUB_OUTPUT"
 
-      - name: Build and push
+      - name: Build staged base
+        id: base
+        if: steps.meta.outputs.base_digest == ''
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: docker/runner-base
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.meta.outputs.base_tags }}
+          tags: ${{ env.IMAGE_REPO }}:candidate-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: Build and push (rust)
+      - name: Build staged Rust image from exact base digest
+        id: rust
+        if: steps.meta.outputs.rust_digest == ''
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: docker/runner-rust
-          build-args: BASE_IMAGE=${{ steps.meta.outputs.base_image }}
+          build-args: BASE_IMAGE=${{ env.IMAGE_REPO }}@${{ steps.meta.outputs.base_digest || steps.base.outputs.digest }}
+          labels: org.opencontainers.image.base.digest=${{ steps.meta.outputs.base_digest || steps.base.outputs.digest }}
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.meta.outputs.rust_tags }}
+          tags: ${{ env.IMAGE_REPO }}:rust-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Smoke-test both immutable images on both architectures
+        env:
+          BASE_DIGEST: ${{ steps.meta.outputs.base_digest || steps.base.outputs.digest }}
+          RUST_DIGEST: ${{ steps.meta.outputs.rust_digest || steps.rust.outputs.digest }}
+        run: python3 scripts/ci/promote-runner-images.py smoke
+
+      - name: Preserve version tags and promote the newest trusted pair
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE_DIGEST: ${{ steps.meta.outputs.base_digest || steps.base.outputs.digest }}
+          RUST_DIGEST: ${{ steps.meta.outputs.rust_digest || steps.rust.outputs.digest }}
+        run: python3 scripts/ci/promote-runner-images.py promote
