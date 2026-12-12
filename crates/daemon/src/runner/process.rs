@@ -3,9 +3,9 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use std::path::Path;
 use std::process::Stdio;
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 
-use crate::platform::process::{config_script, configure_process_group, run_script};
+use crate::platform::process::{config_script, spawn_owned, run_script, OwnedChild};
 use crate::platform::shell::SHELL_PATH;
 
 pub use crate::platform::process::{find_runner_pid, kill_orphaned_processes};
@@ -37,20 +37,12 @@ async fn capture_bounded(mut reader: impl AsyncRead + Unpin) -> std::io::Result<
 
 async fn run_script_bounded(command: &mut Command, deadline: Duration) -> Result<ScriptOutput> {
     command.kill_on_drop(true).stdout(Stdio::piped()).stderr(Stdio::piped());
-    configure_process_group(command);
-    let mut child = command.spawn()?;
+    let mut child = spawn_owned(command)?;
     let stdout = child.stdout.take().context("Script stdout unavailable")?;
     let stderr = child.stderr.take().context("Script stderr unavailable")?;
-    #[cfg(target_os = "linux")]
     let stop = tokio::sync::Notify::new();
     let outcome = tokio::time::timeout(deadline, async {
-        // On Linux the unreaped root anchors the group identity until all
-        // ordinary descendants are gone. Do not reap it just because stdout
-        // or stderr is still held open by a surviving grandchild.
-        #[cfg(target_os = "linux")]
-        let wait = crate::platform::process::supervise_owned_linux_group(&mut child, &stop, "configuration script");
-        #[cfg(not(target_os = "linux"))]
-        let wait = async { child.wait().await.map_err(anyhow::Error::from) };
+        let wait = child.supervise(&stop, "configuration script");
         let (status, stdout, stderr) = tokio::try_join!(
             wait,
             async { capture_bounded(stdout).await.map_err(anyhow::Error::from) },
@@ -61,36 +53,12 @@ async fn run_script_bounded(command: &mut Command, deadline: Duration) -> Result
     match outcome {
         Ok(Ok(output)) => Ok(output),
         failure => {
-            // Only signal a root whose child handle still owns its PID.
-            // If it has already been reaped we cannot prove descendants are gone.
-            #[cfg(target_os = "linux")]
-            let cleanup = if child.id().is_some() {
-                stop.notify_one();
-                match tokio::time::timeout(
-                    Duration::from_secs(12),
-                    crate::platform::process::supervise_owned_linux_group(&mut child, &stop, "configuration cleanup"),
-                ).await {
-                    Ok(result) => result.map(|_| ()),
-                    Err(_) => Err(anyhow::anyhow!("Owned configuration process tree cleanup timed out")),
-                }
-            } else {
-                Err(anyhow::anyhow!("Root script already exited; remaining output producer cannot be confirmed"))
-            };
-            #[cfg(not(target_os = "linux"))]
-            let cleanup = if let Some(pid) = child.id() {
-                #[cfg(unix)]
-                let stopped = crate::platform::process::signal_process_group(pid, libc::SIGKILL);
-                #[cfg(windows)]
-                let stopped = crate::platform::process::terminate_process_tree(pid).await;
-                match stopped {
-                    Ok(()) => tokio::time::timeout(Duration::from_secs(10), child.wait())
-                        .await
-                        .context("Timed out reaping configuration script")?
-                        .map(|_| ()).map_err(anyhow::Error::from),
-                    Err(error) => Err(error),
-                }
-            } else {
-                Err(anyhow::anyhow!("Root script already exited; descendant cleanup cannot be confirmed"))
+            stop.notify_one();
+            let cleanup = match tokio::time::timeout(
+                Duration::from_secs(12), child.supervise(&stop, "configuration cleanup"),
+            ).await {
+                Ok(result) => result.map(|_| ()),
+                Err(_) => Err(anyhow::anyhow!("Owned configuration process tree cleanup timed out")),
             };
             let reason = match failure {
                 Ok(Err(error)) => format!("Script I/O failed: {error}"),
@@ -165,7 +133,7 @@ pub async fn configure_runner(
     Ok(())
 }
 
-pub async fn start_runner(runner_dir: &Path) -> Result<Child> {
+pub async fn start_runner(runner_dir: &Path) -> Result<OwnedChild> {
     let dir_str = runner_dir.to_string_lossy().to_string();
     let mut cmd = Command::new(runner_dir.join(run_script()));
     cmd.current_dir(runner_dir)
@@ -179,11 +147,7 @@ pub async fn start_runner(runner_dir: &Path) -> Result<Child> {
         cmd.env("PATH", path);
     }
 
-    // Spawn in its own process group so we can signal the entire tree
-    configure_process_group(&mut cmd);
-
-    let child = cmd.spawn()?;
-    Ok(child)
+    spawn_owned(&mut cmd)
 }
 
 /// Remove stale configuration files left by a previous config script run.

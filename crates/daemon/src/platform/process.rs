@@ -286,8 +286,8 @@ pub async fn terminate_process_tree(pid: u32) -> Result<()> {
 // Keep the Linux group leader unreaped until its owned process group is
 // empty. The unreaped child reserves its PID, so group termination cannot
 // accidentally address a newly reused numeric group ID.
-#[cfg(target_os = "linux")]
-fn linux_child_exited_unreaped(pid: u32) -> Result<bool> {
+#[cfg(unix)]
+fn unix_child_exited_unreaped(pid: u32) -> Result<bool> {
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     let result = unsafe {
         libc::waitid(
@@ -303,17 +303,17 @@ fn linux_child_exited_unreaped(pid: u32) -> Result<bool> {
     Ok(unsafe { info.si_pid() } != 0)
 }
 
-#[cfg(target_os = "linux")]
-fn signal_owned_linux_group(pid: u32, signal: i32) -> Result<()> {
+#[cfg(unix)]
+fn signal_owned_unix_group(pid: u32, signal: i32) -> Result<()> {
     let group = i32::try_from(pid).context("Invalid group ID")?;
-    if group <= 0 || unsafe { libc::getpgid(group) } != group {
-        anyhow::bail!("Cannot verify owned Linux process group {pid}");
-    }
+    anyhow::ensure!(group > 0, "Invalid owned process group");
+    // waitid(WNOWAIT) above proves the child identity is still held; on
+    // Darwin getpgid may fail for an exited leader, even before reaping.
     if unsafe { libc::kill(-group, signal) } == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error().into())
+        return Ok(());
     }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) { Ok(()) } else { Err(error.into()) }
 }
 
 #[cfg(target_os = "linux")]
@@ -329,7 +329,7 @@ fn linux_stat_group(contents: &str) -> Result<(bool, u32, u32)> {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_session_live_members(leader: u32) -> Result<(bool, bool)> {
+fn unix_session_live_members(leader: u32) -> Result<(bool, bool)> {
     let mut group_live = false;
     let mut other_group_live = false;
     for entry in std::fs::read_dir("/proc")? {
@@ -358,31 +358,60 @@ fn linux_session_live_members(leader: u32) -> Result<(bool, bool)> {
     Ok((group_live, other_group_live))
 }
 
-#[cfg(target_os = "linux")]
-pub async fn supervise_owned_linux_group(
+#[cfg(target_os = "macos")]
+fn unix_session_live_members(leader: u32) -> Result<(bool, bool)> {
+    use sysinfo::{System, ProcessesToUpdate, ProcessRefreshKind, ProcessStatus};
+    let mut system = System::new();
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    let mut group_live = false;
+    let mut other_group_live = false;
+    for (pid, process) in system.processes() {
+        let pid = pid.as_u32();
+        if pid == leader || process.status() == ProcessStatus::Zombie { continue; }
+        let pid = i32::try_from(pid)?;
+        let session = unsafe { libc::getsid(pid) };
+        if session < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) { continue; }
+            return Err(error.into());
+        }
+        if session as u32 != leader { continue; }
+        let group = unsafe { libc::getpgid(pid) };
+        if group < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) { continue; }
+            return Err(error.into());
+        }
+        if group as u32 == leader { group_live = true; } else { other_group_live = true; }
+    }
+    Ok((group_live, other_group_live))
+}
+
+#[cfg(unix)]
+pub async fn supervise_owned_unix_group(
     child: &mut tokio::process::Child,
     stop: &tokio::sync::Notify,
     runner_id: &str,
 ) -> Result<std::process::ExitStatus> {
     use std::time::{Duration, Instant};
 
-    let pid = child.id().context("Missing Linux child PID")?;
+    let pid = child.id().context("Missing Unix child PID")?;
     let mut stopping = false;
     let mut graceful_at = None;
     loop {
         let cleanup: Result<bool> = async {
-            let exited = linux_child_exited_unreaped(pid)?;
+            let exited = unix_child_exited_unreaped(pid)?;
             if !stopping && !exited {
                 return Ok(false);
             }
             if graceful_at.is_none() {
-                signal_owned_linux_group(pid, libc::SIGTERM)?;
+                signal_owned_unix_group(pid, libc::SIGTERM)?;
                 graceful_at = Some(Instant::now());
             }
             let (live, outside_group) =
-                tokio::task::spawn_blocking(move || linux_session_live_members(pid)).await??;
+                tokio::task::spawn_blocking(move || unix_session_live_members(pid)).await??;
             if graceful_at.is_some_and(|start| start.elapsed() >= Duration::from_secs(5)) {
-                signal_owned_linux_group(pid, libc::SIGKILL)?;
+                signal_owned_unix_group(pid, libc::SIGKILL)?;
             }
             if outside_group {
                 // Clean up the anchored group, but do not claim termination
@@ -391,18 +420,18 @@ pub async fn supervise_owned_linux_group(
             }
             if exited && !live {
                 // Cover members created during the process-table snapshot.
-                signal_owned_linux_group(pid, libc::SIGKILL)?;
+                signal_owned_unix_group(pid, libc::SIGKILL)?;
                 let (live, outside_group) =
-                    tokio::task::spawn_blocking(move || linux_session_live_members(pid)).await??;
+                    tokio::task::spawn_blocking(move || unix_session_live_members(pid)).await??;
                 return Ok(!live && !outside_group);
             }
             Ok(false)
         }.await;
         match cleanup {
-            Ok(true) => return child.wait().await.context("Cannot reap Linux runner leader"),
+            Ok(true) => return child.wait().await.context("Cannot reap Unix runner leader"),
             Ok(false) => {}
             Err(error) => {
-                tracing::warn!(%runner_id, %error, "Owned Linux process group cleanup unconfirmed");
+                tracing::warn!(%runner_id, %error, "Owned Unix process group cleanup unconfirmed");
             }
         }
         tokio::select! {
@@ -472,6 +501,159 @@ pub fn configure_process_group(cmd: &mut tokio::process::Command) {
     cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
 }
 
+
+// A suspended root cannot launch descendants before assignment to the Job.
+// Keep the non-inheritable Job handle until the entire tree has exited.
+#[cfg(windows)]
+mod windows_job {
+    use anyhow::{Context, Result};
+    use std::{os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle}, time::Duration};
+    use windows_sys::Win32::{
+        Foundation::{HANDLE, INVALID_HANDLE_VALUE, ERROR_NO_MORE_FILES},
+        System::{
+            Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32},
+            JobObjects::{AssignProcessToJobObject, CreateJobObjectW, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE},
+            Threading::{OpenProcess, OpenThread, ResumeThread, PROCESS_SET_QUOTA, PROCESS_TERMINATE, THREAD_SUSPEND_RESUME, CREATE_SUSPENDED, CREATE_NEW_PROCESS_GROUP},
+        },
+    };
+
+    fn owned(handle: HANDLE) -> Result<OwnedHandle> {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+    }
+
+    pub(super) struct Job(OwnedHandle);
+
+    impl Job {
+        fn new() -> Result<Self> {
+            let handle = owned(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) })?;
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if unsafe { SetInformationJobObject(
+                handle.as_raw_handle(), JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of_val(&limits) as u32,
+            ) } == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(Self(handle))
+        }
+
+        fn assign_and_resume(&self, pid: u32) -> Result<()> {
+            let process = owned(unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) })?;
+            if unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), process.as_raw_handle()) } == 0 {
+                return Err(std::io::Error::last_os_error()).context("Cannot assign suspended runner to owned Job");
+            }
+            // std/Tokio close the original primary-thread handle. Recover the
+            // sole suspended thread while the process handle pins its identity.
+            let snapshot = owned(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) })?;
+            let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+            entry.dwSize = std::mem::size_of_val(&entry) as u32;
+            let mut present = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) };
+            let mut thread_id = None;
+            while present != 0 {
+                if entry.th32OwnerProcessID == pid {
+                    anyhow::ensure!(thread_id.is_none(), "Suspended runner has multiple threads");
+                    thread_id = Some(entry.th32ThreadID);
+                }
+                entry.dwSize = std::mem::size_of_val(&entry) as u32;
+                present = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) };
+            }
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
+                return Err(error).context("Cannot enumerate suspended runner thread");
+            }
+            let thread = owned(unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, thread_id.context("Missing suspended runner thread")?) })?;
+            let previous = unsafe { ResumeThread(thread.as_raw_handle()) };
+            anyhow::ensure!(previous == 1, "Cannot resume owned runner thread (suspend count {previous})");
+            Ok(())
+        }
+
+        pub(super) fn active(&self) -> Result<u32> {
+            let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+            if unsafe { QueryInformationJobObject(self.0.as_raw_handle(), JobObjectBasicAccountingInformation,
+                (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                std::mem::size_of_val(&accounting) as u32, std::ptr::null_mut()) } == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(accounting.ActiveProcesses)
+        }
+
+        pub(super) async fn terminate(&self) -> Result<()> {
+            if self.active()? == 0 { return Ok(()); }
+            if unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) } == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                if self.active()? == 0 { return Ok(()); }
+                anyhow::ensure!(tokio::time::Instant::now() < deadline, "Owned Job still has active processes");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+
+    pub(super) fn spawn(command: &mut tokio::process::Command) -> Result<super::OwnedChild> {
+        let job = Job::new()?;
+        command.creation_flags(CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP).kill_on_drop(true);
+        let mut child = command.spawn()?;
+        if let Err(error) = job.assign_and_resume(child.id().context("Missing suspended runner PID")?) {
+            // The root has never been permitted to launch a descendant.
+            let _ = child.start_kill();
+            return Err(error);
+        }
+        Ok(super::OwnedChild { child, job })
+    }
+}
+
+/// A child plus its platform ownership token. Never expose a bare spawned
+/// Windows child to lifecycle callers: dropping the Job kills the entire tree.
+pub struct OwnedChild {
+    child: tokio::process::Child,
+    #[cfg(windows)]
+    job: windows_job::Job,
+}
+
+impl std::ops::Deref for OwnedChild {
+    type Target = tokio::process::Child;
+    fn deref(&self) -> &Self::Target { &self.child }
+}
+impl std::ops::DerefMut for OwnedChild {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.child }
+}
+
+pub fn spawn_owned(command: &mut tokio::process::Command) -> Result<OwnedChild> {
+    #[cfg(windows)]
+    { windows_job::spawn(command) }
+    #[cfg(unix)]
+    {
+        configure_process_group(command);
+        Ok(OwnedChild { child: command.spawn()? })
+    }
+}
+
+impl OwnedChild {
+    pub async fn supervise(&mut self, stop: &tokio::sync::Notify, runner_id: &str) -> Result<std::process::ExitStatus> {
+        #[cfg(unix)]
+        { supervise_owned_unix_group(&mut self.child, stop, runner_id).await }
+        #[cfg(windows)]
+        {
+            let _ = runner_id;
+            let status = tokio::select! {
+                result = self.child.wait() => Some(result?),
+                _ = stop.notified() => None,
+            };
+            self.job.terminate().await?;
+            match status {
+                Some(status) => Ok(status),
+                None => Ok(self.child.wait().await?),
+            }
+        }
+    }
+}
+
 // ── Tests ────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -486,7 +668,7 @@ mod tests {
         assert!(linux_stat_group("malformed").is_err());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[tokio::test]
     async fn early_root_exit_does_not_leave_term_resistant_group_member() {
         use std::time::Duration;
@@ -503,19 +685,38 @@ mod tests {
         let stop = tokio::sync::Notify::new();
         let result = tokio::time::timeout(
             Duration::from_secs(15),
-            supervise_owned_linux_group(&mut child, &stop, "fixture"),
+            supervise_owned_unix_group(&mut child, &stop, "fixture"),
         ).await;
         if result.is_err() {
-            let _ = signal_owned_linux_group(leader, libc::SIGKILL);
+            let _ = signal_owned_unix_group(leader, libc::SIGKILL);
             let _ = child.wait().await;
         }
         assert!(result.unwrap().unwrap().success());
         let pid: u32 = std::fs::read_to_string(marker).unwrap().trim().parse().unwrap();
+        #[cfg(target_os = "linux")]
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+        #[cfg(target_os = "linux")]
         if let Ok(stat) = stat {
             let (live, group, session) = linux_stat_group(&stat).unwrap();
             assert!(!live || group != leader || session != leader);
         }
+        #[cfg(target_os = "macos")]
+        assert!(!unix_session_live_members(leader).unwrap().0);
+        #[cfg(target_os = "macos")]
+        let _ = pid;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_job_terminates_descendants_after_root_exits() {
+        let mut command = tokio::process::Command::new("cmd.exe");
+        command.args(["/D", "/C", "start /B cmd.exe /D /C ping -n 40 127.0.0.1 >NUL"]);
+        command.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        let mut child = spawn_owned(&mut command).unwrap();
+        let stop = tokio::sync::Notify::new();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(15), child.supervise(&stop, "fixture")).await.unwrap().unwrap();
+        assert!(result.success());
+        assert_eq!(child.job.active().unwrap(), 0);
     }
 
     #[test]
