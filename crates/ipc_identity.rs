@@ -81,23 +81,28 @@ pub(super) fn open_verified_pipe(name: &str) -> io::Result<tokio::net::windows::
     let client = tokio::net::windows::named_pipe::ClientOptions::new()
         .security_qos_flags(0x0001_0000)
         .open(name)?;
-    let handle = client.as_raw_handle() as HANDLE;
-    let mut pid = 0u32;
-    if unsafe { GetNamedPipeServerProcessId(handle, &mut pid) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if process.is_null() {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Cannot verify daemon pipe owner"));
-    }
-    let process = Token(process);
-    let server_sid = process_sid(process.0)?;
-    let mut confirmed_pid = 0u32;
-    if unsafe { GetNamedPipeServerProcessId(handle, &mut confirmed_pid) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if confirmed_pid != pid || server_sid != current_user_sid()? {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Daemon pipe belongs to another account"));
-    }
+    let verified = (|| -> io::Result<()> {
+        let handle = client.as_raw_handle() as HANDLE;
+        let mut pid = 0u32;
+        if unsafe { GetNamedPipeServerProcessId(handle, &mut pid) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Cannot verify daemon pipe owner"));
+        }
+        let process = Token(process);
+        let server_sid = process_sid(process.0)?;
+        let mut confirmed_pid = 0u32;
+        if unsafe { GetNamedPipeServerProcessId(handle, &mut confirmed_pid) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if confirmed_pid != pid || server_sid != current_user_sid()? {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Daemon pipe belongs to another account"));
+        }
+        Ok(())
+    })();
+    // Once opened, even a disappearing server is not evidence of absence.
+    verified.map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?;
     Ok(client)
 }

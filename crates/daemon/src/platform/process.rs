@@ -358,6 +358,44 @@ fn unix_session_live_members(leader: u32) -> Result<(bool, bool)> {
     Ok((group_live, other_group_live))
 }
 
+// The unreaped session leader anchors the session ID. Pin each other
+// member with a pidfd before rechecking membership and sending a signal.
+#[cfg(target_os = "linux")]
+fn signal_other_session_groups(leader: u32, signal: i32) -> Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else { continue; };
+        if pid <= 0 || pid as u32 == leader { continue; }
+        let stat = entry.path().join("stat");
+        let read_member = || -> Result<bool> {
+            match std::fs::read(&stat) {
+                Ok(bytes) => {
+                    let (live, group, session) = linux_stat_group(&String::from_utf8_lossy(&bytes))?;
+                    Ok(live && session == leader && group != leader)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ESRCH) => Ok(false),
+                Err(error) => Err(error.into()),
+            }
+        };
+        if !read_member()? { continue; }
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) { continue; }
+            return Err(error).context("Cannot pin owned session member");
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+        if !read_member()? { continue; }
+        if unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, std::ptr::null::<libc::siginfo_t>(), 0) } < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) { return Err(error.into()); }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 fn unix_session_live_members(leader: u32) -> Result<(bool, bool)> {
     use sysinfo::{System, ProcessesToUpdate, ProcessRefreshKind, ProcessStatus};
@@ -414,8 +452,15 @@ pub async fn supervise_owned_unix_group(
                 signal_owned_unix_group(pid, libc::SIGKILL)?;
             }
             if outside_group {
-                // Clean up the anchored group, but do not claim termination
-                // or signal an unanchored numeric group.
+                #[cfg(target_os = "linux")]
+                {
+                    let signal = if graceful_at.is_some_and(|start| start.elapsed() >= Duration::from_secs(5)) {
+                        libc::SIGKILL
+                    } else { libc::SIGTERM };
+                    tokio::task::spawn_blocking(move || signal_other_session_groups(pid, signal)).await??;
+                    return Ok(false);
+                }
+                #[cfg(target_os = "macos")]
                 anyhow::bail!("Live processes in another group of owned session {pid}");
             }
             if exited && !live {
@@ -710,6 +755,31 @@ mod tests {
         assert!(!unix_session_live_members(leader).unwrap().0);
         #[cfg(target_os = "macos")]
         let _ = pid;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn owned_session_cleans_member_in_another_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("member");
+        let mut command = tokio::process::Command::new("python3");
+        command.arg("-c").arg("import os, signal, sys, time\npid = os.fork()\nif pid == 0:\n os.setpgid(0, 0)\n signal.signal(signal.SIGTERM, signal.SIG_IGN)\n open(sys.argv[1], 'w').write(str(os.getpid()))\n time.sleep(20)\nelse:\n while not os.path.exists(sys.argv[1]): time.sleep(.01)\n os._exit(0)").arg(&marker);
+        configure_process_group(&mut command);
+        let mut child = command.spawn().unwrap();
+        let leader = child.id().unwrap();
+        let stop = tokio::sync::Notify::new();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(15), supervise_owned_unix_group(&mut child, &stop, "fixture")).await;
+        if result.is_err() {
+            let _ = signal_other_session_groups(leader, libc::SIGKILL);
+            let _ = signal_owned_unix_group(leader, libc::SIGKILL);
+            let _ = child.wait().await;
+        }
+        assert!(result.unwrap().unwrap().success());
+        let pid: u32 = std::fs::read_to_string(marker).unwrap().parse().unwrap();
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            let (live, _, session) = linux_stat_group(&stat).unwrap();
+            assert!(!live || session != leader);
+        }
     }
 
     #[cfg(windows)]

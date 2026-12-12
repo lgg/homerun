@@ -14,6 +14,43 @@ pub fn is_bad_credentials(err: &anyhow::Error) -> bool {
 }
 
 #[derive(Deserialize)]
+struct JobStepInventory {
+    id: u64,
+    steps: Vec<PublicJobStep>,
+}
+
+#[derive(Deserialize)]
+struct PublicJobStep {
+    name: String,
+    number: u64,
+}
+
+impl JobStepInventory {
+    fn verify(&self, job_id: u64, name: &str) -> Result<()> {
+        anyhow::ensure!(self.id == job_id, "GitHub returned a different job");
+        let mut matching = self.steps.iter().filter(|step| step.name == name);
+        let step = matching.next().context("Step is not in the public job inventory")?;
+        anyhow::ensure!(matching.next().is_none(), "Ambiguous public step name");
+        anyhow::ensure!(step.number > 0 && self.steps.iter().filter(|other| other.number == step.number).count() == 1, "Ambiguous public step number");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn public_job_step_inventory_rejects_mismatches() {
+    let parse = |value: &str| serde_json::from_str::<JobStepInventory>(value).unwrap();
+    let job = parse(r#"{"id":42,"steps":[{"name":"Build","number":7}]}"#);
+    assert!(job.verify(42, "Build").is_ok());
+    assert!(job.verify(43, "Build").is_err());
+    assert!(job.verify(42, "Test").is_err());
+    let duplicate = parse(r#"{"id":42,"steps":[{"name":"Build","number":7},{"name":"Build","number":8}]}"#);
+    assert!(duplicate.verify(42, "Build").is_err());
+    let duplicate_number = parse(r#"{"id":42,"steps":[{"name":"Build","number":7},{"name":"Test","number":7}]}"#);
+    assert!(duplicate_number.verify(42, "Build").is_err());
+}
+
+#[derive(Deserialize)]
 struct CorrelatedJob {
     id: u64,
     name: String,
@@ -499,6 +536,17 @@ impl GitHubClient {
 
         response.error_for_status()?;
         Ok(())
+    }
+
+    /// Verify the local step name against the public job's actual step inventory.
+    /// Worker-local ordinal numbers need not equal GitHub's public numbers.
+    pub async fn verify_job_step(&self, owner: &str, repo: &str, job_id: u64, name: &str) -> Result<()> {
+        let route = format!("/repos/{owner}/{repo}/actions/jobs/{job_id}");
+        let job: JobStepInventory = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.octocrab.get(&route, None::<&()>),
+        ).await.context("Timed out verifying public job step")??;
+        job.verify(job_id, name)
     }
 
     /// Fetch the raw log content for a specific job from GitHub Actions.

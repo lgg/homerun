@@ -1740,6 +1740,7 @@ impl RunnerManager {
             .await
             .context("Authentication required for step logs")?;
         let gh = GitHubClient::new(Some(token.clone()))?;
+        gh.verify_job_step(&owner, &repo, job_id, &step_name).await?;
         let raw_log = self
             .step_log_cache
             .get_or_fetch(job_id, &gh, &owner, &repo)
