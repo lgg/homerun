@@ -489,6 +489,7 @@ mod tests {
     use crate::server::{create_router, AppState};
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use tokio_util::sync::CancellationToken;
     use tower::ServiceExt;
 
     #[tokio::test]
@@ -595,7 +596,7 @@ mod tests {
         let registry = ScanState::new();
         let other = registry.clone();
         let (entered, ready) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(legacy_scan(
+        let task = tokio::spawn(super::legacy_scan(
             registry.clone(),
             "local",
             move |_, _| async move {
