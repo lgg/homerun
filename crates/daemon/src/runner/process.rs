@@ -6,9 +6,11 @@ use std::process::Stdio;
 use tokio::process::Command;
 
 use crate::platform::process::{
-    config_script, ensure_native_script_clear, run_script, spawn_owned, spawn_owned_runtime,
-    spawn_owned_scoped, OwnedChild, NATIVE_SCRIPT_PENDING,
+    config_script, ensure_native_script_admission, ensure_script_containment_clear, run_script,
+    spawn_owned, spawn_owned_guarded_script, spawn_owned_runtime, OwnedChild, NATIVE_SCRIPT_PENDING,
 };
+#[cfg(test)]
+use crate::platform::process::{ensure_native_script_clear, spawn_owned_scoped};
 use crate::platform::shell::SHELL_PATH;
 
 pub use crate::platform::process::{find_runner_pid, kill_orphaned_processes};
@@ -41,11 +43,11 @@ async fn capture_bounded(mut reader: impl AsyncRead + Unpin) -> std::io::Result<
 async fn run_script_bounded(
     command: &mut Command,
     deadline: Duration,
-    scope: Option<&str>,
+    scope: Option<(&Path, &str)>,
 ) -> Result<ScriptOutput> {
     command.kill_on_drop(true).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match scope {
-        Some(id) => spawn_owned_scoped(command, id)?,
+        Some((directory, id)) => spawn_owned_guarded_script(command, directory, id).await?,
         None => spawn_owned(command)?,
     };
     let stdout = child.stdout.take().context("Script stdout unavailable")?;
@@ -92,7 +94,7 @@ struct NativeScriptGuard {
 impl NativeScriptGuard {
     fn begin(directory: &Path) -> Result<Self> {
         use std::io::Write;
-        ensure_native_script_clear(directory)?;
+        ensure_native_script_admission(directory)?;
         let path = directory.join(NATIVE_SCRIPT_PENDING);
         let mut file = std::fs::OpenOptions::new()
             .write(true)
@@ -110,6 +112,7 @@ impl NativeScriptGuard {
     }
 
     fn complete(self) -> Result<()> {
+        ensure_script_containment_clear(self.path.parent().context("Missing marker parent")?)?;
         anyhow::ensure!(
             std::fs::read_to_string(&self.path)? == self.scope,
             "Native script ownership changed during cleanup"
@@ -126,7 +129,8 @@ async fn run_guarded_script(
     command: &mut Command,
     deadline: Duration,
 ) -> Result<ScriptOutput> {
-    let output = run_script_bounded(command, deadline, Some(&guard.scope)).await?;
+    let directory = guard.path.parent().context("Missing marker parent")?;
+    let output = run_script_bounded(command, deadline, Some((directory, &guard.scope))).await?;
     guard.complete()?;
     Ok(output)
 }
@@ -360,6 +364,33 @@ mod tests {
         let _guard = NativeScriptGuard::begin(dir.path()).unwrap();
         assert!(kill_orphaned_processes(dir.path()).await.is_err());
         assert!(start_runner(dir.path(), false).await.is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires an explicitly delegated writable cgroup v2; exercised by the required Linux quality step"]
+    async fn linux_delegated_cgroup_cleans_untagged_script_descendant() {
+        assert!(std::env::var_os("HOMERUN_CGROUP_ROOT").is_some());
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("detached");
+        let guard = NativeScriptGuard::begin(directory.path()).unwrap();
+        let mut command = Command::new("python3");
+        command.arg("-c").arg("import os, sys, time\npid = os.fork()\nif pid == 0:\n os.setsid()\n os.environ.pop('HOMERUN_PROCESS_SCOPE', None)\n with open(sys.argv[1], 'w') as f: f.write(str(os.getpid()))\n os.execv('/bin/sleep', ['sleep', '20'])\nelse:\n while not os.path.exists(sys.argv[1]) or not os.path.getsize(sys.argv[1]): time.sleep(.01)\n time.sleep(.2)\n os._exit(0)").arg(&marker);
+        let mut unrelated = Command::new("sleep").arg("20").kill_on_drop(true).spawn().unwrap();
+        let result = run_guarded_script(guard, &mut command, Duration::from_secs(20)).await;
+        if result.is_err() {
+            let _ = crate::platform::process::recover_pending_native_script(directory.path()).await;
+        }
+        assert!(result.unwrap().status.success());
+        let pid = std::fs::read_to_string(marker).unwrap();
+        match std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())) {
+            Ok(stat) => assert!(matches!(stat.rsplit_once(')').unwrap().1.split_whitespace().next().unwrap(), "Z" | "X" | "x")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => panic!("Cannot verify script descendant exit: {error}"),
+        }
+        assert!(unrelated.try_wait().unwrap().is_none());
+        unrelated.kill().await.unwrap();
+        ensure_native_script_clear(directory.path()).unwrap();
     }
 
     #[cfg(unix)]

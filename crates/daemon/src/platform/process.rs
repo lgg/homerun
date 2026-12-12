@@ -267,8 +267,10 @@ fn linux_birth_from_stat(contents: &str) -> Result<Option<u64>> {
 
 #[cfg(target_os = "linux")]
 fn native_process_birth(pid: u32) -> Result<Option<u64>> {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(contents) => linux_birth_from_stat(&contents),
+    match std::fs::read(format!("/proc/{pid}/stat")) {
+        // Linux comm is an arbitrary byte string. Only the numeric suffix
+        // is parsed, so a non-UTF-8 executable name cannot break recovery.
+        Ok(contents) => linux_birth_from_stat(&String::from_utf8_lossy(&contents)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound
             || error.raw_os_error() == Some(libc::ESRCH) => Ok(None),
         Err(error) => Err(error).context("Cannot inspect Linux process birth"),
@@ -633,7 +635,7 @@ pub fn ensure_native_script_clear(runner_dir: &Path) -> Result<()> {
             runner_dir.display(),
             NATIVE_SCRIPT_PENDING
         ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ensure_script_containment_clear(runner_dir),
         Err(error) => Err(error).context("Cannot inspect native script ownership marker"),
     }
 }
@@ -693,7 +695,7 @@ impl NativeRunScope {
         ensure_native_script_clear(directory)?;
         ensure_legacy_native_clear(directory)?;
         #[cfg(target_os = "linux")]
-        native_cgroup::ensure_no_record(directory)?;
+        native_cgroup::ensure_no_record(directory, native_cgroup::Kind::Runtime)?;
         #[cfg(target_os = "macos")]
         macos_lineage::ensure_no_record(directory)?;
         let path = directory.join(NATIVE_RUN_SCOPE);
@@ -1114,6 +1116,29 @@ fn native_scope_member(pid: u32, scope: &str) -> Result<bool> {
 
 /// Called only during startup under the daemon instance lock. A recovered
 /// script's process cleanup is not proof that registration/removal succeeded.
+pub(crate) fn ensure_script_containment_clear(directory: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    native_cgroup::ensure_no_record(directory, native_cgroup::Kind::Script)?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = directory;
+    Ok(())
+}
+
+pub(crate) fn ensure_native_script_admission(directory: &Path) -> Result<()> {
+    ensure_native_script_clear(directory)?;
+    ensure_legacy_native_clear(directory)?;
+    ensure_script_containment_clear(directory)?;
+    anyhow::ensure!(
+        read_native_run_scope(directory)?.is_none(),
+        "Native runtime ownership must be resolved before running a configuration script"
+    );
+    #[cfg(target_os = "linux")]
+    native_cgroup::ensure_no_record(directory, native_cgroup::Kind::Runtime)?;
+    #[cfg(target_os = "macos")]
+    macos_lineage::ensure_no_record(directory)?;
+    Ok(())
+}
+
 pub async fn recover_pending_native_script(runner_dir: &Path) -> Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
@@ -1122,11 +1147,15 @@ pub async fn recover_pending_native_script(runner_dir: &Path) -> Result<()> {
             .context("Pending native script ownership is not verifiable; inspect its processes before clearing the marker")?
         {
             #[cfg(target_os = "linux")]
-            cleanup_linux_scope(&scope).await?;
+            {
+                native_cgroup::cleanup(runner_dir, &scope, native_cgroup::Kind::Script).await?;
+                cleanup_linux_scope(&scope).await?;
+            }
             #[cfg(target_os = "macos")]
             cleanup_macos_scope(&scope).await?;
         }
     }
+    ensure_script_containment_clear(runner_dir)?;
     // Preserve the marker even after process cleanup. The caller must not
     // repeat an operation whose registration outcome is unknown.
     ensure_native_script_clear(runner_dir)
@@ -1151,7 +1180,7 @@ pub async fn kill_orphaned_processes(runner_dir: &Path) -> Result<()> {
     let identities = discover_runner_processes(runner_dir).await?;
     let Some(scope) = read_native_run_scope(runner_dir)? else {
         #[cfg(target_os = "linux")]
-        native_cgroup::ensure_no_record(runner_dir)?;
+        native_cgroup::ensure_no_record(runner_dir, native_cgroup::Kind::Runtime)?;
         #[cfg(target_os = "macos")]
         macos_lineage::ensure_no_record(runner_dir)?;
         if !identities.is_empty() && migration_status(runner_dir)?.is_none() {
@@ -1174,7 +1203,7 @@ pub async fn kill_orphaned_processes(runner_dir: &Path) -> Result<()> {
         }
         #[cfg(target_os = "linux")]
         {
-            native_cgroup::cleanup(runner_dir, &scope).await?;
+            native_cgroup::cleanup(runner_dir, &scope, native_cgroup::Kind::Runtime).await?;
             cleanup_linux_scope(&scope).await?;
         }
         #[cfg(target_os = "macos")]
@@ -1570,6 +1599,8 @@ pub struct OwnedChild {
     runtime: Option<NativeRunScope>,
     #[cfg(unix)]
     scope: String,
+    #[cfg(target_os = "linux")]
+    script_directory: Option<std::path::PathBuf>,
     #[cfg(windows)]
     job: windows_job::Job,
 }
@@ -1592,12 +1623,49 @@ pub(crate) fn spawn_owned_scoped(command: &mut tokio::process::Command, scope: &
     {
         command.env(PROCESS_SCOPE_ENV, scope);
         configure_process_group(command);
-        Ok(OwnedChild { child: command.spawn()?, runtime: None, scope: scope.to_owned() })
+        Ok(OwnedChild {
+            child: command.spawn()?,
+            runtime: None,
+            scope: scope.to_owned(),
+            #[cfg(target_os = "linux")]
+            script_directory: None,
+        })
     }
 }
 
 pub fn spawn_owned(command: &mut tokio::process::Command) -> Result<OwnedChild> {
     spawn_owned_scoped(command, &uuid::Uuid::new_v4().to_string())
+}
+
+pub(crate) async fn spawn_owned_guarded_script(
+    command: &mut tokio::process::Command,
+    directory: &Path,
+    scope: &str,
+) -> Result<OwnedChild> {
+    anyhow::ensure!(
+        read_scope_record_with_prefix(&directory.join(NATIVE_SCRIPT_PENDING), "")?.as_deref() == Some(scope),
+        "Native script ownership changed before spawn"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        if let Err(error) = native_cgroup::prepare(command, directory, scope, native_cgroup::Kind::Script) {
+            native_cgroup::cleanup(directory, scope, native_cgroup::Kind::Script).await?;
+            return Err(error);
+        }
+        let mut child = match spawn_owned_scoped(command, scope) {
+            Ok(child) => child,
+            Err(error) => {
+                native_cgroup::cleanup(directory, scope, native_cgroup::Kind::Script).await?;
+                return Err(error);
+            }
+        };
+        child.script_directory = Some(directory.to_owned());
+        Ok(child)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        spawn_owned_scoped(command, scope)
+    }
 }
 
 pub async fn spawn_owned_runtime(
@@ -1614,7 +1682,7 @@ pub async fn spawn_owned_runtime(
     {
         let _ = preserve;
         #[cfg(target_os = "linux")]
-        let prepared = native_cgroup::prepare(command, directory, &ownership.id);
+        let prepared = native_cgroup::prepare(command, directory, &ownership.id, native_cgroup::Kind::Runtime);
         #[cfg(target_os = "macos")]
         let prepared = macos_lineage::prepare(directory, &ownership.id);
         if let Err(error) = prepared {
@@ -1655,7 +1723,7 @@ async fn rollback_unstarted_runtime(directory: &Path, ownership: &NativeRunScope
     // No executable has been admitted. Linux's pre-exec failure is reported
     // by spawn after the failed child is collected.
     #[cfg(target_os = "linux")]
-    native_cgroup::cleanup(directory, &ownership.id).await?;
+    native_cgroup::cleanup(directory, &ownership.id, native_cgroup::Kind::Runtime).await?;
     #[cfg(target_os = "macos")]
     macos_lineage::rollback_unstarted(directory, &ownership.id)?;
     ownership.abandon_unstarted()
@@ -1666,24 +1734,88 @@ pub async fn run_native_job_guardian(scope: &str, pid: u32) -> Result<()> {
     windows_job::guardian(scope, pid).await
 }
 
+#[cfg(target_os = "linux")]
+async fn supervise_delegated_cgroup(
+    child: &mut tokio::process::Child,
+    stop: &tokio::sync::Notify,
+    directory: &Path,
+    scope: &str,
+    kind: native_cgroup::Kind,
+) -> Result<std::process::ExitStatus> {
+    use std::time::Duration;
+
+    if let Some(pid) = child.id() {
+        let mut stopping_at = None;
+        loop {
+            // Keep the leader unreaped while using its process-group ID.
+            if unix_child_exited_unreaped(pid)?
+                || stopping_at.is_some_and(|start: tokio::time::Instant| start.elapsed() >= Duration::from_secs(5))
+            {
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                _ = stop.notified(), if stopping_at.is_none() => {
+                    signal_owned_unix_group(pid, libc::SIGTERM)?;
+                    stopping_at = Some(tokio::time::Instant::now());
+                }
+            }
+        }
+        // The kernel owns the whole delegated tree, including detached and
+        // unmarked descendants. Do not require a global session-table scan.
+        native_cgroup::cleanup(directory, scope, kind).await?;
+        // A root that moved out of the delegated cgroup still has our
+        // unreaped identity. Terminate it via the anchored group as well.
+        if !unix_child_exited_unreaped(pid)? {
+            signal_owned_unix_group(pid, libc::SIGKILL)?;
+        }
+    } else {
+        native_cgroup::cleanup(directory, scope, kind).await?;
+    }
+    tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .context("Delegated runtime root exit remains unconfirmed")?
+        .context("Cannot reap delegated runtime root")
+}
+
 impl OwnedChild {
     pub async fn supervise(&mut self, stop: &tokio::sync::Notify, runner_id: &str) -> Result<std::process::ExitStatus> {
         #[cfg(unix)]
         let status = {
+            #[cfg(target_os = "linux")]
+            let status = {
+                let location = if let Some(ownership) = self.runtime.as_ref() {
+                    Some((
+                        ownership.path.parent().context("Missing ownership directory")?,
+                        native_cgroup::Kind::Runtime,
+                    ))
+                } else {
+                    self.script_directory.as_deref().map(|directory| (directory, native_cgroup::Kind::Script))
+                };
+                if let Some((directory, kind)) = location {
+                    if native_cgroup::has_scope(directory, &self.scope, kind)? {
+                        supervise_delegated_cgroup(&mut self.child, stop, directory, &self.scope, kind).await?
+                    } else if self.child.id().is_none() {
+                        self.child.wait().await?
+                    } else {
+                        supervise_owned_unix_group_with_runtime(&mut self.child, stop, runner_id, self.runtime.as_ref()).await?
+                    }
+                } else if self.child.id().is_none() {
+                    self.child.wait().await?
+                } else {
+                    supervise_owned_unix_group_with_runtime(&mut self.child, stop, runner_id, self.runtime.as_ref()).await?
+                }
+            };
+            #[cfg(target_os = "macos")]
             let status = if self.child.id().is_none() {
                 self.child.wait().await?
             } else {
                 supervise_owned_unix_group_with_runtime(&mut self.child, stop, runner_id, self.runtime.as_ref()).await?
             };
-            // Retry scope cleanup even if a previous supervision call already
-            // reaped the leader. Session membership alone misses setsid().
+            // Retain tagged-scope cleanup as a supplementary check for
+            // descendants that moved outside the delegated group.
             #[cfg(target_os = "linux")]
-            {
-                if let Some(ownership) = self.runtime.as_ref() {
-                    native_cgroup::cleanup(ownership.path.parent().context("Missing ownership directory")?, &self.scope).await?;
-                }
-                cleanup_linux_scope(&self.scope).await?;
-            }
+            cleanup_linux_scope(&self.scope).await?;
             #[cfg(target_os = "macos")]
             {
                 if let Some(ownership) = self.runtime.as_ref() {
@@ -1723,6 +1855,15 @@ impl OwnedChild {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn native_script_admission_rejects_live_runtime_reservation() {
+        let directory = tempfile::tempdir().unwrap();
+        let ownership = NativeRunScope::begin(directory.path()).unwrap();
+        assert!(ensure_native_script_admission(directory.path()).is_err());
+        ownership.abandon_unstarted().unwrap();
+        ensure_native_script_admission(directory.path()).unwrap();
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -1849,7 +1990,7 @@ mod tests {
         #[cfg(target_os = "macos")]
         macos_lineage::ensure_no_record(directory.path()).unwrap();
         #[cfg(target_os = "linux")]
-        native_cgroup::ensure_no_record(directory.path()).unwrap();
+        native_cgroup::ensure_no_record(directory.path(), native_cgroup::Kind::Runtime).unwrap();
     }
 
     #[tokio::test]
@@ -1936,14 +2077,14 @@ mod tests {
         let stop = tokio::sync::Notify::new();
         let result = tokio::time::timeout(std::time::Duration::from_secs(15), child.supervise(&stop, "fixture")).await;
         if !matches!(&result, Ok(Ok(_))) {
-            let _ = native_cgroup::cleanup(directory.path(), &scope).await;
+            let _ = native_cgroup::cleanup(directory.path(), &scope, native_cgroup::Kind::Runtime).await;
         }
         assert!(result.unwrap().unwrap().success());
         assert_ne!(native_process_birth(pid).unwrap(), Some(birth));
         assert!(unrelated.try_wait().unwrap().is_none());
         unrelated.kill().await.unwrap();
         assert!(read_native_run_scope(directory.path()).unwrap().is_none());
-        native_cgroup::ensure_no_record(directory.path()).unwrap();
+        native_cgroup::ensure_no_record(directory.path(), native_cgroup::Kind::Runtime).unwrap();
     }
 
     #[cfg(target_os = "macos")]

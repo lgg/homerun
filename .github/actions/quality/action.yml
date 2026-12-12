@@ -68,7 +68,7 @@ runs:
             cg=$(sed -n "s/^0:://p" /proc/self/cgroup)
             test -n "$cg"
             export HOMERUN_CGROUP_ROOT="/sys/fs/cgroup$cg"
-            cargo test --locked -p homerund linux_delegated_cgroup_cleans_untagged_detached_child -- --ignored --nocapture'
+            cargo test --locked -p homerund linux_delegated_cgroup_ -- --ignored --nocapture'
     - name: Run Rust tests on other platforms
       if: runner.os != 'Linux'
       shell: bash

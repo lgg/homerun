@@ -7,7 +7,20 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::{ffi::OsStrExt, fs::{MetadataExt, OpenOptionsExt}};
 use std::path::{Path, PathBuf};
 
-const RECORD: &str = ".homerun-native-cgroup";
+#[derive(Clone, Copy)]
+pub(super) enum Kind {
+    Runtime,
+    Script,
+}
+
+impl Kind {
+    fn record(self, directory: &Path) -> PathBuf {
+        directory.join(match self {
+            Self::Runtime => ".homerun-native-cgroup",
+            Self::Script => ".homerun-native-script-cgroup",
+        })
+    }
+}
 const CGROUP2_MAGIC: libc::c_long = 0x63677270;
 const MAX_GROUPS: usize = 4096;
 
@@ -45,8 +58,8 @@ fn verify_cgroup_fs(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn read_record(directory: &Path, scope: &str) -> Result<Option<Record>> {
-    let path = directory.join(RECORD);
+fn read_record(directory: &Path, scope: &str, kind: Kind) -> Result<Option<Record>> {
+    let path = kind.record(directory);
     match std::fs::symlink_metadata(&path) {
         Ok(meta) => anyhow::ensure!(meta.is_file() && !meta.file_type().is_symlink() && meta.len() <= 16384, "Invalid native cgroup record"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -58,12 +71,16 @@ fn read_record(directory: &Path, scope: &str) -> Result<Option<Record>> {
     Ok(Some(record))
 }
 
-pub(super) fn ensure_no_record(directory: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(directory.join(RECORD)) {
+pub(super) fn ensure_no_record(directory: &Path, kind: Kind) -> Result<()> {
+    match std::fs::symlink_metadata(kind.record(directory)) {
         Ok(_) => anyhow::bail!("Previous native cgroup ownership remains unresolved"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
     }
+}
+
+pub(super) fn has_scope(directory: &Path, scope: &str, kind: Kind) -> Result<bool> {
+    Ok(read_record(directory, scope, kind)?.is_some())
 }
 
 struct VerifiedGroup {
@@ -152,7 +169,13 @@ impl Record {
     }
 }
 
-pub(super) fn prepare(command: &mut tokio::process::Command, directory: &Path, scope: &str) -> Result<()> {
+pub(super) fn prepare(
+    command: &mut tokio::process::Command,
+    directory: &Path,
+    scope: &str,
+    kind: Kind,
+) -> Result<()> {
+    ensure_no_record(directory, kind)?;
     let Some(configured) = std::env::var_os("HOMERUN_CGROUP_ROOT") else {
         return Ok(());
     };
@@ -175,15 +198,18 @@ pub(super) fn prepare(command: &mut tokio::process::Command, directory: &Path, s
         // Verify actual kill permission while no process has been admitted.
         verified.kill().context("Delegated cgroup.kill is not usable")?;
         let membership = verified.open_control("cgroup.procs", true)?;
-        crate::persistence::atomic_write(&directory.join(RECORD), &serde_json::to_vec(&record)?, Some(0o600))?;
-        crate::persistence::sync_parent(&directory.join(RECORD))?;
+        let path = kind.record(directory);
+        crate::persistence::atomic_write(&path, &serde_json::to_vec(&record)?, Some(0o600))?;
+        crate::persistence::sync_parent(&path)?;
         Ok(membership)
     })();
     let membership = match prepared {
         Ok(membership) => membership,
         Err(error) => {
             // No child has been spawned. An empty directory can be removed.
-            let _ = std::fs::remove_dir(&group);
+            if let Err(cleanup) = std::fs::remove_dir(&group) {
+                tracing::warn!(%cleanup, path = %group.display(), "Cannot remove unstarted native cgroup");
+            }
             return Err(error.context("Delegated native cgroup setup failed"));
         }
     };
@@ -235,7 +261,7 @@ fn group_dirs(root: &Path) -> Result<Vec<PathBuf>> {
 }
 
 pub(super) fn member(directory: &Path, scope: &str, pid: u32) -> Result<Option<bool>> {
-    let Some(record) = read_record(directory, scope)? else { return Ok(None); };
+    let Some(record) = read_record(directory, scope, Kind::Runtime)? else { return Ok(None); };
     let Some(group) = record.verified_group()? else { return Ok(Some(false)); };
     let expected = pid.to_string();
     for path in group_dirs(&group.anchored_path())? {
@@ -247,8 +273,8 @@ pub(super) fn member(directory: &Path, scope: &str, pid: u32) -> Result<Option<b
     Ok(Some(false))
 }
 
-pub(super) async fn cleanup(directory: &Path, scope: &str) -> Result<()> {
-    let Some(record) = read_record(directory, scope)? else { return Ok(()); };
+pub(super) async fn cleanup(directory: &Path, scope: &str, kind: Kind) -> Result<()> {
+    let Some(record) = read_record(directory, scope, kind)? else { return Ok(()); };
     if let Some(group) = record.verified_group()? {
         group.kill().context("Cannot kill owned native cgroup")?;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
@@ -258,14 +284,26 @@ pub(super) async fn cleanup(directory: &Path, scope: &str) -> Result<()> {
         }
         group.remove_empty().context("Cannot remove empty native cgroup")?;
     }
-    std::fs::remove_file(directory.join(RECORD))?;
-    crate::persistence::sync_parent(&directory.join(RECORD))?;
+    let path = kind.record(directory);
+    std::fs::remove_file(&path)?;
+    crate::persistence::sync_parent(&path)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn script_and_runtime_records_are_independent() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = Kind::Runtime.record(directory.path());
+        let script = Kind::Script.record(directory.path());
+        assert_ne!(runtime, script);
+        std::fs::write(&script, b"fixture").unwrap();
+        assert!(ensure_no_record(directory.path(), Kind::Runtime).is_ok());
+        assert!(ensure_no_record(directory.path(), Kind::Script).is_err());
+    }
 
     #[test]
     fn populated_parser_rejects_missing_and_ambiguous_values() {
