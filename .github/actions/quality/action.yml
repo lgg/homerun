@@ -3,7 +3,6 @@ description: Run all native application quality checks on the selected platform
 runs:
   using: composite
   steps:
-    - uses: ./.github/actions/setup-build
     - name: Verify versions and lockfiles
       shell: bash
       run: |
