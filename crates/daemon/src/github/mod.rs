@@ -106,6 +106,7 @@ mod correlation_http_tests {
             octocrab: octocrab::Octocrab::builder().base_uri(format!("http://{address}")).unwrap().build().unwrap(),
             token: "synthetic".into(),
             http: reqwest::Client::new(),
+            rerun_base: None,
         };
         let result = client.find_job_context("o", "r", "runner", "Build", micros, active).await;
         server.abort();
@@ -135,6 +136,8 @@ pub struct GitHubClient {
     octocrab: octocrab::Octocrab,
     token: String,
     http: reqwest::Client,
+    #[cfg(test)]
+    rerun_base: Option<String>,
 }
 
 impl GitHubClient {
@@ -153,7 +156,17 @@ impl GitHubClient {
             octocrab,
             token,
             http,
+            #[cfg(test)]
+            rerun_base: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_rerun_fixture(base: &str, token: String) -> Result<Self> {
+        let mut client = Self::new(Some(token))?;
+        client.octocrab = octocrab::Octocrab::builder().base_uri(base)?.build()?;
+        client.rerun_base = Some(base.to_owned());
+        Ok(client)
     }
 
     pub(crate) fn credential_fingerprint(&self) -> [u8; 32] {
@@ -470,8 +483,11 @@ impl GitHubClient {
 
     /// Re-run a workflow run by its run ID.
     pub async fn rerun_workflow(&self, owner: &str, repo: &str, run_id: u64) -> Result<()> {
-        let url =
-            format!("https://api.github.com/repos/{owner}/{repo}/actions/runs/{run_id}/rerun");
+        #[cfg(not(test))]
+        let base = "https://api.github.com";
+        #[cfg(test)]
+        let base = self.rerun_base.as_deref().unwrap_or("https://api.github.com");
+        let url = format!("{base}/repos/{owner}/{repo}/actions/runs/{run_id}/rerun");
         let client = &self.http;
         let response = client
             .post(&url)

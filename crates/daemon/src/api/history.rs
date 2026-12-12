@@ -202,6 +202,15 @@ fn parse_run_id(run_url: &str, expected_owner: &str, expected_repo: &str) -> Opt
     positive_decimal_id(id)
 }
 
+fn workflow_client(state: &AppState, token: String) -> anyhow::Result<GitHubClient> {
+    #[cfg(test)]
+    if let Some(base) = &state.rerun_fixture {
+        return GitHubClient::for_rerun_fixture(base, token);
+    }
+    let _ = state;
+    GitHubClient::new(Some(token))
+}
+
 pub async fn rerun_workflow(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -227,7 +236,7 @@ pub async fn rerun_workflow(
         )
     })?;
 
-    let gh = GitHubClient::new(Some(token)).map_err(|e| {
+    let gh = workflow_client(&state, token).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to create GitHub client: {e}"),
@@ -297,7 +306,7 @@ pub async fn get_run_status(
         )
     })?;
 
-    let gh = GitHubClient::new(Some(token)).map_err(|e| {
+    let gh = workflow_client(&state, token).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to create GitHub client: {e}"),
@@ -329,6 +338,64 @@ mod tests {
     use tower::ServiceExt;
 
     use super::parse_run_id;
+
+    #[tokio::test]
+    async fn rerun_http_contract_fences_clients_and_uncertain_submission() {
+        use std::sync::{Arc, atomic::{AtomicU32, AtomicU16, AtomicUsize, Ordering}};
+        use axum::{response::IntoResponse, Router};
+        let attempt = Arc::new(AtomicU32::new(2));
+        let result_status = Arc::new(AtomicU16::new(500));
+        let submitted = Arc::new(AtomicUsize::new(0));
+        let (a, code, count) = (attempt.clone(), result_status.clone(), submitted.clone());
+        let upstream = Router::new().fallback(move |request: Request<Body>| {
+            let (a, code, count) = (a.clone(), code.clone(), count.clone());
+            async move {
+                if request.uri().path() == "/repos/o/r/actions/runs/123" {
+                    return axum::Json(serde_json::json!({"status":"completed","conclusion":"failure","run_attempt":a.load(Ordering::SeqCst)})).into_response();
+                }
+                if request.method() == axum::http::Method::POST && request.uri().path() == "/repos/o/r/actions/runs/123/rerun" {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    return StatusCode::from_u16(code.load(Ordering::SeqCst)).unwrap().into_response();
+                }
+                StatusCode::NOT_FOUND.into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let mut state = AppState::new_test_authenticated();
+        state.rerun_fixture = Some(format!("http://{address}"));
+        let first = state.runner_manager.create("o/r", Some("first".into()), None, None, None, None).await.unwrap();
+        let other = state.runner_manager.create("o/r", Some("other".into()), None, None, None, None).await.unwrap();
+        let app = create_router(state);
+        let request = |runner: &str, action: &str, expected: Option<u32>| {
+            Request::builder().method("POST").uri(format!("/runners/{runner}/{action}"))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::json!({
+                    "run_url":"https://github.com/o/r/actions/runs/123/job/456",
+                    "expected_attempt":expected
+                }).to_string())).unwrap()
+        };
+        let status = app.clone().oneshot(request(&first.config.id, "run-status", None)).await.unwrap();
+        assert_eq!(status.status(), StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(status.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(json["run_attempt"], 2);
+        let a = app.clone().oneshot(request(&first.config.id, "rerun", Some(2)));
+        let b = app.clone().oneshot(request(&other.config.id, "rerun", Some(2)));
+        let (a, b) = tokio::join!(a, b);
+        let statuses = [a.unwrap().status(), b.unwrap().status()];
+        assert!(statuses.contains(&StatusCode::BAD_GATEWAY));
+        assert!(statuses.contains(&StatusCode::CONFLICT));
+        assert_eq!(submitted.load(Ordering::SeqCst), 1);
+        assert_eq!(app.clone().oneshot(request(&first.config.id, "rerun", Some(2))).await.unwrap().status(), StatusCode::CONFLICT);
+        attempt.store(3, Ordering::SeqCst);
+        result_status.store(422, Ordering::SeqCst);
+        assert_eq!(app.clone().oneshot(request(&first.config.id, "rerun", Some(3))).await.unwrap().status(), StatusCode::BAD_GATEWAY);
+        result_status.store(201, Ordering::SeqCst);
+        assert_eq!(app.clone().oneshot(request(&other.config.id, "rerun", Some(3))).await.unwrap().status(), StatusCode::NO_CONTENT);
+        assert_eq!(submitted.load(Ordering::SeqCst), 3);
+        server.abort();
+    }
 
     #[test]
     fn rerun_gate_serializes_clients_and_fences_stale_attempts() {

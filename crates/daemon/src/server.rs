@@ -35,6 +35,8 @@ pub struct AppState {
     pub scan_state: crate::api::scanner::ScanState,
     pub(crate) service: api_service::ServiceController,
     pub(crate) rerun_gate: crate::api::history::RerunGate,
+    #[cfg(test)]
+    pub(crate) rerun_fixture: Option<String>,
     pub daemon_start_time: std::time::Instant,
     pub daemon_pid: u32,
     pub shutdown: tokio_util::sync::CancellationToken,
@@ -62,6 +64,8 @@ impl AppState {
             scan_state: crate::api::scanner::ScanState::new(),
             service: api_service::ServiceController::default(),
             rerun_gate: crate::api::history::RerunGate::default(),
+            #[cfg(test)]
+            rerun_fixture: None,
             daemon_start_time: std::time::Instant::now(),
             daemon_pid: std::process::id(),
             shutdown: tokio_util::sync::CancellationToken::new(),
