@@ -491,7 +491,7 @@ pub async fn resolve_runner_image(docker: &Docker, image: &str) -> Result<(Strin
     let info = docker.inspect_image(image).await.context("Cannot inspect runner image platform")?;
     let arch = linux_runner_arch(info.os.as_deref(), info.architecture.as_deref())?;
     let id = info.id.context("Runner image has no immutable image ID")?;
-    anyhow::ensure!(id.starts_with("sha256:") && id.len() == 71, "Invalid runner image ID");
+    anyhow::ensure!(id.strip_prefix("sha256:").is_some_and(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())), "Invalid runner image ID");
     Ok((id, arch))
 }
 
@@ -890,6 +890,57 @@ mod tests {
         let message = format!("{:#}", safe_container_error("create", "runner", &engine_error));
         assert!(message.contains("400"));
         assert!(!message.contains("synthetic-secret"));
+    }
+
+    #[tokio::test]
+    async fn inspected_image_selects_explicit_platform_and_immutable_id_on_create() {
+        use axum::{body::{Body, to_bytes}, http::{Request, StatusCode}, response::IntoResponse, Router};
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        for (engine_arch, expected_arch, expected_platform) in [
+            ("amd64", "x64", "linux%2Famd64"),
+            ("arm64", "arm64", "linux%2Farm64"),
+        ] {
+            let created = Arc::new(AtomicBool::new(false));
+            let observed = created.clone();
+            let id = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            let app = Router::new().fallback(move |request: Request<Body>| {
+                let observed = observed.clone();
+                async move {
+                    let path = request.uri().path().to_owned();
+                    let query = request.uri().query().unwrap_or("").to_owned();
+                    if path.contains("/images/") && path.ends_with("/json") {
+                        return axum::Json(serde_json::json!({"Id":id,"Os":"linux","Architecture":engine_arch})).into_response();
+                    }
+                    if path.contains("/containers/") && path.ends_with("/json") {
+                        return (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({"message":"missing"}))).into_response();
+                    }
+                    if path.ends_with("/containers/create") {
+                        assert!(query.contains(expected_platform), "{query}");
+                        let body = to_bytes(request.into_body(), 65536).await.unwrap();
+                        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(body["Image"], id);
+                        observed.store(true, Ordering::SeqCst);
+                        return (StatusCode::CREATED, axum::Json(serde_json::json!({"Id":"fixture","Warnings":[]}))).into_response();
+                    }
+                    if path.ends_with("/containers/fixture/start") {
+                        return StatusCode::NO_CONTENT.into_response();
+                    }
+                    (StatusCode::NOT_FOUND, "unexpected fixture request").into_response()
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let docker = Docker::connect_with_http(&format!("http://{address}"), 5, bollard::API_DEFAULT_VERSION).unwrap();
+            let (resolved, arch) = resolve_runner_image(&docker, "fixture:latest").await.unwrap();
+            assert_eq!(resolved, id);
+            assert_eq!(arch, expected_arch);
+            let dir = tempfile::tempdir().unwrap();
+            let result = create_and_start(&docker, dir.path(), &resolved, "fixture", vec![], vec!["true".into()]).await;
+            assert_eq!(result.unwrap(), "fixture");
+            assert!(created.load(Ordering::SeqCst));
+            server.abort();
+        }
     }
 
     #[test]

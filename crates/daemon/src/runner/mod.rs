@@ -3553,7 +3553,7 @@ mod tests {
         // A corrupt global state file must still fail explicitly rather than
         // masquerading as a successful empty restore.
         std::fs::write(manager.config.runners_json_path(), b"not-json").unwrap();
-        assert!(restored.load_from_disk_with_native(|_, _, _| async {
+        assert!(restored.load_from_disk_with_native(|_, _, _| -> std::future::Ready<Result<(RunnerState, Option<u32>)>> {
             panic!("must not reconcile malformed global state");
         }).await.is_err());
     }
@@ -6060,7 +6060,7 @@ name"
         manager.retry_dirty_history().await.unwrap();
         assert!(!manager.dirty_history.lock().await.contains(runner_id));
         let persisted = history::load_all(&history_dir).unwrap();
-        assert_eq!(manager.history_snapshot(runner_id).await.1, false);
+        assert!(!manager.history_snapshot(runner_id).await.1);
         assert_eq!(persisted[runner_id].len(), 1);
         assert_eq!(persisted[runner_id][0].job_number, 1);
 

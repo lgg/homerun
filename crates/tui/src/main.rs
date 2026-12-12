@@ -499,7 +499,10 @@ impl PollSnapshot {
         if let Some(result) = self.metrics {
             match result {
                 Ok(metrics) => app.metrics = Some(metrics),
-                Err(error) => app.status_message = Some(format!("Metrics unavailable: {error}")),
+                Err(error) => {
+                    app.metrics = None;
+                    app.status_message = Some(format!("Metrics unavailable: {error}"));
+                }
             }
         }
         if let Some(result) = self.repos {
@@ -775,6 +778,59 @@ fn apply_action_result(
 mod action_tests {
     use super::*;
     use homerun::client::{GroupActionResponse, GroupActionResult};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn normal_poll_reconciles_external_auth_changes_and_daemon_reconnect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use std::sync::{Arc, atomic::{AtomicU8, Ordering}};
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("poll.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let state = Arc::new(AtomicU8::new(0));
+        let fixture = state.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let fixture = fixture.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        match stream.read_u8().await {
+                            Ok(byte) => request.push(byte),
+                            Err(_) => return,
+                        }
+                    }
+                    let mode = fixture.load(Ordering::SeqCst);
+                    let (status, body) = if mode == 2 {
+                        ("503 Service Unavailable", "{}")
+                    } else if request.starts_with(b"GET /auth/status ") {
+                        if mode == 1 || mode == 3 {
+                            ("200 OK", r#"{"authenticated":true,"user":{"login":"fixture","avatar_url":""}}"#)
+                        } else {
+                            ("200 OK", r#"{"authenticated":false,"user":null}"#)
+                        }
+                    } else {
+                        ("200 OK", "[]")
+                    };
+                    let response = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{body}", body.len());
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        let mut app = App::new();
+        for mode in [0, 1, 0, 2, 3] {
+            state.store(mode, Ordering::SeqCst);
+            let client = DaemonClient::new(socket.clone());
+            PollSnapshot::fetch(client, None, None, false, false).await.apply(&mut app);
+            assert_eq!(app.daemon_connected, mode != 2);
+            assert_eq!(
+                app.auth_status.as_ref().map(|auth| auth.authenticated),
+                if mode == 2 { None } else { Some(mode == 1 || mode == 3) }
+            );
+        }
+        server.abort();
+    }
 
     #[test]
     fn partially_failed_group_operation_is_not_success() {
