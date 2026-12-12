@@ -12,11 +12,6 @@ runs:
     - name: Release orchestration regression tests
       shell: bash
       run: python3 -m unittest discover -s scripts/ci -p 'test_*.py'
-    - name: Check formatting
-      shell: bash
-      run: |
-        cargo fmt --all -- --check
-        cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
     - name: Frontend tests and build
       shell: bash
       working-directory: apps/desktop
@@ -35,12 +30,6 @@ runs:
         cargo install cargo-audit --version 0.23.0 --locked
         cargo audit --file Cargo.lock
         cargo audit --file apps/desktop/src-tauri/Cargo.lock
-    - name: Repository checks
-      if: runner.os == 'Linux'
-      shell: bash
-      run: |
-        pipx install pre-commit
-        SKIP=no-commit-to-branch,cargo-test,cargo-clippy pre-commit run --all-files --show-diff-on-failure
     - name: Install pinned coverage tool
       if: runner.os == 'Linux'
       shell: bash
@@ -120,3 +109,70 @@ runs:
         if-no-files-found: error
         retention-days: 14
         overwrite: true
+
+    # Mandatory checks run even when an earlier build/test fails, so a
+    # formatting defect does not hide compiler or platform diagnostics.
+    - name: Check formatting
+      id: rust-format
+      if: always() && !cancelled()
+      shell: bash
+      run: |
+        status=0
+        cargo fmt --all -- --check || status=1
+        cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check || status=1
+        exit "$status"
+    - name: Capture Rust formatting remediation
+      if: always() && !cancelled() && runner.os == 'Linux' && steps.rust-format.outcome == 'failure'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Work on an isolated copy of the exact source revision. Never
+        # substitute formatted bytes for the revision being tested.
+        scratch=$(mktemp -d)
+        trap 'rm -rf "$scratch"' EXIT
+        git archive HEAD | tar -xf - -C "$scratch"
+        (
+          cd "$scratch"
+          cargo fmt --all
+          cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml
+        )
+        python3 - "$scratch" "$RUNNER_TEMP/homerun-rust-format.patch" <<'PY'
+        import difflib
+        from pathlib import Path
+        import subprocess
+        import sys
+
+        root = Path(sys.argv[1])
+        output = Path(sys.argv[2])
+        paths = subprocess.check_output(["git", "ls-files", "-z", "--", "*.rs"])
+        with output.open("w", encoding="utf-8", newline="") as patch:
+            for name in paths.decode("utf-8").split("\0"):
+                if not name:
+                    continue
+                old = subprocess.check_output(["git", "show", f"HEAD:{name}"]).decode("utf-8")
+                new = (root / name).read_bytes().decode("utf-8")
+                if old != new:
+                    patch.writelines(difflib.unified_diff(
+                        old.splitlines(keepends=True),
+                        new.splitlines(keepends=True),
+                        fromfile=f"a/{name}",
+                        tofile=f"b/{name}",
+                    ))
+        PY
+        test -s "$RUNNER_TEMP/homerun-rust-format.patch"
+    - name: Upload Rust formatting remediation
+      if: always() && !cancelled() && runner.os == 'Linux' && steps.rust-format.outcome == 'failure'
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: rust-format-remediation
+        path: ${{ runner.temp }}/homerun-rust-format.patch
+        if-no-files-found: error
+        retention-days: 14
+        overwrite: true
+    - name: Repository checks
+      if: always() && !cancelled() && runner.os == 'Linux'
+      shell: bash
+      run: |
+        pipx install pre-commit
+        # The workspace formatter already ran as a mandatory check above.
+        SKIP=no-commit-to-branch,cargo-test,cargo-clippy,cargo-fmt pre-commit run --all-files --show-diff-on-failure
