@@ -108,11 +108,28 @@ pub async fn load_all_async(history_dir: &Path) -> Result<HashMap<String, Vec<Jo
 /// Delete a runner's history file.
 pub fn delete(history_dir: &Path, runner_id: &str) -> Result<()> {
     let path = history_dir.join(format!("{}.json", runner_id));
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
+    // Commit deletion as an empty snapshot first. A crash or failed unlink
+    // must not resurrect the previously acknowledged records.
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => anyhow::ensure!(metadata.is_file(), "History path is not a regular file"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if history_dir.try_exists()? { crate::persistence::sync_parent(&path)?; }
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
     }
+    save_completion(history_dir, runner_id, &[])?;
+    if let Err(error) = std::fs::remove_file(&path) {
+        // The empty snapshot has already committed; cleanup is not a
+        // failed deletion that would justify restoring the old records.
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(%error, "Empty history snapshot could not be removed");
+        }
+    }
+    if let Err(error) = crate::persistence::sync_parent(&path) {
+        tracing::warn!(%error, "Empty history committed; unlink durability uncertain");
+    }
+    Ok(())
 }
 
 /// Extract the numeric run ID from a GitHub Actions run URL.

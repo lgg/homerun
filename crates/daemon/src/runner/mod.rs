@@ -687,6 +687,17 @@ impl RunnerManager {
         // Load job history from disk
         match history::load_all_async(&self.config.history_dir()).await {
             Ok(mut hist) => {
+                // Runner deletion is committed before history cleanup. A
+                // crash after the first commit must never expose or save
+                // history from a runner that no longer exists.
+                let known: HashSet<_> = self.runners.read().await.keys().cloned().collect();
+                let mut dirty = self.dirty_history.lock().await;
+                hist.retain(|id, _| {
+                    let keep = known.contains(id);
+                    if !keep { dirty.insert(id.clone()); }
+                    keep
+                });
+                drop(dirty);
                 // Backfill job_number for entries created before the field existed
                 for (runner_id, entries) in hist.iter_mut() {
                     if history::repair_legacy_numbers(entries)? {
@@ -3369,13 +3380,25 @@ impl RunnerManager {
         anyhow::ensure!(matches.len() == 1, "Ambiguous history entry; provide job_number");
         let mut updated = entries.clone();
         updated.remove(matches[0]);
+        // A successful replace can be visible even when directory sync
+        // fails. Commit the observed deletion in memory and mark it dirty
+        // rather than allowing a later completion to resurrect the row.
         history::save_async(&self.config.history_dir(), runner_id, &updated).await?;
         *entries = updated;
         if let Some(runner) = self.runners.write().await.get_mut(runner_id) {
             runner.last_completed_job = entries.last().map(history::completed_job);
         }
-        self.dirty_history.lock().await.remove(runner_id);
-        Ok(())
+        let path = self.config.history_dir().join(format!("{runner_id}.json"));
+        let synced = tokio::task::spawn_blocking(move || crate::persistence::sync_parent(&path))
+            .await.context("history deletion sync task failed")?;
+        let mut dirty = self.dirty_history.lock().await;
+        match synced {
+            Ok(()) => { dirty.remove(runner_id); Ok(()) }
+            Err(error) => {
+                dirty.insert(runner_id.to_string());
+                Err(error.context("History row deleted; durability retry pending"))
+            }
+        }
     }
 
     /// Try to fetch job context from GitHub for a runner that's missing it.
@@ -6057,6 +6080,19 @@ name"
         manager.delete_job_history(runner_id).await.unwrap();
         manager.retry_dirty_history().await.unwrap();
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn startup_retries_cleanup_of_history_from_deleted_runner() {
+        let manager = create_test_manager();
+        manager.save_to_disk().await.unwrap();
+        let dir = manager.config.history_dir();
+        history::save(&dir, "deleted", &[]).unwrap();
+        manager.load_from_disk().await.unwrap();
+        assert!(!manager.job_history.read().await.contains_key("deleted"));
+        assert!(manager.dirty_history.lock().await.contains("deleted"));
+        manager.retry_dirty_history().await.unwrap();
+        assert!(!dir.join("deleted.json").exists());
     }
 
     #[tokio::test]
