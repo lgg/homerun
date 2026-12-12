@@ -18,18 +18,6 @@ runs:
       run: |
         npm run test:coverage
         npm run build
-    - name: Dependency audit
-      if: runner.os == 'Linux'
-      working-directory: apps/desktop
-      shell: bash
-      run: npm audit --audit-level=high
-    - name: Rust dependency advisory audit
-      if: runner.os == 'Linux'
-      shell: bash
-      run: |
-        cargo install cargo-audit --version 0.23.0 --locked
-        cargo audit --file Cargo.lock
-        cargo audit --file apps/desktop/src-tauri/Cargo.lock
     - name: Install pinned coverage tool
       if: runner.os == 'Linux'
       shell: bash
@@ -176,3 +164,18 @@ runs:
         pipx install pre-commit
         # The workspace formatter already ran as a mandatory check above.
         SKIP=no-commit-to-branch,cargo-test,cargo-clippy,cargo-fmt pre-commit run --all-files --show-diff-on-failure
+    - name: Dependency audit
+      if: always() && !cancelled() && runner.os == 'Linux'
+      working-directory: apps/desktop
+      shell: bash
+      run: npm audit --audit-level=high
+    - name: Rust dependency advisory audit
+      if: always() && !cancelled() && runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo install cargo-audit --version 0.23.0 --locked
+        status=0
+        cargo audit --file Cargo.lock || status=1
+        cargo audit --file apps/desktop/src-tauri/Cargo.lock || status=1
+        exit "$status"

@@ -515,6 +515,7 @@ impl DaemonClient {
             64 * 1024 * 1024,
         ))
         .await
+        .map_err(anyhow::Error::from_boxed)
         .context("Failed to read response body")?;
         let bytes = collected.to_bytes();
         let text = String::from_utf8_lossy(&bytes).to_string();
