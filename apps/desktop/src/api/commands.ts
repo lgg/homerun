@@ -87,8 +87,8 @@ export const api = {
     invoke<RunStatusResponse>("get_run_status", { runner_id: runnerId, run_url: runUrl }),
   clearRunnerHistory: (runnerId: string) =>
     invoke<void>("clear_runner_history", { runner_id: runnerId }),
-  deleteHistoryEntry: (runnerId: string, startedAt: string) =>
-    invoke<void>("delete_history_entry", { runner_id: runnerId, started_at: startedAt }),
+  deleteHistoryEntry: (runnerId: string, startedAt: string, jobNumber: number) =>
+    invoke<void>("delete_history_entry", { runner_id: runnerId, started_at: startedAt, job_number: jobNumber }),
 
   // Health
   healthCheck: () => invoke<boolean>("health_check"),

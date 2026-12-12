@@ -82,6 +82,8 @@ pub struct JobHistoryEntry {
     pub steps: Vec<StepInfo>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub latest_attempt: Option<RunAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_attempt: Option<u32>,
     /// Stable sequential number assigned when the job is recorded. Survives deletions.
     #[serde(default)]
     pub job_number: u32,
@@ -100,6 +102,8 @@ pub struct CompletedJob {
     pub error_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub latest_attempt: Option<RunAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_attempt: Option<u32>,
 }
 
 /// One attempt of a workflow run. Building block for re-run tracking.
@@ -123,6 +127,8 @@ pub struct JobContext {
     pub run_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub job_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_attempt: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

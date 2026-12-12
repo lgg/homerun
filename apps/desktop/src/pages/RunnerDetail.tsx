@@ -948,7 +948,7 @@ export function RunnerDetail() {
                   const isExpanded = expandedHistoryKeys.has(key);
                   const hasSteps = entry.steps && entry.steps.length > 0;
                   const isDeleting =
-                    deleting || clearingHistory || deletingHistoryEntries.has(entry.started_at);
+                    deleting || clearingHistory || deletingHistoryEntries.has(key);
                   return (
                     <div key={key} ref={isExpanded ? expandedHistoryRef : undefined}>
                       <div
@@ -1013,28 +1013,8 @@ export function RunnerDetail() {
                           </span>
                         )}
                         <div style={{ flex: 1, minWidth: 0 }}>
-                          {entry.latest_attempt && (
-                            <span
-                              style={{
-                                display: "inline-block",
-                                fontSize: 10,
-                                fontWeight: 600,
-                                padding: "1px 6px",
-                                borderRadius: 3,
-                                lineHeight: "16px",
-                                background: entry.latest_attempt.succeeded
-                                  ? "rgba(34, 197, 94, 0.15)"
-                                  : "rgba(239, 68, 68, 0.15)",
-                                color: entry.latest_attempt.succeeded
-                                  ? "var(--accent-green)"
-                                  : "var(--accent-red)",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={`Re-run on ${entry.latest_attempt.runner_name}: ${entry.latest_attempt.succeeded ? "succeeded" : "failed"}`}
-                            >
-                              Re-run: {entry.latest_attempt.succeeded ? "\u2713" : "\u2717"}{" "}
-                              {entry.latest_attempt.runner_name}
-                            </span>
+                          {entry.run_attempt != null && entry.run_attempt > 1 && (
+                            <span title="GitHub workflow attempt" style={{ fontSize: 10, color: "var(--text-secondary)" }}>Attempt {entry.run_attempt}</span>
                           )}
                           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                             <span
@@ -1057,7 +1037,7 @@ export function RunnerDetail() {
                               gap: 6,
                               fontSize: 11,
                               color: "var(--text-secondary)",
-                              marginTop: entry.latest_attempt ? 0 : 2,
+                              marginTop: 2,
                             }}
                           >
                             {entry.branch && <span>{entry.branch}</span>}
@@ -1222,10 +1202,9 @@ export function RunnerDetail() {
                             onClick={(e) => {
                               e.preventDefault();
                               e.stopPropagation();
-                              const key = entry.started_at;
                               setDeletingHistoryEntries((s) => new Set(s).add(key));
                               api
-                                .deleteHistoryEntry(id!, key)
+                                .deleteHistoryEntry(id!, entry.started_at, entry.job_number)
                                 .then(() => refreshHistory())
                                 .finally(() =>
                                   setDeletingHistoryEntries((s) => {

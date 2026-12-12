@@ -61,6 +61,8 @@ pub async fn clear_runner_history(
 #[derive(Debug, Deserialize)]
 pub struct DeleteHistoryEntryRequest {
     pub started_at: String,
+    #[serde(default)]
+    pub job_number: Option<u32>,
 }
 
 pub async fn delete_history_entry(
@@ -76,7 +78,7 @@ pub async fn delete_history_entry(
 
     state
         .runner_manager
-        .delete_job_history_entry(&id, &req.started_at)
+        .delete_job_history_entry(&id, &req.started_at, req.job_number)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
 

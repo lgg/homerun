@@ -666,13 +666,7 @@ impl RunnerManager {
             Ok(mut hist) => {
                 // Backfill job_number for entries created before the field existed
                 for (runner_id, entries) in hist.iter_mut() {
-                    let needs_backfill = entries.iter().any(|e| e.job_number == 0);
-                    if needs_backfill {
-                        for (idx, entry) in entries.iter_mut().enumerate() {
-                            if entry.job_number == 0 {
-                                entry.job_number = (idx + 1) as u32;
-                            }
-                        }
+                    if history::repair_legacy_numbers(entries)? {
                         if let Err(e) =
                             history::save_async(&self.config.history_dir(), runner_id, entries)
                                 .await
@@ -697,8 +691,9 @@ impl RunnerManager {
                                 branch: last.branch.clone(),
                                 pr_number: last.pr_number,
                                 run_url: last.run_url.clone(),
-                                error_message: None,
+                                error_message: last.error_message.clone(),
                                 latest_attempt: None,
+                run_attempt: last.run_attempt,
                             });
                         }
                     }
@@ -986,15 +981,8 @@ impl RunnerManager {
                         });
                     }
                     Some(JobEvent::Completed { succeeded, result }) => {
-                        let busy = manager
-                            .runners
-                            .read()
-                            .await
-                            .get(runner_id)
-                            .is_some_and(|r| r.state == RunnerState::Busy);
-                        if !busy {
-                            continue;
-                        }
+                        let Some(completing_job) = manager.runners.read().await.get(runner_id)
+                            .filter(|r| r.state == RunnerState::Busy).and_then(|r| r.job_started_at) else { continue; };
                         // Capture steps before stopping the watcher
                         let steps = step_watcher
                             .get_steps(runner_id)
@@ -1020,7 +1008,9 @@ impl RunnerManager {
                         if let Some(ctx) = &fetched_ctx {
                             let mut map = manager.runners.write().await;
                             if let Some(r) = map.get_mut(runner_id) {
-                                r.job_context = Some(ctx.clone());
+                                if r.state == RunnerState::Busy && r.job_started_at == Some(completing_job) && r.job_context.is_none() {
+                                    r.job_context = Some(ctx.clone());
+                                }
                             }
                         }
 
@@ -1034,29 +1024,17 @@ impl RunnerManager {
                                         r.config.repo_owner.clone(),
                                         r.config.repo_name.clone(),
                                         r.config.name.clone(),
-                                        r.current_job.clone().unwrap_or_default(),
                                         r.job_context.as_ref().and_then(|c| c.job_id),
                                     )
                                 });
                                 drop(map);
-                                if let Some((owner, repo, runner_name, job_name, job_id)) = info {
+                                if let Some((owner, repo, runner_name, job_id)) = info {
                                     let token = manager.current_auth_token().await;
                                     if let Some(token) = token {
                                         if let Ok(gh) =
                                             crate::github::GitHubClient::new(Some(token))
                                         {
-                                            let msg = if let Some(jid) = job_id {
-                                                gh.get_annotations_by_job_id(&owner, &repo, jid)
-                                                    .await
-                                            } else {
-                                                gh.get_job_failure_message(
-                                                    &owner,
-                                                    &repo,
-                                                    &runner_name,
-                                                    &job_name,
-                                                )
-                                                .await
-                                            };
+                                            let msg = if let Some(jid) = job_id { gh.get_annotations_by_job_id(&owner, &repo, jid).await } else { Ok(None) };
                                             match msg {
                                                 Ok(msg) => {
                                                     tracing::info!("Annotation fetch result for {runner_name}: {msg:?}");
@@ -1084,7 +1062,7 @@ impl RunnerManager {
                         let history_entry = {
                             let mut map = manager.runners.write().await;
                             if let Some(r) = map.get_mut(runner_id) {
-                                if r.state != RunnerState::Busy || r.current_job.is_none() {
+                                if r.state != RunnerState::Busy || r.current_job.is_none() || r.job_started_at != Some(completing_job) {
                                     continue;
                                 }
                                 let now = chrono::Utc::now();
@@ -1107,20 +1085,11 @@ impl RunnerManager {
                                     error_message: error_message.clone(),
                                     steps,
                                     latest_attempt: None,
+                run_attempt: r.job_context.as_ref().and_then(|context| context.run_attempt),
                                     job_number: 0,
                                 };
 
-                                r.last_completed_job = Some(types::CompletedJob {
-                                    job_name: entry.job_name.clone(),
-                                    succeeded,
-                                    completed_at: now,
-                                    duration_secs,
-                                    branch: entry.branch.clone(),
-                                    pr_number: entry.pr_number,
-                                    run_url: entry.run_url.clone(),
-                                    error_message: error_message.clone(),
-                                    latest_attempt: None,
-                                });
+                                
 
                                 if succeeded {
                                     r.jobs_completed += 1;
@@ -2477,6 +2446,7 @@ impl RunnerManager {
             let rid = id.to_string();
             let mut ready = ready_rx.clone();
             let reader_exit = exit_rx.clone();
+            let process_started_at = started_at;
             tokio::spawn(async move {
                 let mut reader = tokio::io::BufReader::new(stdout);
                 while let Ok(Some((line, complete))) = bounded_logs::read_line(&mut reader).await {
@@ -2503,7 +2473,7 @@ impl RunnerManager {
                             let work_dir = {
                                 let mut map = runners.write().await;
                                 if let Some(r) = map.get_mut(&rid) {
-                                    if r.state != RunnerState::Online {
+                                    if r.state != RunnerState::Online || r.started_at != Some(process_started_at) {
                                         continue;
                                     }
                                     r.state = RunnerState::Busy;
@@ -2533,14 +2503,8 @@ impl RunnerManager {
                             }
                         }
                         Some(JobEvent::Completed { succeeded, result }) => {
-                            let busy = runners
-                                .read()
-                                .await
-                                .get(&rid)
-                                .is_some_and(|r| r.state == RunnerState::Busy);
-                            if !busy {
-                                continue;
-                            }
+                            let Some(completing_job) = runners.read().await.get(&rid)
+                                .filter(|r| r.state == RunnerState::Busy && r.started_at == Some(process_started_at)).and_then(|r| r.job_started_at) else { continue; };
                             let steps_data = step_watcher
                                 .get_steps(&rid)
                                 .await
@@ -2604,29 +2568,17 @@ impl RunnerManager {
                                             r.config.repo_owner.clone(),
                                             r.config.repo_name.clone(),
                                             r.config.name.clone(),
-                                            r.current_job.clone().unwrap_or_default(),
                                             r.job_context.as_ref().and_then(|c| c.job_id),
                                         )
                                     })
                                 };
-                                if let Some((owner, repo, runner_name, job_name, job_id)) = info {
+                                if let Some((owner, repo, runner_name, job_id)) = info {
                                     let token = auth_manager_for_logs.current_auth_token().await;
                                     if let Some(token) = token {
                                         if let Ok(gh) =
                                             crate::github::GitHubClient::new(Some(token))
                                         {
-                                            let result = if let Some(jid) = job_id {
-                                                gh.get_annotations_by_job_id(&owner, &repo, jid)
-                                                    .await
-                                            } else {
-                                                gh.get_job_failure_message(
-                                                    &owner,
-                                                    &repo,
-                                                    &runner_name,
-                                                    &job_name,
-                                                )
-                                                .await
-                                            };
+                                            let result = if let Some(jid) = job_id { gh.get_annotations_by_job_id(&owner, &repo, jid).await } else { Ok(None) };
                                             match result {
                                                 Ok(Some(msg)) => {
                                                     tracing::info!("Annotation fetch result for {runner_name}: {msg:?}");
@@ -2649,7 +2601,7 @@ impl RunnerManager {
                             let history_entry = {
                                 let mut map = runners.write().await;
                                 if let Some(r) = map.get_mut(&rid) {
-                                    if r.state != RunnerState::Busy || r.current_job.is_none() {
+                                    if r.state != RunnerState::Busy || r.current_job.is_none() || r.job_started_at != Some(completing_job) || r.started_at != Some(process_started_at) {
                                         continue;
                                     }
                                     let now = chrono::Utc::now();
@@ -2671,20 +2623,11 @@ impl RunnerManager {
                                         error_message: error_message.clone(),
                                         steps: steps_data,
                                         latest_attempt: None,
+                run_attempt: r.job_context.as_ref().and_then(|context| context.run_attempt),
                                         job_number: 0,
                                     };
 
-                                    r.last_completed_job = Some(types::CompletedJob {
-                                        job_name: entry.job_name.clone(),
-                                        succeeded,
-                                        completed_at: now,
-                                        duration_secs,
-                                        branch: entry.branch.clone(),
-                                        pr_number: entry.pr_number,
-                                        run_url: entry.run_url.clone(),
-                                        error_message: error_message.clone(),
-                                        latest_attempt: None,
-                                    });
+                                    
 
                                     if succeeded {
                                         r.jobs_completed += 1;
@@ -3312,6 +3255,9 @@ impl RunnerManager {
         }
         let entries = hist.entry(runner_id.to_string()).or_default();
         history::append(entries, entry, "");
+        if let Some(runner) = self.runners.write().await.get_mut(runner_id) {
+            runner.last_completed_job = entries.last().map(history::completed_job);
+        }
         let mut dirty = self.dirty_history.lock().await;
         match history::save_async(&self.config.history_dir(), runner_id, entries).await {
             Ok(()) => { dirty.remove(runner_id); }
@@ -3380,12 +3326,15 @@ impl RunnerManager {
             .await
             .context("history deletion task failed")??;
         hist.remove(runner_id);
+        if let Some(runner) = self.runners.write().await.get_mut(runner_id) {
+            runner.last_completed_job = None;
+        }
         self.dirty_history.lock().await.remove(runner_id);
         Ok(())
     }
 
-    /// Delete a single job history entry by its `started_at` timestamp.
-    pub async fn delete_job_history_entry(&self, runner_id: &str, started_at: &str) -> Result<()> {
+    /// Legacy timestamp-only deletion is accepted only when unambiguous.
+    pub async fn delete_job_history_entry(&self, runner_id: &str, started_at: &str, job_number: Option<u32>) -> Result<()> {
         let ts: chrono::DateTime<chrono::Utc> = started_at
             .parse()
             .map_err(|e| anyhow::anyhow!("Invalid timestamp: {e}"))?;
@@ -3393,13 +3342,18 @@ impl RunnerManager {
         let entries = hist
             .get_mut(runner_id)
             .ok_or_else(|| anyhow::anyhow!("No history for runner"))?;
+        let matches: Vec<_> = entries.iter().enumerate().filter(|(_, entry)| {
+            entry.started_at == ts && job_number.is_none_or(|number| entry.job_number == number)
+        }).map(|(index, _)| index).collect();
+        anyhow::ensure!(!matches.is_empty(), "No matching history entry found");
+        anyhow::ensure!(matches.len() == 1, "Ambiguous history entry; provide job_number");
         let mut updated = entries.clone();
-        updated.retain(|e| e.started_at != ts);
-        if updated.len() == entries.len() {
-            anyhow::bail!("No matching history entry found");
-        }
+        updated.remove(matches[0]);
         history::save_async(&self.config.history_dir(), runner_id, &updated).await?;
         *entries = updated;
+        if let Some(runner) = self.runners.write().await.get_mut(runner_id) {
+            runner.last_completed_job = entries.last().map(history::completed_job);
+        }
         self.dirty_history.lock().await.remove(runner_id);
         Ok(())
     }
@@ -5114,6 +5068,7 @@ name"
                 error_message: None,
                 steps: vec![],
                 latest_attempt: None,
+                run_attempt: None,
                 job_number: 0,
             }],
         );
@@ -5273,6 +5228,7 @@ name"
                 error_message: None,
                 steps: vec![],
                 latest_attempt: None,
+                run_attempt: None,
                 job_number: 0,
             }],
         );
@@ -5360,6 +5316,7 @@ name"
                 error_message: None,
                 steps: vec![],
                 latest_attempt: None,
+                run_attempt: None,
                 job_number: 0,
             }],
         );
@@ -5377,6 +5334,7 @@ name"
                 error_message: None,
                 steps: vec![],
                 latest_attempt: None,
+                run_attempt: None,
                 job_number: 0,
             }],
         );
@@ -5501,6 +5459,7 @@ name"
                 error_message: None,
                 steps: vec![],
                 latest_attempt: None,
+                run_attempt: None,
                 job_number: 0,
             }],
         );
@@ -6045,6 +6004,7 @@ name"
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+                run_attempt: None,
             job_number: 0,
         };
 
@@ -6090,7 +6050,8 @@ name"
         manager.record_job_history(&id, types::JobHistoryEntry {
             job_name: "build".into(), started_at: chrono::Utc::now(), completed_at: chrono::Utc::now(),
             succeeded: true, branch: None, pr_number: None, run_url: None,
-            error_message: None, steps: vec![], latest_attempt: None, job_number: 0,
+            error_message: None, steps: vec![], latest_attempt: None,
+                run_attempt: None, job_number: 0,
         }).await;
         assert!(manager.history_snapshot(&id).await.1);
         manager.delete(&id).await.unwrap();
@@ -6155,6 +6116,7 @@ name"
             error_message: Some("exit 1".to_string()),
             steps: vec![],
             latest_attempt: None,
+                run_attempt: None,
             job_number: 1,
         };
         {
@@ -6174,6 +6136,7 @@ name"
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+                run_attempt: None,
             job_number: 0,
         };
 
@@ -6191,6 +6154,31 @@ name"
         let r2_entries = hist.get("r2").unwrap();
         assert_eq!(r2_entries.len(), 1);
         assert_eq!(r2_entries[0].job_number, 1);
+    }
+
+    #[tokio::test]
+    async fn same_timestamp_history_deletion_requires_exact_row_identity() {
+        let manager = create_test_manager();
+        let runner = manager.create("owner/repo", None, None, None, None, None).await.unwrap();
+        let id = runner.config.id;
+        let now = chrono::Utc::now();
+        for (job, succeeded, completed_at, run_attempt) in [
+            ("newer", true, now + chrono::Duration::seconds(2), Some(2)),
+            ("older", false, now + chrono::Duration::seconds(1), Some(1)),
+        ] {
+            manager.record_job_history(&id, types::JobHistoryEntry {
+                job_name: job.into(), started_at: now, completed_at, succeeded,
+                branch: None, pr_number: None, run_url: None, error_message: None,
+                steps: vec![], latest_attempt: None, run_attempt, job_number: 0,
+            }).await;
+        }
+        assert_eq!(manager.get(&id).await.unwrap().last_completed_job.unwrap().job_name, "newer");
+        assert!(manager.delete_job_history_entry(&id, &now.to_rfc3339(), None).await.is_err());
+        let entries = manager.get_job_history(&id).await;
+        assert_eq!(entries.len(), 2);
+        manager.delete_job_history_entry(&id, &now.to_rfc3339(), Some(entries[0].job_number)).await.unwrap();
+        assert_eq!(manager.get_job_history(&id).await.len(), 1);
+        assert_eq!(manager.get(&id).await.unwrap().last_completed_job.unwrap().job_name, "older");
     }
 
     #[tokio::test]
@@ -6212,6 +6200,7 @@ name"
                 error_message: None,
                 steps: vec![],
                 latest_attempt: None,
+                run_attempt: None,
                 job_number: 0,
             },
             types::JobHistoryEntry {
@@ -6225,6 +6214,7 @@ name"
                 error_message: None,
                 steps: vec![],
                 latest_attempt: None,
+                run_attempt: None,
                 job_number: 0,
             },
         ];

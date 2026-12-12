@@ -143,6 +143,8 @@ pub struct CompletedJob {
     pub error_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub latest_attempt: Option<RunAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_attempt: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,6 +161,8 @@ pub struct JobHistoryEntry {
     pub steps: Vec<StepInfo>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub latest_attempt: Option<RunAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_attempt: Option<u32>,
     #[serde(default)]
     pub job_number: u32,
 }
@@ -858,8 +862,9 @@ impl DaemonClient {
         &self,
         runner_id: &str,
         started_at: &str,
+        job_number: Option<u32>,
     ) -> Result<(), String> {
-        let payload = serde_json::json!({ "started_at": started_at }).to_string();
+        let payload = serde_json::json!({ "started_at": started_at, "job_number": job_number }).to_string();
         self.request(
             "DELETE",
             &format!("/runners/{runner_id}/history/entry"),

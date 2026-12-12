@@ -113,6 +113,37 @@ pub fn extract_run_id_from_url(run_url: &str) -> Option<u64> {
     extract_run_id(run_url)
 }
 
+/// Preserve existing unique nonzero IDs; repair legacy zero/duplicate IDs.
+pub(super) fn repair_legacy_numbers(entries: &mut [JobHistoryEntry]) -> Result<bool> {
+    let mut used = std::collections::HashSet::new();
+    let mut next = entries.iter().map(|entry| entry.job_number).max().unwrap_or(0);
+    let mut changed = false;
+    for entry in entries {
+        if entry.job_number == 0 || !used.insert(entry.job_number) {
+            next = next.checked_add(1).context("History job number exhausted")?;
+            entry.job_number = next;
+            used.insert(next);
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+pub(super) fn completed_job(entry: &JobHistoryEntry) -> super::types::CompletedJob {
+    super::types::CompletedJob {
+        job_name: entry.job_name.clone(),
+        succeeded: entry.succeeded,
+        completed_at: entry.completed_at,
+        duration_secs: (entry.completed_at - entry.started_at).num_seconds().max(0) as u64,
+        branch: entry.branch.clone(),
+        pr_number: entry.pr_number,
+        run_url: entry.run_url.clone(),
+        error_message: entry.error_message.clone(),
+        latest_attempt: None, // legacy guessed cross-job links are not verified
+        run_attempt: entry.run_attempt,
+    }
+}
+
 fn sort_history(entries: &mut [JobHistoryEntry]) {
     entries.sort_by_key(|e| (e.completed_at, e.started_at, e.job_number));
 }
@@ -196,6 +227,7 @@ mod tests {
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         }
     }
@@ -316,6 +348,7 @@ mod tests {
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         }];
         assert_eq!(median_duration_secs(&entries, "build"), None);
@@ -335,6 +368,7 @@ mod tests {
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         }];
         assert_eq!(median_duration_secs(&entries, "build"), Some(300));
@@ -354,6 +388,7 @@ mod tests {
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         };
         let entries = vec![make(100), make(200), make(300)];
@@ -374,6 +409,7 @@ mod tests {
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         };
         let entries = vec![make(100), make(200), make(300), make(400)];
@@ -395,6 +431,7 @@ mod tests {
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         };
         let entries = vec![make("build", 100), make("test", 500), make("build", 300)];
@@ -417,6 +454,7 @@ mod tests {
                 error_message: None,
                 steps: vec![],
                 latest_attempt: None,
+            run_attempt: None,
                 job_number: 0,
             },
             JobHistoryEntry {
@@ -430,6 +468,7 @@ mod tests {
                 error_message: None,
                 steps: vec![],
                 latest_attempt: None,
+            run_attempt: None,
                 job_number: 0,
             },
             JobHistoryEntry {
@@ -443,6 +482,7 @@ mod tests {
                 error_message: None,
                 steps: vec![],
                 latest_attempt: None,
+            run_attempt: None,
                 job_number: 0,
             },
         ];
@@ -480,6 +520,7 @@ mod tests {
                 },
             ],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         };
 
@@ -539,6 +580,7 @@ mod tests {
             error_message: Some("Process completed with exit code 1.".to_string()),
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         }];
 
@@ -554,6 +596,7 @@ mod tests {
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         };
 
@@ -580,6 +623,7 @@ mod tests {
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         }];
 
@@ -595,6 +639,7 @@ mod tests {
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         };
 
@@ -620,6 +665,7 @@ mod tests {
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         }];
 
@@ -635,6 +681,7 @@ mod tests {
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         };
 
@@ -671,6 +718,7 @@ mod tests {
             run_url: Some("https://github.com/o/r/actions/runs/100/job/200".to_string()),
             error_message: Some("exit code 1".to_string()),
             steps: vec![],
+            run_attempt: None,
             latest_attempt: Some(crate::runner::types::RunAttempt {
                 attempt: 2,
                 succeeded: true,
@@ -688,6 +736,17 @@ mod tests {
         assert_eq!(attempt.attempt, 2);
         assert!(attempt.succeeded);
         assert_eq!(attempt.runner_name, "runner-2");
+    }
+
+    #[test]
+    fn legacy_backfill_preserves_unique_ids_and_repairs_collisions() {
+        let mut entries = vec![make_entry("a"), make_entry("b"), make_entry("c"), make_entry("d")];
+        entries[0].job_number = 4;
+        entries[2].job_number = 4;
+        entries[3].job_number = 8;
+        assert!(repair_legacy_numbers(&mut entries).unwrap());
+        assert_eq!(entries.iter().map(|entry| entry.job_number).collect::<Vec<_>>(), vec![4, 9, 10, 8]);
+        assert!(!repair_legacy_numbers(&mut entries).unwrap());
     }
 
     #[test]
@@ -748,6 +807,7 @@ mod tests {
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         };
         append(&mut entries, entry1, "runner-1");
@@ -765,6 +825,7 @@ mod tests {
             error_message: None,
             steps: vec![],
             latest_attempt: None,
+            run_attempt: None,
             job_number: 0,
         };
         append(&mut entries, rerun, "runner-1");

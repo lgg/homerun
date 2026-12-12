@@ -464,9 +464,10 @@ pub async fn delete_history_entry(
     state: State<'_, AppState>,
     runner_id: String,
     started_at: String,
+    job_number: Option<u32>,
 ) -> Result<(), String> {
     let client = state.client.lock().await.clone_connection();
-    client.delete_history_entry(&runner_id, &started_at).await
+    client.delete_history_entry(&runner_id, &started_at, job_number).await
 }
 
 #[tauri::command]

@@ -20,6 +20,8 @@ struct CorrelatedJob {
     runner_name: Option<String>,
     status: String,
     started_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default)]
+    run_attempt: Option<u32>,
 }
 
 impl CorrelatedJob {
@@ -35,7 +37,7 @@ impl CorrelatedJob {
 #[test]
 fn correlation_rejects_stale_and_unassigned_jobs() {
     let now = chrono::Utc::now();
-    let mut job = CorrelatedJob { id: 1, name: "Build".into(), runner_name: Some("runner".into()), status: "in_progress".into(), started_at: Some(now) };
+    let mut job = CorrelatedJob { id: 1, name: "Build".into(), runner_name: Some("runner".into()), status: "in_progress".into(), started_at: Some(now), run_attempt: Some(1) };
     assert!(job.matches("runner", "Build", now.timestamp_micros(), true));
     assert!(!job.matches("other", "Build", now.timestamp_micros(), true));
     assert!(!job.matches("runner", "Build", now.timestamp_micros() - 180_000_000, false));
@@ -80,7 +82,7 @@ mod correlation_http_tests {
                     }
                     assert!(query.contains("filter=all"));
                     let fixture_job = |id, runner: &str, status: &str| serde_json::json!({
-                        "id":id, "name":"Build", "runner_name":runner, "status":status, "started_at":timestamp
+                        "id":id, "name":"Build", "runner_name":runner, "status":status, "started_at":timestamp, "run_attempt": 2
                     });
                     let status = if active {"in_progress"} else {"completed"};
                     let jobs = if run_id == 101 && page == 1 {
@@ -115,6 +117,7 @@ mod correlation_http_tests {
         for active in [true, false] {
             let context = lookup(false, active, false).await.unwrap().unwrap();
             assert_eq!(context.job_id, Some(1001));
+            assert_eq!(context.run_attempt, Some(2));
             assert_eq!(context.run_url, "https://github.com/o/r/actions/runs/101");
         }
     }
@@ -425,7 +428,7 @@ impl GitHubClient {
                             });
                             let candidate = crate::runner::types::JobContext {
                                 branch: run.head_branch.clone(), pr_number, pr_url,
-                                run_url: run.html_url.clone(), job_id: Some(job.id),
+                                run_url: run.html_url.clone(), job_id: Some(job.id), run_attempt: job.run_attempt.filter(|attempt| *attempt > 0),
                             };
                             if found.as_ref().is_some_and(|previous: &crate::runner::types::JobContext| previous.job_id != candidate.job_id) {
                                 bail!("Ambiguous GitHub job correlation");
@@ -522,69 +525,7 @@ impl GitHubClient {
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    /// Fetch the error/failure message for a completed job via check-run annotations.
-    /// Searches recent runs to find the job by runner name, then fetches annotations.
-    pub async fn get_job_failure_message(
-        &self,
-        owner: &str,
-        repo: &str,
-        runner_name: &str,
-        job_name: &str,
-    ) -> Result<Option<String>> {
-        // Find the job_id by searching recent runs
-        #[derive(Deserialize)]
-        struct WorkflowRun {
-            id: u64,
-        }
-        #[derive(Deserialize)]
-        struct RunsResponse {
-            workflow_runs: Vec<WorkflowRun>,
-        }
-        #[derive(Deserialize)]
-        struct RunJob {
-            id: u64,
-            name: String,
-            runner_name: Option<String>,
-        }
-        #[derive(Deserialize)]
-        struct JobsResponse {
-            jobs: Vec<RunJob>,
-        }
-
-        let route = format!("/repos/{owner}/{repo}/actions/runs?per_page=5");
-        let runs: RunsResponse = self.octocrab.get(&route, None::<&()>).await?;
-
-        let mut job_id = None;
-        for run in runs.workflow_runs {
-            let jobs_route = format!("/repos/{owner}/{repo}/actions/runs/{}/jobs", run.id);
-            let jobs: JobsResponse = self
-                .octocrab
-                .get(&jobs_route, None::<&()>)
-                .await
-                .context("Cannot list jobs for failure annotations")?;
-            if let Some(job) = jobs
-                .jobs
-                .iter()
-                .find(|job| job.runner_name.as_deref() == Some(runner_name) && job.name == job_name)
-            {
-                job_id = Some(job.id);
-                break;
-            }
-        }
-
-        let Some(job_id) = job_id else {
-            return Ok(None);
-        };
-
-        // Fetch annotations for this job (reuse get_annotations_by_job_id)
-        self.get_annotations_by_job_id(owner, repo, job_id).await
-    }
-
-    /// Fetch error/failure annotations directly by job ID.
-    ///
-    /// Preferred over [`get_job_failure_message`] when the job ID is already known
-    /// (e.g. from [`JobContext::job_id`]), as it avoids searching recent runs which
-    /// can match the wrong run under concurrency cancellation.
+    /// Fetch error/failure annotations only for an exactly correlated job ID.
     pub async fn get_annotations_by_job_id(
         &self,
         owner: &str,

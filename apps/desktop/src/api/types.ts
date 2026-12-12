@@ -50,6 +50,7 @@ export interface CompletedJob {
   run_url?: string | null;
   error_message?: string | null;
   latest_attempt?: RunAttempt | null;
+  run_attempt?: number | null;
 }
 
 export interface JobHistoryEntry {
@@ -63,6 +64,7 @@ export interface JobHistoryEntry {
   error_message?: string | null;
   steps: StepInfo[];
   latest_attempt?: RunAttempt | null;
+  run_attempt?: number | null;
   job_number: number;
 }
 
@@ -89,6 +91,7 @@ export interface JobContext {
   pr_url: string | null;
   run_url: string;
   job_id?: number | null;
+  run_attempt?: number | null;
 }
 
 export interface LogEntry {
