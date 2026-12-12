@@ -75,6 +75,10 @@ jobs:
         working-directory: apps/desktop
         run: npx --no-install tauri build --target aarch64-apple-darwin --bundles dmg
 
+      - name: Smoke-check packaged CLI and desktop artifacts
+        shell: bash
+        run: python3 scripts/ci/smoke-packages.py "$GITHUB_REF_NAME" aarch64-apple-darwin
+
       - name: Upload DMG artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

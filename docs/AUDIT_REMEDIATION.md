@@ -1,6 +1,6 @@
 # Audit remediation tracker — #50–#56
 
-Status: **in progress; do not merge or publish yet**. 13 implemented/unverified, 37 partial, 2 open; 0 verified complete.
+Status: **in progress; do not merge or publish yet**. 13 implemented/unverified, 38 partial, 1 open; 0 verified complete.
 
 Base: `8289bd9294b67b77b6df95ac1b7cb36ae977b275`.
 Working branch: `audit/fix-50-56`.
@@ -81,7 +81,7 @@ All 52 original acceptance items remain open in their Issues. This tracker recor
 - [ ] **56.10 — Medium — documented source build prerequisites contradict resolved dependencies** — Partial. README now specifies stable Rust without unproven MSRV and Node 24 (CI major); locked builds/npm ci, setup checks Node/Cargo and only checks Xcode on macOS. Added isolated setup test for unsupported Node and locked build/install invocation; verify resolved prerequisites and actual clean build.
 - [ ] **56.11 — Medium — coverage reporting excludes major application areas and has no enforced floor** — Partial. Frontend coverage scope expanded to shipped TS/TSX; native bridge coverage, measured baseline and thresholds remain.
 - [ ] **56.12 — Medium — native credential persistence is replaced by a no-op in unit tests** — Partial. Per-manager fake credential store supports real roundtrip, failure injection and deletion; native opt-in synthetic credential contract added. Migration/locked-store and OS integration tests remain.
-- [ ] **56.13 — Medium — release artifacts lack packaged-runtime acceptance checks** — Open. Complete the original acceptance criteria.
+- [ ] **56.13 — Medium — release artifacts lack packaged-runtime acceptance checks** — Partial. Existing platform jobs now check packaged CLI/daemon versions, desktop resources, Windows portable/MSI/NSIS content and WebView2 presence, DEB prerequisite/AppImage extraction, and mounted DMG architecture/version/minimum OS metadata. Added offline package regression fixtures and compatibility/signing/checksum documentation. Real packaged jobs, actual installed GUI/daemon startup and minimum OS tests remain unverified.
 - [ ] **56.14 — Medium — runner update check reports a global cache version, not installed runner versions** — Partial. API compares installed listener project metadata per runner, distinguishes legacy cache/latest/unknown and preserves installed data in offline response. Version-specific verified-cache fallback added on upstream lookup failure; fixtures cover mixed versions, missing metadata/cache, offline and exact-platform selection. Validate manifest against official archives, real auto-update and consumer compatibility; cache availability reporting is still legacy-only.
 
 ## Remaining work order
