@@ -15,7 +15,9 @@ interface UseJobStepsResult {
 }
 
 export function useJobSteps(runnerId: string | undefined, isBusy: boolean): UseJobStepsResult {
-  const [stepsResponse, setStepsResponse] = useState<StepsResponse | null>(null);
+  const [stepSnapshot, setStepSnapshot] = useState<{ runnerId: string; data: StepsResponse } | null>(null);
+  const stepsResponse =
+    isBusy && stepSnapshot?.runnerId === runnerId ? stepSnapshot.data : null;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [logError, setLogError] = useState<string | null>(null);
@@ -27,13 +29,15 @@ export function useJobSteps(runnerId: string | undefined, isBusy: boolean): UseJ
 
   useEffect(() => {
     const generation = ++stepsGeneration.current;
+    // Reset on every runner/busy boundary, including busy -> busy when
+    // switching runners. Old step identities must never follow the selection.
+    setError(null);
+    setLogError(null);
+    setStepSnapshot(null);
+    setExpandedStep(null);
+    setStepLogs({});
+    logCacheRef.current = {};
     if (!isBusy || !runnerId) {
-      setError(null);
-      setLogError(null);
-      setStepsResponse(null);
-      setExpandedStep(null);
-      setStepLogs({});
-      logCacheRef.current = {};
       setLoading(false);
       return;
     }
@@ -47,7 +51,7 @@ export function useJobSteps(runnerId: string | undefined, isBusy: boolean): UseJ
       try {
         const data = await api.getRunnerSteps(runnerId);
         if (!cancelled && generation === stepsGeneration.current) {
-          setStepsResponse(data);
+          setStepSnapshot({ runnerId, data });
           setError(null);
         }
       } catch (cause) {
@@ -89,7 +93,8 @@ export function useJobSteps(runnerId: string | undefined, isBusy: boolean): UseJ
   useEffect(() => {
     const generation = ++logsGeneration.current;
     setLogError(null);
-    if (expandedStep === null || !runnerId) return;
+    if (expandedStep === null || !runnerId || !isBusy) return;
+    if (stepSnapshot && stepSnapshot.runnerId !== runnerId) return;
 
     const isTerminal =
       expandedStepStatus !== null &&
@@ -139,7 +144,7 @@ export function useJobSteps(runnerId: string | undefined, isBusy: boolean): UseJ
       logsGeneration.current += 1;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [expandedStep, expandedStepCacheKey, expandedStepStatus, runnerId]);
+  }, [expandedStep, expandedStepCacheKey, expandedStepStatus, runnerId, isBusy, stepSnapshot?.runnerId]);
 
   const toggleStep = useCallback((stepNumber: number) => {
     setExpandedStep((previous) => (previous === stepNumber ? null : stepNumber));

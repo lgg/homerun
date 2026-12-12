@@ -101,6 +101,28 @@ describe("useRunners", () => {
     expect(result.current.pendingActions.has("runner-1")).toBe(false);
   });
 
+  it("rejects conflicting actions rather than reporting the first action as the second", async () => {
+    vi.clearAllMocks();
+    let finish!: () => void;
+    vi.mocked(api.startRunner).mockReturnValueOnce(new Promise<void>((resolve) => {
+      finish = resolve;
+    }));
+    const { result } = renderHook(() => useRunners());
+    let start!: Promise<void>;
+    await act(async () => {
+      start = result.current.startRunner("runner-1");
+      expect(result.current.startRunner("runner-1")).toBe(start);
+      await expect(result.current.stopRunner("runner-1")).rejects.toThrow("already in progress");
+    });
+    expect(api.stopRunner).not.toHaveBeenCalledWith("runner-1");
+    expect(result.current.pendingActions.has("runner-1")).toBe(true);
+    await act(async () => {
+      finish();
+      await start;
+    });
+    expect(result.current.pendingActions.has("runner-1")).toBe(false);
+  });
+
   it("startRunner calls api.startRunner and refreshes", async () => {
     vi.mocked(api.startRunner).mockResolvedValue(undefined);
     const { result } = renderHook(() => useRunners());

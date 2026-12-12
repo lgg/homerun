@@ -56,6 +56,33 @@ describe("useJobSteps", () => {
     unmount();
   });
 
+  it("clears busy runner steps and logs when switching to another busy runner", async () => {
+    const first: StepsResponse = {
+      job_name: "Old job",
+      steps_discovered: 1,
+      steps: [{ number: 1, name: "Old step", status: "running", started_at: null, completed_at: null }],
+    };
+    let finishNew!: (data: StepsResponse) => void;
+    mockedApi.getRunnerSteps.mockResolvedValueOnce(first).mockReturnValueOnce(
+      new Promise<StepsResponse>((resolve) => { finishNew = resolve; }),
+    );
+    mockedApi.getStepLogs.mockResolvedValue({ step_number: 1, step_name: "Old step", lines: ["old"] });
+    const { result, rerender, unmount } = renderHook(
+      ({ id }) => useJobSteps(id, true), { initialProps: { id: "runner-1" } },
+    );
+    await waitFor(() => expect(result.current.jobName).toBe("Old job"));
+    act(() => result.current.toggleStep(1));
+    await waitFor(() => expect(result.current.stepLogs[1]).toEqual(["old"]));
+    rerender({ id: "runner-2" });
+    expect(result.current.steps).toEqual([]);
+    expect(result.current.stepLogs).toEqual({});
+    expect(result.current.expandedStep).toBeNull();
+    expect(mockedApi.getStepLogs).not.toHaveBeenCalledWith("runner-2", 1);
+    await act(async () => finishNew({ job_name: "New job", steps_discovered: 0, steps: [] }));
+    expect(result.current.jobName).toBe("New job");
+    unmount();
+  });
+
   it("retries a failed terminal step log request", async () => {
     vi.useFakeTimers();
     mockedApi.getRunnerSteps.mockResolvedValue({
