@@ -2346,6 +2346,7 @@ impl RunnerManager {
         );
 
         let mut native_registration = None;
+        let mut docker_telemetry = None;
         #[cfg(windows)]
         let mut initial_diag = None;
         type BoxedRead = Pin<Box<dyn AsyncRead + Send>>;
@@ -2369,6 +2370,7 @@ impl RunnerManager {
             .await
             .context("Failed to configure/start container runner")?;
             let container_id = container.container_id.clone();
+            docker_telemetry = Some(container.telemetry);
             (
                 RunningProcess::Container {
                     docker: dc.clone(),
@@ -2465,6 +2467,35 @@ impl RunnerManager {
                 error = %error,
                 "Runner process is owned, but its state could not be persisted"
             );
+        }
+
+        // Report transport health separately from runner output. Synthetic
+        // diagnostics must never enter the stdout job-event parser.
+        if let Some(channels) = docker_telemetry {
+            for mut health in channels {
+                let manager = self.clone();
+                let rid = id.to_owned();
+                let mut exited = exit_rx.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let status = health.borrow_and_update().clone();
+                        if *exited.borrow() { break; }
+                        let line = format!("[Docker {}] {}{}", status.channel, status.message,
+                            if status.gap_possible { " (log gap possible)" } else { "" });
+                        if !manager.record_runner_log(LogEntry {
+                            runner_id: rid.clone(), timestamp: chrono::Utc::now(), line, stream: "system".into(),
+                        }).await { break; }
+                        let _ = manager.event_tx.send(RunnerEvent {
+                            runner_id: rid.clone(), event_type: "telemetry_changed".into(),
+                            data: serde_json::to_value(&status).unwrap_or_default(), timestamp: chrono::Utc::now(),
+                        });
+                        tokio::select! {
+                            result = health.changed() => { if result.is_err() { break; } }
+                            _ = exited.wait_for(|done| *done) => break,
+                        }
+                    }
+                });
+            }
         }
 
         // 5c. Spawn log reader tasks
