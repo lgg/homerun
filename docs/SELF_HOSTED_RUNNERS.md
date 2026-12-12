@@ -275,3 +275,5 @@ cargo test --locked -p homerund linux_delegated_cgroup_cleans_untagged_detached_
 ```
 
 This test must prove that a detached child which removed its inherited marker is terminated, an unrelated child remains alive, and the ownership records are cleared. Do not configure production cgroups merely to execute this test.
+
+The Darwin lineage journal stores exact observed ancestor membership in sparse, fixed-size disk pages rather than retaining a lifetime-limited in-memory set. Old JSON records remain readable. Disk use grows with observed historical process IDs until the runtime is cleaned; inability to persist or read a page remains an explicit cleanup failure. This does not close the documented unobserved fork-chain limitation.
