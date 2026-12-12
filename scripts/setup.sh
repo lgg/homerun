@@ -5,7 +5,7 @@ echo "=== HomeRun Development Setup ==="
 echo ""
 
 # Check Rust
-if command -v rustc &>/dev/null; then
+if command -v rustc &>/dev/null && command -v cargo &>/dev/null; then
   RUST_VERSION=$(rustc --version | awk '{print $2}')
   echo "Rust: $RUST_VERSION"
 else
@@ -24,8 +24,15 @@ else
   exit 1
 fi
 
-# Check Xcode CLI tools
-if xcode-select -p &>/dev/null; then
+if ! node -e 'if (Number(process.versions.node.split(".")[0]) < 24) process.exit(1)'; then
+  echo "Node.js 24 or newer is required (CI uses 24)."
+  exit 1
+fi
+
+# Check Xcode CLI tools only on macOS
+if [[ "$(uname -s)" != Darwin ]]; then
+  echo "Xcode CLI: not applicable"
+elif xcode-select -p &>/dev/null; then
   echo "Xcode CLI: installed"
 else
   echo "Xcode Command Line Tools not found. Install with:"

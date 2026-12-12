@@ -28,7 +28,7 @@ export function Dashboard() {
     deleteGroup,
     scaleGroup,
   } = useOutletContext<RunnersContextType>();
-  const { metrics } = useMetrics();
+  const { metrics, error: metricsError, sampledAt } = useMetrics();
   const { sortRunnersByActivity } = useRunnerDisplayPreferences();
   const [showWizard, setShowWizard] = useState(false);
   const [filter, setFilter] = useState("");
@@ -37,11 +37,11 @@ export function Dashboard() {
   const busy = runners.filter((r) => r.state === "busy").length;
 
   const cpuMap = new Map<string, number>();
-  metrics?.runners.forEach((m) => cpuMap.set(m.runner_id, m.cpu_percent));
+  if (!metricsError) metrics?.runners.forEach((m) => cpuMap.set(m.runner_id, m.cpu_percent));
   const avgCpu =
-    metrics && metrics.runners.length > 0
+    !metricsError && metrics && metrics.runners.length > 0
       ? metrics.runners.reduce((sum, r) => sum + r.cpu_percent, 0) / metrics.runners.length
-      : 0;
+      : null;
 
   const filtered = useMemo(() => {
     if (!filter) return runners;
@@ -154,9 +154,12 @@ export function Dashboard() {
         <StatsCard label="Total Runners" value={runners.length} />
         <StatsCard label="Online" value={online} color="var(--accent-green)" />
         <StatsCard label="Busy" value={busy} color="var(--accent-yellow)" />
-        <StatsCard label="Avg CPU" value={`${avgCpu.toFixed(1)}%`} color="var(--accent-blue)" />
+        <StatsCard label="Avg CPU" value={avgCpu === null ? "Unavailable" : `${avgCpu.toFixed(1)}%`} color="var(--accent-blue)" />
       </div>
 
+      {metricsError && (
+        <p role="status">Metrics unavailable{sampledAt ? ` (last sample ${new Date(sampledAt).toLocaleTimeString()})` : ""}: {metricsError}</p>
+      )}
       <RunnerTable
         runners={filtered}
         onStart={startRunner}

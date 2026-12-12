@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from "react";
 import { useParams, useNavigate, Link, useOutletContext } from "react-router";
 import type { RunnersContextType } from "../hooks/useRunners";
 import { useMetrics } from "../hooks/useMetrics";
+import { historyIdentity } from "../utils/historyIdentity";
 import { useAuth } from "../hooks/useAuth";
 import { api } from "../api/commands";
 import type { LogEntry } from "../api/types";
@@ -230,7 +231,7 @@ export function RunnerDetail() {
   const isAuthenticated = auth.authenticated;
   const { runners, loading, pendingActions, startRunner, stopRunner, restartRunner, deleteRunner } =
     useOutletContext<RunnersContextType>();
-  const { metrics } = useMetrics();
+  const { metrics, error: metricsError } = useMetrics();
   const runner = runners.find((r) => r.config.id === id);
   const {
     steps,
@@ -246,7 +247,7 @@ export function RunnerDetail() {
   const [rerunStatusError, setRerunStatusError] = useState<string | null>(null);
   const historyRef = useRef(history);
   historyRef.current = history;
-  const [expandedHistoryIndices, setExpandedHistoryIndices] = useState<Set<number>>(new Set());
+  const [expandedHistoryKeys, setExpandedHistoryKeys] = useState<Set<string>>(new Set());
   const expandedHistoryRef = useRef<HTMLDivElement | null>(null);
   const [deletingHistoryEntries, setDeletingHistoryEntries] = useState<Set<string>>(new Set());
   // Tracks entries where rerun is in-flight (spinner) or queued (queued icon)
@@ -298,16 +299,25 @@ export function RunnerDetail() {
   useEffect(() => {
     setRerunningEntries(new Map());
     setRerunStatusError(null);
+    setExpandedHistoryKeys(new Set());
   }, [id]);
 
   useEffect(() => {
-    if (expandedHistoryIndices.size > 0 && expandedHistoryRef.current) {
-      setTimeout(
-        () => expandedHistoryRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" }),
-        50,
-      );
-    }
-  }, [expandedHistoryIndices]);
+    if (expandedHistoryKeys.size === 0 || !expandedHistoryRef.current) return;
+    const timer = window.setTimeout(
+      () => expandedHistoryRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" }),
+      50,
+    );
+    return () => window.clearTimeout(timer);
+  }, [expandedHistoryKeys]);
+
+  useEffect(() => {
+    const current = new Set(history.map((entry) => historyIdentity(id ?? "", entry)));
+    setExpandedHistoryKeys((previous) => {
+      const next = new Set([...previous].filter((key) => current.has(key)));
+      return next.size === previous.size ? previous : next;
+    });
+  }, [history, id]);
 
   const [logsHeight, setLogsHeight] = useState(140);
   const [logsCollapsed, setLogsCollapsed] = useState(false);
@@ -364,7 +374,7 @@ export function RunnerDetail() {
     }
   }, [logs, followLogs]);
 
-  const runnerMetrics = metrics?.runners.find((m) => m.runner_id === id);
+  const runnerMetrics = metricsError ? undefined : metrics?.runners.find((m) => m.runner_id === id);
 
   if (loading) {
     return (
@@ -421,7 +431,6 @@ export function RunnerDetail() {
     }
   }
 
-  const cpuPercent = runnerMetrics?.cpu_percent ?? 0;
 
   return (
     <div className="runner-detail-page">
@@ -567,6 +576,7 @@ export function RunnerDetail() {
                 </span>
                 <span style={{ color: "var(--text-secondary)" }}>failed</span>
               </div>
+              {!runnerMetrics && <span title={metricsError ?? undefined}>Metrics unavailable</span>}
               {runnerMetrics && (
                 <>
                   <span style={{ color: "var(--border)" }}>|</span>
@@ -574,9 +584,9 @@ export function RunnerDetail() {
                     <span style={{ color: "var(--text-secondary)" }}>CPU</span>
                     <span
                       className="font-mono"
-                      style={{ fontWeight: 600, color: cpuColor(cpuPercent) }}
+                      style={{ fontWeight: 600, color: cpuColor(runnerMetrics.cpu_percent) }}
                     >
-                      {cpuPercent.toFixed(1)}%
+                      {runnerMetrics.cpu_percent.toFixed(1)}%
                     </span>
                   </div>
                   <div className="flex items-center gap-4" style={{ fontSize: 13 }}>
@@ -931,7 +941,7 @@ export function RunnerDetail() {
                     api
                       .clearRunnerHistory(id!)
                       .then(() => {
-                        setExpandedHistoryIndices(new Set());
+                        setExpandedHistoryKeys(new Set());
                         return refreshHistory();
                       })
                       .finally(() => setClearingHistory(false));
@@ -969,19 +979,20 @@ export function RunnerDetail() {
                       new Date(entry.started_at).getTime()) /
                       1000,
                   );
-                  const isExpanded = expandedHistoryIndices.has(i);
+                  const key = historyIdentity(id ?? "", entry);
+                  const isExpanded = expandedHistoryKeys.has(key);
                   const hasSteps = entry.steps && entry.steps.length > 0;
                   const isDeleting =
                     deleting || clearingHistory || deletingHistoryEntries.has(entry.started_at);
                   return (
-                    <div key={i} ref={isExpanded ? expandedHistoryRef : undefined}>
+                    <div key={key} ref={isExpanded ? expandedHistoryRef : undefined}>
                       <div
                         onClick={() => {
                           if (hasSteps) {
-                            setExpandedHistoryIndices((prev) => {
+                            setExpandedHistoryKeys((prev) => {
                               const next = new Set(prev);
-                              if (isExpanded) next.delete(i);
-                              else next.add(i);
+                              if (isExpanded) next.delete(key);
+                              else next.add(key);
                               return next;
                             });
                           }

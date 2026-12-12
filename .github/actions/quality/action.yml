@@ -29,6 +29,13 @@ runs:
       working-directory: apps/desktop
       shell: bash
       run: npm audit --audit-level=high
+    - name: Rust dependency advisory audit
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        cargo install cargo-audit --version 0.23.0 --locked
+        cargo audit --file Cargo.lock
+        cargo audit --file apps/desktop/src-tauri/Cargo.lock
     - name: Repository checks
       if: runner.os == 'Linux'
       shell: bash
