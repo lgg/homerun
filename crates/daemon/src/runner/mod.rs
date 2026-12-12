@@ -956,7 +956,7 @@ impl RunnerManager {
                         tokio::spawn(async move {
                             loop {
                                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                                if !sw.poll(&rid_poll).await {
+                                if !sw.poll_for_job(&rid_poll, started_at).await {
                                     break;
                                 }
                             }
@@ -2452,7 +2452,7 @@ impl RunnerManager {
                                     loop {
                                         tokio::time::sleep(std::time::Duration::from_millis(500))
                                             .await;
-                                        if !sw.poll(&rid_poll).await {
+                                        if !sw.poll_for_job(&rid_poll, started_at).await {
                                             break;
                                         }
                                     }

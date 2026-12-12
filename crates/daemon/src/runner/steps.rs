@@ -115,7 +115,7 @@ struct RunnerStepState {
     job_name: String,
     job_started_at: Option<DateTime<Utc>>,
     steps: Vec<StepInfo>,
-    file_offset: u64,
+    file_offset: super::log_tail::TailCursor,
     log_path: Option<PathBuf>,
     work_dir: PathBuf,
 }
@@ -159,7 +159,7 @@ impl WorkerLogWatcher {
             job_name: job_name.to_string(),
             job_started_at,
             steps: Vec::new(),
-            file_offset: 0,
+            file_offset: super::log_tail::TailCursor::default(),
             log_path: None,
             work_dir: work_dir.to_path_buf(),
         };
@@ -178,14 +178,28 @@ impl WorkerLogWatcher {
     ///
     /// Returns `false` if the runner is not being watched (signal to stop polling).
     pub async fn poll(&self, runner_id: &str) -> bool {
+        self.poll_inner(runner_id, None).await
+    }
+
+    pub(super) async fn poll_for_job(&self, runner_id: &str, started_at: DateTime<Utc>) -> bool {
+        self.poll_inner(runner_id, Some(started_at)).await
+    }
+
+    async fn poll_inner(&self, runner_id: &str, expected: Option<DateTime<Utc>>) -> bool {
         let mut map = self.step_state.write().await;
         let Some(state) = map.get_mut(runner_id) else {
             return false;
         };
 
+        if expected.is_some() && state.job_started_at != expected {
+            return false;
+        }
         // If we don't have a log path yet, try to find one
         if state.log_path.is_none() {
-            state.log_path = find_latest_worker_log(&state.work_dir);
+            state.log_path = match state.job_started_at {
+                Some(start) => find_worker_log_for_job(&state.work_dir, start),
+                None => find_latest_worker_log(&state.work_dir),
+            };
             if state.log_path.is_none() {
                 return true; // Keep polling, log not created yet
             }
@@ -198,16 +212,23 @@ impl WorkerLogWatcher {
             };
 
             let file_len = metadata.len();
-            if file_len < state.file_offset {
-                state.file_offset = 0;
+            if file_len < state.file_offset.offset {
+                if state.job_started_at.is_some() {
+                    state.steps.clear();
+                    return false;
+                }
+                state.file_offset.reset(0, false);
                 state.steps.clear();
             }
-            if file_len == state.file_offset {
+            if file_len == state.file_offset.offset {
+                if state.job_started_at.is_some() {
+                    return true;
+                }
                 // No new bytes — check if a newer log file appeared
                 if let Some(newer) = find_latest_worker_log(&state.work_dir) {
                     if newer != *log_path {
                         state.log_path = Some(newer);
-                        state.file_offset = 0;
+                        state.file_offset.reset(0, false);
                         state.steps.clear();
                         // Fall through to read the new file immediately
                     } else {
@@ -227,6 +248,12 @@ impl WorkerLogWatcher {
 
         for line in new_text.lines() {
             if let Some(event) = parse_step_event(line) {
+                let timestamp = match &event {
+                    StepEvent::Discovered { timestamp, .. } | StepEvent::Started { timestamp } | StepEvent::Completed { timestamp, .. } => timestamp,
+                };
+                if state.job_started_at.is_some_and(|start| *timestamp < start - chrono::Duration::seconds(30)) {
+                    continue;
+                }
                 apply_step_event(&mut state.steps, event);
             }
         }
@@ -299,6 +326,23 @@ fn apply_step_event(steps: &mut Vec<StepInfo>, event: StepEvent) {
     }
 }
 
+/// Associate a worker with a job only when the timestamp identifies a unique candidate.
+fn find_worker_log_for_job(work_dir: &Path, start: DateTime<Utc>) -> Option<PathBuf> {
+    let mut candidates = std::fs::read_dir(work_dir.join("_diag")).ok()?
+        .flatten()
+        .filter_map(|entry| {
+            if !entry.file_type().ok()?.is_file() {
+                return None;
+            }
+            let name = entry.file_name();
+            let stamp = name.to_str()?.strip_prefix("Worker_")?.strip_suffix("-utc.log")?;
+            let time = NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S").ok()?.and_utc();
+            ((time - start).num_seconds().abs() <= 30).then(|| entry.path())
+        });
+    let candidate = candidates.next()?;
+    if candidates.next().is_some() { None } else { Some(candidate) }
+}
+
 /// Find the newest `Worker_*.log` file in `{work_dir}/_diag/`.
 fn find_latest_worker_log(work_dir: &Path) -> Option<PathBuf> {
     let diag_dir = work_dir.join("_diag");
@@ -347,6 +391,27 @@ mod tests {
         watcher.start_watching_for_job("runner", "same", dir.path(), Some(second)).await;
         assert!(watcher.get_steps_for_job("runner", first).await.is_none());
         assert!(watcher.get_steps_for_job("runner", second).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn job_poll_rejects_old_tasks_and_ambiguous_worker_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let diag = dir.path().join("_diag");
+        std::fs::create_dir(&diag).unwrap();
+        let start = Utc.with_ymd_and_hms(2026, 3, 23, 8, 0, 0).unwrap();
+        std::fs::write(diag.join("Worker_20260323-070000-utc.log"), "").unwrap();
+        let current = diag.join("Worker_20260323-080000-utc.log");
+        std::fs::write(&current, "[2026-03-23 08:00:01Z INFO StepsRunner] Processing step: DisplayName='Current'\n").unwrap();
+        let ambiguous = diag.join("Worker_20260323-080001-utc.log");
+        std::fs::write(&ambiguous, "").unwrap();
+        let watcher = WorkerLogWatcher::new();
+        watcher.start_watching_for_job("r", "job", dir.path(), Some(start)).await;
+        assert!(!watcher.poll_for_job("r", start - chrono::Duration::minutes(1)).await);
+        assert!(watcher.poll_for_job("r", start).await);
+        assert!(watcher.get_steps("r").await.unwrap().steps.is_empty());
+        std::fs::remove_file(ambiguous).unwrap();
+        assert!(watcher.poll_for_job("r", start).await);
+        assert_eq!(watcher.get_steps("r").await.unwrap().steps[0].name, "Current");
     }
 
     #[test]
