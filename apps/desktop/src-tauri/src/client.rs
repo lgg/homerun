@@ -1,3 +1,5 @@
+#[path = "../../../../crates/ipc_probe.rs"]
+mod ipc_probe;
 #[cfg(windows)]
 #[path = "../../../../crates/ipc_identity.rs"]
 mod ipc_identity;
@@ -458,6 +460,14 @@ impl DaemonClient {
         }
     }
 
+    /// A stalled health response does not imply the endpoint is absent.
+    pub async fn may_start_daemon(&self) -> bool {
+        #[cfg(unix)]
+        { ipc_probe::may_start(&self.socket_path).await }
+        #[cfg(windows)]
+        { ipc_probe::may_start(&self.pipe_name).await }
+    }
+
     /// Check if the daemon socket/pipe exists.
     pub fn socket_exists(&self) -> bool {
         #[cfg(unix)]
@@ -468,7 +478,7 @@ impl DaemonClient {
         {
             match tokio::net::windows::named_pipe::ClientOptions::new().open(&self.pipe_name) {
                 Ok(_) => true,
-                Err(error) => !matches!(error.raw_os_error(), Some(2 | 3)),
+                Err(error) => !ipc_probe::windows_pipe_absent(&error),
             }
         }
     }

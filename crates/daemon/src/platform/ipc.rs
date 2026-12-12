@@ -13,9 +13,10 @@ pub fn pipe_name() -> std::io::Result<String> {
 /// Check whether a daemon is already reachable on the platform IPC endpoint.
 #[cfg(windows)]
 pub async fn is_daemon_reachable(pipe_name: &str) -> bool {
-    tokio::net::windows::named_pipe::ClientOptions::new()
-        .open(pipe_name)
-        .is_ok()
+    match tokio::net::windows::named_pipe::ClientOptions::new().open(pipe_name) {
+        Ok(_) => true,
+        Err(error) => !matches!(error.raw_os_error(), Some(2 | 3)),
+    }
 }
 
 #[cfg(unix)]

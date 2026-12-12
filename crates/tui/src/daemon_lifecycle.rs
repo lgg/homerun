@@ -4,7 +4,9 @@ use std::time::Duration;
 use std::os::unix::process::CommandExt;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
+#[cfg(test)]
+use std::process::Child;
 
 use anyhow::{bail, Context, Result};
 
@@ -41,7 +43,7 @@ fn configure_spawned_daemon(command: &mut Command) {
 #[cfg(windows)]
 fn configure_spawned_daemon(_command: &mut Command) {}
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 fn terminate_daemon_process_tree(child: &mut Child) -> Result<()> {
     let pid = child.id() as i32;
     // The daemon was spawned in its own process group, so a negative PID targets
@@ -62,7 +64,7 @@ fn terminate_daemon_process_tree(child: &mut Child) -> Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 fn terminate_daemon_process_tree(child: &mut Child) -> Result<()> {
     let pid = child.id().to_string();
     let status = Command::new("taskkill")
@@ -83,6 +85,7 @@ fn terminate_daemon_process_tree(child: &mut Child) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn terminate_spawned_daemon(child: &mut Child) -> Result<()> {
     if child
         .try_wait()
@@ -127,20 +130,13 @@ async fn is_daemon_running() -> bool {
 }
 
 pub async fn start_daemon() -> Result<()> {
-    #[cfg(unix)]
-    let socket = default_socket_path()?;
-
-    #[cfg(unix)]
-    {
-        if is_daemon_running(&socket).await {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let client = DaemonClient::default_socket()?;
+    if !matches!(tokio::time::timeout_at(deadline, client.may_start_daemon()).await, Ok(true)) {
+        if matches!(tokio::time::timeout_at(deadline, client.health()).await, Ok(Ok(_))) {
             bail!("Daemon is already running");
         }
-    }
-    #[cfg(windows)]
-    {
-        if is_daemon_running().await {
-            bail!("Daemon is already running");
-        }
+        bail!("Daemon IPC is present or inaccessible; startup not attempted, refresh health");
     }
 
     let binary = which::which("homerund")
@@ -154,12 +150,6 @@ pub async fn start_daemon() -> Result<()> {
         .spawn()
         .context("Failed to spawn homerund")?;
 
-    #[cfg(unix)]
-    let client = DaemonClient::new(socket);
-    #[cfg(windows)]
-    let client = DaemonClient::default_socket()?;
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         if matches!(tokio::time::timeout_at(deadline, client.health()).await, Ok(Ok(_))) {
             // The daemon now owns its own lifetime. Dropping the Child handle is
@@ -177,14 +167,11 @@ pub async fn start_daemon() -> Result<()> {
         }
 
         if tokio::time::Instant::now() >= deadline {
-            if let Err(cleanup_error) = terminate_spawned_daemon(&mut child) {
-                bail!(
-                    "Daemon failed to start within 5 seconds and cleanup failed: {cleanup_error:#}"
-                );
-            }
-            bail!("Daemon failed to start within 5 seconds — check logs at ~/.homerun/logs/");
+            // Startup may still be restoring independently supervised runners.
+            // A timeout is not permission to kill that daemon or its children.
+            bail!("Daemon startup not confirmed within 5 seconds; refresh health before retrying — check logs at ~/.homerun/logs/");
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + Duration::from_millis(200))).await;
     }
 }
 

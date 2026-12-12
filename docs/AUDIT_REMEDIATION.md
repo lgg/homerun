@@ -1,6 +1,6 @@
 # Audit remediation tracker — #50–#56
 
-Status: **in progress; do not merge or publish yet**. 27 implemented/unverified, 25 partial, 0 open; 0 verified complete.
+Status: **in progress; do not merge or publish yet**. 29 implemented/unverified, 23 partial, 0 open; 0 verified complete.
 
 Base: `8289bd9294b67b77b6df95ac1b7cb36ae977b275`.
 Working branch: `audit/fix-50-56`.
@@ -37,12 +37,12 @@ All 52 original acceptance items remain open in their Issues. This tracker recor
 
 ## [Issue #53](https://github.com/lgg/homerun/issues/53)
 
-- [ ] **53.1 — High — desktop can unlink a live daemon socket** — Partial. Desktop and TUI no longer unlink live sockets; conservative endpoint detection, lifecycle lock and bounded waits. Need delayed-health, concurrent commands and Windows busy/denied tests.
+- [ ] **53.1 — High — desktop can unlink a live daemon socket** — Implemented, unverified. Shared conservative endpoint admission refuses spawn on busy/denied/live endpoints, even when health stalls. Daemon refuses non-socket paths and changed socket identities; only owner cleans stale endpoint. Added delayed-health/socket ownership/Windows error regressions. Desktop serializes lifecycle commands; cross-process startup still relies on daemon instance lock. Native execution remains.
 - [ ] **53.2 — High — failed initial settings read can overwrite existing preferences** — Implemented, unverified. Failed initial GET blocks edits; retry and field-scoped PATCH prevent unrelated preference overwrite. Frontend and API regression tests added; run tests.
 - [ ] **53.3 — Medium — failed logout displays unauthenticated state without confirmation** — Implemented, unverified. Logout errors preserve confirmed state and reconcile; polling fenced during mutations. Added regressions for failed reconciliation, confirmed-still-authenticated, overlapping mutations and delayed refresh supersession.
 - [ ] **53.4 — Medium — native window transitions can hide the only visible window and report success** — Implemented, unverified. Activate and verify target window before hiding source; recreate missing main window and propagate hide errors. Injected transition failure regression added.
 - [ ] **53.5 — Medium — tray panel placement ignores actual monitor work area** — Partial. Monitor under tray point, physical work-area origin and monitor scale used for clamped placement; negative-coordinate tests added. Native mixed-DPI and side-taskbar verification remains.
-- [ ] **53.6 — Medium — IPC request and startup deadlines do not cover the whole operation** — Partial. Bounded request/header deadlines, absolute startup budget and strict shutdown parsing. Desktop and TUI request deadlines now cover bounded response collection; isolated Unix socket fixtures cover stalled headers/body and mutation unknown outcome without automatic replay. Remaining startup and native pipe validation.
+- [ ] **53.6 — Medium — IPC request and startup deadlines do not cover the whole operation** — Implemented, unverified. Bounded request/header deadlines, absolute startup budget and strict shutdown parsing. Desktop and TUI request deadlines now cover bounded response collection; isolated Unix socket fixtures cover stalled headers/body and mutation unknown outcome without automatic replay. Both clients now use one startup budget for admission and health and never kill an unconfirmed daemon whose runner restoration may be in progress. Native pipe validation remains.
 
 ## [Issue #54](https://github.com/lgg/homerun/issues/54)
 

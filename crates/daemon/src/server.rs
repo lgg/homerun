@@ -278,6 +278,43 @@ pub fn acquire_instance_lock(config: &Config) -> Result<DaemonInstanceLock> {
     Ok(DaemonInstanceLock { _file: daemon_lock })
 }
 
+#[cfg(unix)]
+fn socket_identity(path: &std::path::Path) -> Result<Option<(u64, u64)>> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            anyhow::ensure!(meta.file_type().is_socket(), "IPC path is not a Unix socket: {}", path.display());
+            Ok(Some((meta.dev(), meta.ino())))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(unix)]
+fn remove_owned_socket(path: &std::path::Path, expected: (u64, u64)) -> Result<()> {
+    match socket_identity(path)? {
+        None => Ok(()),
+        Some(current) if current == expected => Ok(std::fs::remove_file(path)?),
+        Some(_) => anyhow::bail!("IPC socket identity changed; refusing removal"),
+    }
+}
+
+#[cfg(unix)]
+async fn prepare_unix_socket(path: &std::path::Path) -> Result<()> {
+    if let Some(identity) = socket_identity(path)? {
+        match tokio::net::UnixStream::connect(path).await {
+            Ok(_) => anyhow::bail!("Daemon IPC endpoint is already active"),
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                remove_owned_socket(path, identity)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
+    Ok(())
+}
+
 pub async fn serve(
     config: Config,
     daemon_logs: DaemonLogState,
@@ -289,26 +326,7 @@ pub async fn serve(
     let socket_path = config.socket_path();
 
     #[cfg(unix)]
-    {
-        if socket_path.try_exists()? {
-            match tokio::net::UnixStream::connect(&socket_path).await {
-                Ok(_) => {
-                    anyhow::bail!(
-                        "Daemon already running (socket {} is active). Stop the existing daemon first.",
-                        socket_path.display()
-                    );
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
-                    tracing::info!("Removing stale socket file: {}", socket_path.display());
-                    std::fs::remove_file(&socket_path)?;
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        if let Some(parent) = socket_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
+    prepare_unix_socket(&socket_path).await?;
 
     #[cfg(windows)]
     let pipe_name = config.pipe_name()?;
@@ -324,18 +342,19 @@ pub async fn serve(
     }
 
     #[cfg(unix)]
-    let listener = {
+    let (listener, owned_socket) = {
         use std::os::unix::fs::PermissionsExt;
         let listener = UnixListener::bind(&socket_path)?;
+        let identity = socket_identity(&socket_path)?.context("Bound IPC socket disappeared")?;
         if let Err(error) =
             std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
         {
-            if let Err(cleanup) = std::fs::remove_file(&socket_path) {
+            if let Err(cleanup) = remove_owned_socket(&socket_path, identity) {
                 tracing::warn!(%cleanup, "Cannot remove unsecured IPC socket");
             }
             return Err(error.into());
         }
-        listener
+        (listener, identity)
     };
     #[cfg(windows)]
     let listener = crate::platform::ipc::named_pipe::NamedPipeListener::bind(&pipe_name)?;
@@ -474,10 +493,8 @@ pub async fn serve(
 
         server.with_graceful_shutdown(shutdown_signal).await?;
 
-        match tokio::fs::remove_file(&socket_path).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => tracing::warn!(%error, "Cannot remove daemon socket"),
+        if let Err(error) = remove_owned_socket(&socket_path, owned_socket) {
+            tracing::warn!(%error, "Cannot remove daemon socket");
         }
     }
 
@@ -523,6 +540,29 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stale_socket_cleanup_refuses_live_files_and_replaced_addresses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        std::fs::write(&path, "preserve").unwrap();
+        assert!(prepare_unix_socket(&path).await.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "preserve");
+        std::fs::remove_file(&path).unwrap();
+        let listener = UnixListener::bind(&path).unwrap();
+        let owned = socket_identity(&path).unwrap().unwrap();
+        assert!(prepare_unix_socket(&path).await.is_err());
+        assert_eq!(socket_identity(&path).unwrap(), Some(owned));
+        drop(listener);
+        prepare_unix_socket(&path).await.unwrap();
+        assert!(!path.exists());
+        let replacement = UnixListener::bind(&path).unwrap();
+        let actual = socket_identity(&path).unwrap().unwrap();
+        assert!(remove_owned_socket(&path, (actual.0, actual.1.wrapping_add(1))).is_err());
+        assert_eq!(socket_identity(&path).unwrap(), Some(actual));
+        drop(replacement);
+    }
 
     #[tokio::test]
     async fn closed_admission_rejects_mutations_without_invoking_handler() {

@@ -39,12 +39,12 @@ pub(crate) async fn do_start_daemon(
     use std::time::Duration;
     use tauri_plugin_shell::ShellExt;
 
-    if client.socket_exists() {
-        let check = tokio::time::timeout(std::time::Duration::from_secs(2), client.health()).await;
-        if matches!(check, Ok(Ok(_))) {
-            return Err("Daemon is already running".to_string());
-        }
-        // Only the daemon holding the instance lock may remove stale IPC.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    if !matches!(tokio::time::timeout_at(deadline, client.may_start_daemon()).await, Ok(true)) {
+        return match tokio::time::timeout_at(deadline, client.health()).await {
+            Ok(Ok(_)) => Err("Daemon is already running".into()),
+            _ => Err("Daemon IPC is present or inaccessible; startup not attempted, refresh health".into()),
+        };
     }
 
     let sidecar = app_handle
@@ -56,7 +56,6 @@ pub(crate) async fn do_start_daemon(
         .spawn()
         .map_err(|e| format!("Failed to spawn daemon: {e}"))?;
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         if matches!(
             tokio::time::timeout_at(deadline, client.health()).await,
@@ -66,7 +65,7 @@ pub(crate) async fn do_start_daemon(
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(
-                "Daemon failed to start within 5 seconds — check logs at ~/.homerun/logs/"
+                "Daemon startup not confirmed within 5 seconds; refresh health before retrying — check logs at ~/.homerun/logs/"
                     .to_string(),
             );
         }

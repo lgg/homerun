@@ -1,3 +1,5 @@
+#[path = "../../ipc_probe.rs"]
+mod ipc_probe;
 #[cfg(windows)]
 #[path = "../../ipc_identity.rs"]
 mod ipc_identity;
@@ -418,6 +420,14 @@ impl DaemonClient {
         }
     }
 
+    /// A stalled health response does not imply the endpoint is absent.
+    pub async fn may_start_daemon(&self) -> bool {
+        #[cfg(unix)]
+        { ipc_probe::may_start(&self.socket_path).await }
+        #[cfg(windows)]
+        { ipc_probe::may_start(&self.pipe_name).await }
+    }
+
     /// Check if the daemon socket/pipe exists.
     pub fn socket_exists(&self) -> bool {
         #[cfg(unix)]
@@ -428,7 +438,7 @@ impl DaemonClient {
         {
             match tokio::net::windows::named_pipe::ClientOptions::new().open(&self.pipe_name) {
                 Ok(_) => true,
-                Err(error) => !matches!(error.raw_os_error(), Some(2 | 3)),
+                Err(error) => !ipc_probe::windows_pipe_absent(&error),
             }
         }
     }
@@ -848,6 +858,22 @@ impl DaemonClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delayed_health_does_not_authorize_another_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let client = DaemonClient::new(path.clone());
+        assert!(!client.may_start_daemon().await);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(30), client.health()).await.is_err());
+        assert!(!client.may_start_daemon().await);
+        assert!(path.exists());
+        drop(listener);
+        assert!(client.may_start_daemon().await);
+        assert!(path.exists(), "client must not unlink stale socket");
+    }
 
     #[cfg(unix)]
     #[test]
