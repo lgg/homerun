@@ -257,16 +257,17 @@ fn native_process_birth(pid: u32) -> Result<Option<u64>> {
 }
 
 impl ProcessIdentity {
+    #[cfg(unix)]
     pub async fn is_current(self) -> Result<bool> {
-        #[cfg(unix)]
-        {
-            tokio::task::spawn_blocking(move || {
-                Ok(native_process_birth(self.pid)? == Some(self.birth))
-            })
-            .await
-            .context("Native process birth inspection failed")?
-        }
-        #[cfg(windows)]
+        tokio::task::spawn_blocking(move || {
+            Ok(native_process_birth(self.pid)? == Some(self.birth))
+        })
+        .await
+        .context("Native process birth inspection failed")?
+    }
+
+    #[cfg(windows)]
+    pub async fn is_current(self) -> Result<bool> {
         let start = tokio::task::spawn_blocking(move || {
             use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
             let pid = Pid::from_u32(self.pid);
@@ -285,7 +286,6 @@ impl ProcessIdentity {
         })
         .await
         .context("Process identity inspection failed")?;
-        #[cfg(windows)]
         match start {
             Some((started_at, zombie)) => Ok(!zombie && started_at == self.started_at),
             None if process_is_alive(self.pid).await? => {
