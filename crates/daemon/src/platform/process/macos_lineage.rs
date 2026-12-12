@@ -20,7 +20,9 @@ const MAX_RECORD_BYTES: u64 = 2 * 1024 * 1024;
 static JOURNAL_TRANSACTION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn journal_transaction() -> Result<std::sync::MutexGuard<'static, ()>> {
-    JOURNAL_TRANSACTION.lock().map_err(|_| anyhow::anyhow!("Darwin lineage transaction poisoned"))
+    JOURNAL_TRANSACTION
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Darwin lineage transaction poisoned"))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -41,12 +43,25 @@ fn boot_session() -> Result<String> {
     let mut bytes = [0_u8; 64];
     let mut length = bytes.len();
     let result = unsafe {
-        libc::sysctlbyname(c"kern.bootsessionuuid".as_ptr(), bytes.as_mut_ptr().cast(),
-            &mut length, std::ptr::null_mut(), 0)
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            bytes.as_mut_ptr().cast(),
+            &mut length,
+            std::ptr::null_mut(),
+            0,
+        )
     };
-    if result != 0 { return Err(std::io::Error::last_os_error()).context("Cannot identify Darwin boot session"); }
-    anyhow::ensure!(length > 1 && length <= bytes.len(), "Invalid Darwin boot session length");
-    let end = bytes[..length].iter().position(|byte| *byte == 0).unwrap_or(length);
+    if result != 0 {
+        return Err(std::io::Error::last_os_error()).context("Cannot identify Darwin boot session");
+    }
+    anyhow::ensure!(
+        length > 1 && length <= bytes.len(),
+        "Invalid Darwin boot session length"
+    );
+    let end = bytes[..length]
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(length);
     let id = uuid::Uuid::parse_str(std::str::from_utf8(&bytes[..end])?)?;
     Ok(id.to_string())
 }
@@ -54,8 +69,10 @@ fn boot_session() -> Result<String> {
 pub(super) fn has_record(directory: &Path) -> Result<bool> {
     match std::fs::symlink_metadata(directory.join(RECORD)) {
         Ok(meta) => {
-            anyhow::ensure!(meta.is_file() && !meta.file_type().is_symlink() && meta.len() <= MAX_RECORD_BYTES,
-                "Invalid Darwin lineage record");
+            anyhow::ensure!(
+                meta.is_file() && !meta.file_type().is_symlink() && meta.len() <= MAX_RECORD_BYTES,
+                "Invalid Darwin lineage record"
+            );
             Ok(true)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -64,24 +81,38 @@ pub(super) fn has_record(directory: &Path) -> Result<bool> {
 }
 
 pub(super) fn ensure_no_record(directory: &Path) -> Result<()> {
-    anyhow::ensure!(!has_record(directory)?, "Previous Darwin lineage ownership remains unresolved");
+    anyhow::ensure!(
+        !has_record(directory)?,
+        "Previous Darwin lineage ownership remains unresolved"
+    );
     Ok(())
 }
 
 fn read(directory: &Path, scope: &str) -> Result<Option<Record>> {
-    if !has_record(directory)? { return Ok(None); }
+    if !has_record(directory)? {
+        return Ok(None);
+    }
     let record: Record = serde_json::from_slice(&std::fs::read(directory.join(RECORD))?)?;
-    anyhow::ensure!(record.scope == scope && uuid::Uuid::parse_str(scope)?.to_string() == scope,
-        "Darwin lineage scope changed");
-    anyhow::ensure!(uuid::Uuid::parse_str(&record.boot)?.to_string() == record.boot
-        && record.known.len() <= MAX_SNAPSHOT_IDENTITIES && !record.known.contains(&0), "Invalid Darwin lineage identity record");
+    anyhow::ensure!(
+        record.scope == scope && uuid::Uuid::parse_str(scope)?.to_string() == scope,
+        "Darwin lineage scope changed"
+    );
+    anyhow::ensure!(
+        uuid::Uuid::parse_str(&record.boot)?.to_string() == record.boot
+            && record.known.len() <= MAX_SNAPSHOT_IDENTITIES
+            && !record.known.contains(&0),
+        "Invalid Darwin lineage identity record"
+    );
     Ok(Some(record))
 }
 
 fn save(directory: &Path, record: &Record) -> Result<()> {
     let path = directory.join(RECORD);
     let bytes = serde_json::to_vec(record)?;
-    anyhow::ensure!(bytes.len() as u64 <= MAX_RECORD_BYTES, "Darwin lineage record exceeds limit");
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_RECORD_BYTES,
+        "Darwin lineage record exceeds limit"
+    );
     crate::persistence::atomic_write(&path, &bytes, Some(0o600))?;
     crate::persistence::sync_parent(&path)?;
     Ok(())
@@ -102,13 +133,19 @@ pub(super) fn prepare(directory: &Path, scope: &str) -> Result<()> {
 pub(super) fn capture_root(directory: &Path, scope: &str, pid: u32) -> Result<()> {
     let _transaction = journal_transaction()?;
     let mut record = read(directory, scope)?.context("Missing pending Darwin lineage record")?;
-    anyhow::ensure!(record.boot == boot_session()? && record.known.is_empty() && !record.finished, "Darwin lineage admission changed");
+    anyhow::ensure!(
+        record.boot == boot_session()? && record.known.is_empty() && !record.finished,
+        "Darwin lineage admission changed"
+    );
     let root = Identity::read_owned_root(pid)?.context("Cannot identify owned Darwin root")?;
     record.known.insert(root.unique_id());
     save(directory, &record)
 }
 
-fn expand_known(known: &mut BTreeSet<u64>, pairs: impl IntoIterator<Item = (u64, u64)>) -> Result<()> {
+fn expand_known(
+    known: &mut BTreeSet<u64>,
+    pairs: impl IntoIterator<Item = (u64, u64)>,
+) -> Result<()> {
     let mut by_parent: HashMap<u64, Vec<u64>> = HashMap::new();
     for (child, parent) in pairs {
         if child != 0 && parent != 0 && child != parent {
@@ -120,7 +157,10 @@ fn expand_known(known: &mut BTreeSet<u64>, pairs: impl IntoIterator<Item = (u64,
         if let Some(children) = by_parent.remove(&parent) {
             for child in children {
                 if known.insert(child) {
-                    anyhow::ensure!(known.len() <= 2 * MAX_SNAPSHOT_IDENTITIES, "Darwin lineage snapshot exceeds limit");
+                    anyhow::ensure!(
+                        known.len() <= 2 * MAX_SNAPSHOT_IDENTITIES,
+                        "Darwin lineage snapshot exceeds limit"
+                    );
                     queue.push_back(child);
                 }
             }
@@ -146,14 +186,21 @@ impl Journal {
     fn open(directory: &Path, scope: &str) -> Result<Self> {
         let path = Self::path(directory, scope);
         match std::fs::symlink_metadata(&path) {
-            Ok(meta) => anyhow::ensure!(meta.is_dir() && !meta.file_type().is_symlink(), "Invalid Darwin lineage page directory"),
+            Ok(meta) => anyhow::ensure!(
+                meta.is_dir() && !meta.file_type().is_symlink(),
+                "Invalid Darwin lineage page directory"
+            ),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 std::fs::create_dir(&path)?;
                 crate::persistence::sync_parent(&path)?;
             }
             Err(error) => return Err(error.into()),
         }
-        Ok(Self { path, pages: BTreeMap::new(), dirty: BTreeSet::new() })
+        Ok(Self {
+            path,
+            pages: BTreeMap::new(),
+            dirty: BTreeSet::new(),
+        })
     }
 
     fn page(&mut self, number: u64) -> Result<&mut [u8; PAGE_BYTES]> {
@@ -164,10 +211,15 @@ impl Journal {
             Entry::Vacant(entry) => {
                 let bytes = match std::fs::symlink_metadata(&path) {
                     Ok(meta) => {
-                        anyhow::ensure!(meta.is_file() && !meta.file_type().is_symlink() && meta.len() == PAGE_BYTES as u64,
-                            "Invalid Darwin lineage membership page");
+                        anyhow::ensure!(
+                            meta.is_file()
+                                && !meta.file_type().is_symlink()
+                                && meta.len() == PAGE_BYTES as u64,
+                            "Invalid Darwin lineage membership page"
+                        );
                         let bytes = std::fs::read(path)?;
-                        <[u8; PAGE_BYTES]>::try_from(bytes).map_err(|_| anyhow::anyhow!("Darwin lineage page length changed"))?
+                        <[u8; PAGE_BYTES]>::try_from(bytes)
+                            .map_err(|_| anyhow::anyhow!("Darwin lineage page length changed"))?
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => [0; PAGE_BYTES],
                     Err(error) => return Err(error.into()),
@@ -210,22 +262,36 @@ impl Journal {
 
 pub(super) fn observe(directory: &Path, scope: &str) -> Result<Vec<Identity>> {
     let _transaction = journal_transaction()?;
-    let Some(record) = read(directory, scope)? else { return Ok(Vec::new()); };
+    let Some(record) = read(directory, scope)? else {
+        return Ok(Vec::new());
+    };
     // Process unique IDs are boot-local. Never signal using a previous
     // boot's IDs. A reboot terminates every process of that old lineage.
-    if record.finished || record.boot != boot_session()? { return Ok(Vec::new()); }
-    anyhow::ensure!(!record.known.is_empty(), "Darwin root identity was not committed");
+    if record.finished || record.boot != boot_session()? {
+        return Ok(Vec::new());
+    }
+    anyhow::ensure!(
+        !record.known.is_empty(),
+        "Darwin root identity was not committed"
+    );
     let mut system = System::new();
     system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
-    anyhow::ensure!(system.process(Pid::from_u32(std::process::id())).is_some(),
-        "Darwin process enumeration did not include the daemon");
+    anyhow::ensure!(
+        system.process(Pid::from_u32(std::process::id())).is_some(),
+        "Darwin process enumeration did not include the daemon"
+    );
     let mut snapshot = Vec::new();
     for (pid, process) in system.processes() {
         let pid = pid.as_u32();
-        if pid == 0 || pid == std::process::id() || process.status() == ProcessStatus::Zombie { continue; }
+        if pid == 0 || pid == std::process::id() || process.status() == ProcessStatus::Zombie {
+            continue;
+        }
         if let Some(identity) = Identity::read(pid)? {
             snapshot.push(identity);
-            anyhow::ensure!(snapshot.len() <= MAX_SNAPSHOT_IDENTITIES, "Darwin process snapshot exceeds limit");
+            anyhow::ensure!(
+                snapshot.len() <= MAX_SNAPSHOT_IDENTITIES,
+                "Darwin process snapshot exceeds limit"
+            );
         }
     }
     let mut journal = Journal::open(directory, scope)?;
@@ -237,18 +303,28 @@ pub(super) fn observe(directory: &Path, scope: &str) -> Result<Vec<Identity>> {
             }
         }
     }
-    expand_known(&mut known, snapshot.iter().map(|identity| (identity.unique_id(), identity.parent_unique_id())))?;
+    expand_known(
+        &mut known,
+        snapshot
+            .iter()
+            .map(|identity| (identity.unique_id(), identity.parent_unique_id())),
+    )?;
     for id in &known {
         if !record.known.contains(id) {
             journal.insert(*id)?;
         }
     }
     journal.flush()?;
-    Ok(snapshot.into_iter().filter(|identity| known.contains(&identity.unique_id())).collect())
+    Ok(snapshot
+        .into_iter()
+        .filter(|identity| known.contains(&identity.unique_id()))
+        .collect())
 }
 
 pub(super) fn member(directory: &Path, scope: &str, pid: u32) -> Result<bool> {
-    Ok(observe(directory, scope)?.into_iter().any(|identity| identity.pid() == pid))
+    Ok(observe(directory, scope)?
+        .into_iter()
+        .any(|identity| identity.pid() == pid))
 }
 
 pub(super) async fn cleanup(directory: &Path, scope: &str) -> Result<()> {
@@ -267,17 +343,27 @@ pub(super) async fn cleanup(directory: &Path, scope: &str) -> Result<()> {
                 }
             }
             Ok(!owned.is_empty())
-        }).await.context("Darwin lineage cleanup task failed")??;
+        })
+        .await
+        .context("Darwin lineage cleanup task failed")??;
         empty = if found { 0 } else { empty + 1 };
-        if empty == 2 { return Ok(()); }
-        anyhow::ensure!(tokio::time::Instant::now() < deadline, "Darwin lineage cleanup remains unconfirmed");
+        if empty == 2 {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "Darwin lineage cleanup remains unconfirmed"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
 pub(super) fn rollback_unstarted(directory: &Path, scope: &str) -> Result<()> {
     if let Some(record) = read(directory, scope)? {
-        anyhow::ensure!(record.known.is_empty(), "Darwin root identity already committed");
+        anyhow::ensure!(
+            record.known.is_empty(),
+            "Darwin root identity already committed"
+        );
         finish(directory, scope)?;
     }
     Ok(())
@@ -293,7 +379,10 @@ pub(super) fn finish(directory: &Path, scope: &str) -> Result<()> {
         let pages = Journal::path(directory, scope);
         match std::fs::symlink_metadata(&pages) {
             Ok(meta) => {
-                anyhow::ensure!(meta.is_dir() && !meta.file_type().is_symlink(), "Invalid Darwin lineage page directory");
+                anyhow::ensure!(
+                    meta.is_dir() && !meta.file_type().is_symlink(),
+                    "Invalid Darwin lineage page directory"
+                );
                 std::fs::remove_dir_all(&pages)?;
                 crate::persistence::sync_parent(&pages)?;
             }

@@ -70,7 +70,10 @@ pub mod unix_socket {
             loop {
                 match self.listener.accept().await {
                     Ok((stream, address)) => {
-                        match stream.peer_cred().and_then(|peer| verify_uid(self.uid, peer.uid())) {
+                        match stream
+                            .peer_cred()
+                            .and_then(|peer| verify_uid(self.uid, peer.uid()))
+                        {
                             Ok(()) => return (stream, address),
                             Err(error) => {
                                 // Do not expose HTTP handlers to an unverified peer.
@@ -104,7 +107,9 @@ pub mod unix_socket {
             let mut listener = SameUserUnixListener::new(UnixListener::bind(&path).unwrap());
             assert!(verify_uid(listener.uid, listener.uid).is_ok());
             assert_eq!(
-                verify_uid(listener.uid, listener.uid.wrapping_add(1)).unwrap_err().kind(),
+                verify_uid(listener.uid, listener.uid.wrapping_add(1))
+                    .unwrap_err()
+                    .kind(),
                 io::ErrorKind::PermissionDenied
             );
             let mut client = UnixStream::connect(&path).await.unwrap();
@@ -127,17 +132,28 @@ pub mod unix_socket {
 pub mod named_pipe {
     use std::io;
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
-    use windows_sys::Win32::Security::{SECURITY_ATTRIBUTES, PSECURITY_DESCRIPTOR};
-    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
     use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 
     fn create_pipe(name: &str, first: bool) -> io::Result<NamedPipeServer> {
         // The ACL grants access only to the current account SID. Every new
         // instance uses the same explicit protected DACL, not the token default.
         let sid = super::ipc_identity::current_user_sid()?;
-        let sddl: Vec<u16> = format!("D:P(A;;GA;;;{sid})").encode_utf16().chain([0]).collect();
+        let sddl: Vec<u16> = format!("D:P(A;;GA;;;{sid})")
+            .encode_utf16()
+            .chain([0])
+            .collect();
         let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut descriptor, std::ptr::null_mut()) } == 0 {
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
             return Err(io::Error::last_os_error());
         }
         let mut attributes = SECURITY_ATTRIBUTES {
@@ -149,9 +165,14 @@ pub mod named_pipe {
             ServerOptions::new()
                 .first_pipe_instance(first)
                 .reject_remote_clients(true)
-                .create_with_security_attributes_raw(name, (&mut attributes as *mut SECURITY_ATTRIBUTES).cast())
+                .create_with_security_attributes_raw(
+                    name,
+                    (&mut attributes as *mut SECURITY_ATTRIBUTES).cast(),
+                )
         };
-        unsafe { LocalFree(descriptor); }
+        unsafe {
+            LocalFree(descriptor);
+        }
         result
     }
 
@@ -249,8 +270,12 @@ mod tests {
     async fn same_account_reconnects_and_second_owner_is_rejected() {
         use axum::serve::Listener;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        
-        let name = format!(r"{}-test-{}", super::pipe_name().unwrap(), uuid::Uuid::new_v4());
+
+        let name = format!(
+            r"{}-test-{}",
+            super::pipe_name().unwrap(),
+            uuid::Uuid::new_v4()
+        );
         let mut listener = super::named_pipe::NamedPipeListener::bind(&name).unwrap();
         assert!(super::named_pipe::NamedPipeListener::bind(&name).is_err());
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -266,7 +291,9 @@ mod tests {
                 client.read_exact(&mut message).await.unwrap();
                 assert_eq!(&message, b"pong");
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[cfg(windows)]

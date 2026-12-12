@@ -183,7 +183,8 @@ where
         registry.remove(&id).await;
         let _ = tx.send(result);
     });
-    rx.await.map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    rx.await
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
 }
 
 pub async fn scan_local_handler(
@@ -552,16 +553,40 @@ mod tests {
     async fn aborted_shutdown_reopens_scan_admission_without_reusing_active_ids() {
         let state = ScanState::new();
         let token = tokio_util::sync::CancellationToken::new();
-        state.register("old".into(), "local", token.clone()).await.unwrap();
+        state
+            .register("old".into(), "local", token.clone())
+            .await
+            .unwrap();
         state.cancel_all().await;
         state.wait_for_commits().await;
         state.reopen_after_aborted_shutdown().await;
         assert!(token.is_cancelled());
         assert!(!state.begin_commit("old").await);
-        assert!(state.register("old".into(), "remote", tokio_util::sync::CancellationToken::new()).await.is_err());
-        assert!(state.register("other".into(), "local", tokio_util::sync::CancellationToken::new()).await.is_err());
+        assert!(state
+            .register(
+                "old".into(),
+                "remote",
+                tokio_util::sync::CancellationToken::new()
+            )
+            .await
+            .is_err());
+        assert!(state
+            .register(
+                "other".into(),
+                "local",
+                tokio_util::sync::CancellationToken::new()
+            )
+            .await
+            .is_err());
         state.remove("old").await;
-        state.register("new".into(), "local", tokio_util::sync::CancellationToken::new()).await.unwrap();
+        state
+            .register(
+                "new".into(),
+                "local",
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
         assert!(state.begin_commit("new").await);
     }
 
@@ -570,10 +595,14 @@ mod tests {
         let registry = ScanState::new();
         let other = registry.clone();
         let (entered, ready) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(legacy_scan(registry.clone(), "local", move |_, _| async move {
-            entered.send(()).unwrap();
-            std::future::pending::<anyhow::Result<ScanOutcome>>().await
-        }));
+        let task = tokio::spawn(legacy_scan(
+            registry.clone(),
+            "local",
+            move |_, _| async move {
+                entered.send(()).unwrap();
+                std::future::pending::<anyhow::Result<ScanOutcome>>().await
+            },
+        ));
         ready.await.unwrap();
         let rejected = other
             .register("stream".to_string(), "local", CancellationToken::new())

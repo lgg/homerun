@@ -144,7 +144,12 @@ impl Config {
 
     pub fn ensure_dirs(&self) -> Result<()> {
         self.ensure_private_base_dir()?;
-        for directory in [self.runners_dir(), self.cache_dir(), self.log_dir(), self.history_dir()] {
+        for directory in [
+            self.runners_dir(),
+            self.cache_dir(),
+            self.log_dir(),
+            self.history_dir(),
+        ] {
             ensure_state_directory(&directory)?;
         }
         Ok(())
@@ -156,7 +161,10 @@ fn ensure_state_directory(path: &Path) -> Result<()> {
     {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
         // Open the actual directory before checking/changing it. Never
         // change permissions of a substituted final-component symlink.
         let directory = std::fs::OpenOptions::new()
@@ -166,7 +174,8 @@ fn ensure_state_directory(path: &Path) -> Result<()> {
         let metadata = directory.metadata()?;
         anyhow::ensure!(
             metadata.is_dir() && metadata.uid() == unsafe { libc::geteuid() },
-            "State directory must be owned by the daemon account: {}", path.display()
+            "State directory must be owned by the daemon account: {}",
+            path.display()
         );
         anyhow::ensure!(
             metadata.mode() & 0o022 == 0,
@@ -196,12 +205,24 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         let config = Config::with_base_dir(path.clone());
         config.ensure_dirs().unwrap();
-        for directory in [path.clone(), config.runners_dir(), config.cache_dir(), config.log_dir(), config.history_dir()] {
-            assert_eq!(std::fs::metadata(directory).unwrap().permissions().mode() & 0o777, 0o700);
+        for directory in [
+            path.clone(),
+            config.runners_dir(),
+            config.cache_dir(),
+            config.log_dir(),
+            config.history_dir(),
+        ] {
+            assert_eq!(
+                std::fs::metadata(directory).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
         }
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o777)).unwrap();
         assert!(config.ensure_dirs().is_err());
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o777);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o777
+        );
         let link = parent.path().join("linked");
         symlink(&path, &link).unwrap();
         assert!(Config::with_base_dir(link).ensure_dirs().is_err());

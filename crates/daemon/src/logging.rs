@@ -167,11 +167,15 @@ fn partial_write_rollback_preserves_previous_records_and_next_append() {
     let error = append_record(&mut file, next, |f, b| {
         f.write_all(&b[..5])?;
         Err(std::io::Error::other("injected partial write"))
-    }).unwrap_err();
+    })
+    .unwrap_err();
     assert!(error.to_string().contains("injected partial write"));
     assert_eq!(fs::read(&path).unwrap(), first);
     append_record(&mut file, next, |f, b| f.write_all(b)).unwrap();
-    assert_eq!(fs::read(&path).unwrap(), [first.as_slice(), next.as_slice()].concat());
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        [first.as_slice(), next.as_slice()].concat()
+    );
 }
 
 /// Recover the final incomplete record, including after an interrupted write.
@@ -189,7 +193,9 @@ fn repair_log_tail(file: &mut std::fs::File) -> std::io::Result<u64> {
     }
     file.seek(SeekFrom::Start(0))?;
     let mut bytes = Vec::new();
-    (&mut *file).take(DAEMON_LOG_FILE_MAX_BYTES).read_to_end(&mut bytes)?;
+    (&mut *file)
+        .take(DAEMON_LOG_FILE_MAX_BYTES)
+        .read_to_end(&mut bytes)?;
     let end = bytes
         .iter()
         .rposition(|byte| *byte == b'\n')

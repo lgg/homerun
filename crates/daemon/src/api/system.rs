@@ -1,4 +1,8 @@
-use axum::{extract::{Path, State}, http::StatusCode, Json};
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    Json,
+};
 
 use crate::runner::docker;
 
@@ -37,13 +41,23 @@ pub async fn put_container_secret(
     Json(input): Json<ContainerSecretInput>,
 ) -> Result<StatusCode, (StatusCode, &'static str)> {
     if !crate::auth::keychain::valid_container_secret_name(&name)
-        || input.value.is_empty() || input.value.len() > 2048
+        || input.value.is_empty()
+        || input.value.len() > 2048
         || input.value.contains(['\0', '\r', '\n'])
     {
         return Err((StatusCode::BAD_REQUEST, "Invalid container secret"));
     }
-    state.runner_manager.container_secrets.put(&name, &input.value).await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Cannot store container secret"))?;
+    state
+        .runner_manager
+        .container_secrets
+        .put(&name, &input.value)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Cannot store container secret",
+            )
+        })?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -54,8 +68,17 @@ pub async fn delete_container_secret(
     if !crate::auth::keychain::valid_container_secret_name(&name) {
         return Err((StatusCode::BAD_REQUEST, "Invalid container secret name"));
     }
-    state.runner_manager.container_secrets.delete(&name).await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Cannot delete container secret"))?;
+    state
+        .runner_manager
+        .container_secrets
+        .delete(&name)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Cannot delete container secret",
+            )
+        })?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -71,17 +94,57 @@ mod tests {
         let state = AppState::new_test();
         let app = create_router(state.clone());
         let path = "/system/container-secrets/fixture";
-        let response = app.clone().oneshot(Request::builder()
-            .method("PUT").uri(path).header("content-type", "application/json")
-            .body(Body::from(r#"{"value":"synthetic-private-value"}"#)).unwrap()).await.unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"value":"synthetic-private-value"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        assert!(axum::body::to_bytes(response.into_body(), 1024).await.unwrap().is_empty());
-        assert_eq!(state.runner_manager.container_secrets.get("fixture").await.unwrap().as_deref(), Some("synthetic-private-value"));
-        let response = app.clone().oneshot(Request::builder().uri(path).body(Body::empty()).unwrap()).await.unwrap();
+        assert!(axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            state
+                .runner_manager
+                .container_secrets
+                .get("fixture")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("synthetic-private-value")
+        );
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
-        let response = app.oneshot(Request::builder().method("DELETE").uri(path).body(Body::empty()).unwrap()).await.unwrap();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        assert!(state.runner_manager.container_secrets.get("fixture").await.unwrap().is_none());
+        assert!(state
+            .runner_manager
+            .container_secrets
+            .get("fixture")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]

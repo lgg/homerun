@@ -29,10 +29,9 @@ describe("useEvents", () => {
     });
     const first = vi.fn();
     const second = vi.fn();
-    const { result, rerender, unmount } = renderHook(
-      ({ callback }) => useEvents(callback),
-      { initialProps: { callback: first } },
-    );
+    const { result, rerender, unmount } = renderHook(({ callback }) => useEvents(callback), {
+      initialProps: { callback: first },
+    });
     await act(async () => Promise.resolve());
     act(() => dispatch(event));
     expect(first).toHaveBeenCalledWith(event.payload);
@@ -48,11 +47,17 @@ describe("useEvents", () => {
 
   it("releases a subscription that resolves after unmount", async () => {
     let finish!: (unlisten: () => void) => void;
-    vi.mocked(listen).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    vi.mocked(listen).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
     const { unmount } = renderHook(() => useEvents());
     unmount();
     const unlisten = vi.fn();
-    await act(async () => { finish(unlisten); });
+    await act(async () => {
+      finish(unlisten);
+    });
     expect(unlisten).toHaveBeenCalledTimes(1);
   });
 });

@@ -70,7 +70,10 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "homerun-ipc-peer-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
         ));
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let connection = super::connect_verified(&path).await;
@@ -83,9 +86,15 @@ mod tests {
     #[test]
     fn busy_denied_and_unknown_pipe_errors_are_not_absence() {
         for code in [5, 231, 121, 233] {
-            assert!(!super::windows_pipe_absent(&std::io::Error::from_raw_os_error(code)));
+            assert!(!super::windows_pipe_absent(
+                &std::io::Error::from_raw_os_error(code)
+            ));
         }
-        assert!(super::windows_pipe_absent(&std::io::Error::from_raw_os_error(2)));
-        assert!(super::windows_pipe_absent(&std::io::Error::from_raw_os_error(3)));
+        assert!(super::windows_pipe_absent(
+            &std::io::Error::from_raw_os_error(2)
+        ));
+        assert!(super::windows_pipe_absent(
+            &std::io::Error::from_raw_os_error(3)
+        ));
     }
 }

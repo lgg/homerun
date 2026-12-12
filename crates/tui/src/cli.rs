@@ -550,7 +550,8 @@ mod tests {
     #[test]
     fn failed_scan_is_not_empty_success() {
         assert!(scan_completion(&[]).is_ok());
-        let error = scan_completion(&["Local scan failed".into(), "Remote scan failed".into()]).unwrap_err();
+        let error = scan_completion(&["Local scan failed".into(), "Remote scan failed".into()])
+            .unwrap_err();
         assert!(error.to_string().contains("Local scan failed"));
         assert!(error.to_string().contains("Remote scan failed"));
     }
@@ -561,7 +562,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let client = DaemonClient::new(dir.path().join("missing.sock"));
         assert!(cmd_scan(&client, None, false).await.is_err());
-        assert!(cmd_scan(&client, Some(dir.path().display().to_string()), false).await.is_err());
+        assert!(
+            cmd_scan(&client, Some(dir.path().display().to_string()), false)
+                .await
+                .is_err()
+        );
     }
 
     #[test]

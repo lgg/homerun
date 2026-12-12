@@ -40,7 +40,10 @@ impl Default for ServiceController {
 
 impl ServiceController {
     pub(crate) fn new(backend: Arc<dyn ServiceOperations>) -> Self {
-        Self { backend, lock: Arc::new(tokio::sync::Mutex::new(())) }
+        Self {
+            backend,
+            lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
     }
 
     async fn execute<T: Send + 'static>(
@@ -52,7 +55,8 @@ impl ServiceController {
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
             operation(backend.as_ref())
-        }).await?
+        })
+        .await?
     }
 
     pub(crate) async fn installed(&self) -> anyhow::Result<bool> {
@@ -61,12 +65,17 @@ impl ServiceController {
 
     async fn change(&self, install: bool) -> anyhow::Result<()> {
         self.execute(move |backend| {
-            if install { backend.install()?; } else { backend.uninstall()?; }
+            if install {
+                backend.install()?;
+            } else {
+                backend.uninstall()?;
+            }
             if backend.installed()? != install {
                 anyhow::bail!("Service operation did not achieve the requested state");
             }
             Ok(())
-        }).await
+        })
+        .await
     }
 
     #[cfg(test)]
@@ -107,14 +116,24 @@ struct FakeService {
 #[cfg(test)]
 impl ServiceOperations for FakeService {
     fn install(&self) -> anyhow::Result<()> {
-        if self.fail { anyhow::bail!("injected install failure"); }
-        if !self.ignore_change { self.installed.store(true, std::sync::atomic::Ordering::SeqCst); }
+        if self.fail {
+            anyhow::bail!("injected install failure");
+        }
+        if !self.ignore_change {
+            self.installed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         Ok(())
     }
 
     fn uninstall(&self) -> anyhow::Result<()> {
-        if self.fail { anyhow::bail!("injected uninstall failure"); }
-        if !self.ignore_change { self.installed.store(false, std::sync::atomic::Ordering::SeqCst); }
+        if self.fail {
+            anyhow::bail!("injected uninstall failure");
+        }
+        if !self.ignore_change {
+            self.installed
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
         Ok(())
     }
 
@@ -130,31 +149,81 @@ mod tests {
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
 
-    async fn request(app: &axum::Router, method: &str, path: &str) -> (StatusCode, serde_json::Value) {
-        let response = app.clone().oneshot(Request::builder().method(method).uri(path).body(Body::empty()).unwrap()).await.unwrap();
+    async fn request(
+        app: &axum::Router,
+        method: &str,
+        path: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap_or_else(|_| json!(String::from_utf8_lossy(&bytes))))
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| json!(String::from_utf8_lossy(&bytes))),
+        )
     }
 
     #[tokio::test]
     async fn install_and_uninstall_change_verified_state() {
         let app = create_router(AppState::new_test());
-        assert_eq!(request(&app, "GET", "/service/status").await, (StatusCode::OK, json!({"installed": false})));
-        assert_eq!(request(&app, "POST", "/service/install").await, (StatusCode::OK, json!({"status": "installed"})));
-        assert_eq!(request(&app, "GET", "/service/status").await, (StatusCode::OK, json!({"installed": true})));
-        assert_eq!(request(&app, "POST", "/service/uninstall").await, (StatusCode::OK, json!({"status": "uninstalled"})));
-        assert_eq!(request(&app, "GET", "/service/status").await, (StatusCode::OK, json!({"installed": false})));
+        assert_eq!(
+            request(&app, "GET", "/service/status").await,
+            (StatusCode::OK, json!({"installed": false}))
+        );
+        assert_eq!(
+            request(&app, "POST", "/service/install").await,
+            (StatusCode::OK, json!({"status": "installed"}))
+        );
+        assert_eq!(
+            request(&app, "GET", "/service/status").await,
+            (StatusCode::OK, json!({"installed": true}))
+        );
+        assert_eq!(
+            request(&app, "POST", "/service/uninstall").await,
+            (StatusCode::OK, json!({"status": "uninstalled"}))
+        );
+        assert_eq!(
+            request(&app, "GET", "/service/status").await,
+            (StatusCode::OK, json!({"installed": false}))
+        );
     }
 
     #[tokio::test]
     async fn failed_and_noop_install_never_report_success() {
-        for backend in [FakeService { fail: true, ..Default::default() }, FakeService { ignore_change: true, ..Default::default() }] {
+        for backend in [
+            FakeService {
+                fail: true,
+                ..Default::default()
+            },
+            FakeService {
+                ignore_change: true,
+                ..Default::default()
+            },
+        ] {
             let mut state = AppState::new_test();
             state.service = ServiceController::new(Arc::new(backend));
             let app = create_router(state);
-            assert_eq!(request(&app, "POST", "/service/install").await.0, StatusCode::INTERNAL_SERVER_ERROR);
-            assert_eq!(request(&app, "GET", "/service/status").await.1, json!({"installed": false}));
+            assert_eq!(
+                request(&app, "POST", "/service/install").await.0,
+                StatusCode::INTERNAL_SERVER_ERROR
+            );
+            assert_eq!(
+                request(&app, "GET", "/service/status").await.1,
+                json!({"installed": false})
+            );
         }
     }
 
@@ -167,7 +236,13 @@ mod tests {
             ignore_change: false,
         }));
         let app = create_router(state);
-        assert_eq!(request(&app, "POST", "/service/uninstall").await.0, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(request(&app, "GET", "/service/status").await.1, json!({"installed": true}));
+        assert_eq!(
+            request(&app, "POST", "/service/uninstall").await.0,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            request(&app, "GET", "/service/status").await.1,
+            json!({"installed": true})
+        );
     }
 }

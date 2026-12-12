@@ -25,8 +25,10 @@ export function useJobSteps(
     data: StepsResponse;
   } | null>(null);
   const stepsResponse =
-    isBusy && stepSnapshot !== null && stepSnapshot.runnerId === runnerId
-      && stepSnapshot.jobIdentity === jobIdentity
+    isBusy &&
+    stepSnapshot !== null &&
+    stepSnapshot.runnerId === runnerId &&
+    stepSnapshot.jobIdentity === jobIdentity
       ? stepSnapshot.data
       : null;
   const [loading, setLoading] = useState(false);
@@ -106,9 +108,11 @@ export function useJobSteps(
     const generation = ++logsGeneration.current;
     setLogError(null);
     if (expandedStep === null || !runnerId || !isBusy) return;
-    if (stepSnapshot && (
-      stepSnapshot.runnerId !== runnerId || stepSnapshot.jobIdentity !== jobIdentity
-    )) return;
+    if (
+      stepSnapshot &&
+      (stepSnapshot.runnerId !== runnerId || stepSnapshot.jobIdentity !== jobIdentity)
+    )
+      return;
 
     const isTerminal =
       expandedStepStatus !== null &&
@@ -158,7 +162,16 @@ export function useJobSteps(
       logsGeneration.current += 1;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [expandedStep, expandedStepCacheKey, expandedStepStatus, runnerId, isBusy, jobIdentity, stepSnapshot?.runnerId, stepSnapshot?.jobIdentity]);
+  }, [
+    expandedStep,
+    expandedStepCacheKey,
+    expandedStepStatus,
+    runnerId,
+    isBusy,
+    jobIdentity,
+    stepSnapshot?.runnerId,
+    stepSnapshot?.jobIdentity,
+  ]);
 
   const toggleStep = useCallback((stepNumber: number) => {
     setExpandedStep((previous) => (previous === stepNumber ? null : stepNumber));

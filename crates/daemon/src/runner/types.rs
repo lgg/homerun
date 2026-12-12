@@ -31,11 +31,23 @@ pub struct ContainerConfig {
 
 pub(crate) fn sensitive_environment_name(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
-    ["TOKEN", "PASSWORD", "SECRET", "API_KEY", "PRIVATE_KEY", "CREDENTIAL", "AUTHORIZATION"]
-        .iter().any(|needle| name.contains(needle))
+    [
+        "TOKEN",
+        "PASSWORD",
+        "SECRET",
+        "API_KEY",
+        "PRIVATE_KEY",
+        "CREDENTIAL",
+        "AUTHORIZATION",
+    ]
+    .iter()
+    .any(|needle| name.contains(needle))
 }
 
-fn serialize_public_config<S: serde::Serializer>(config: &RunnerConfig, serializer: S) -> Result<S::Ok, S::Error> {
+fn serialize_public_config<S: serde::Serializer>(
+    config: &RunnerConfig,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     let mut public = config.clone();
     if let Some(container) = &mut public.container {
         // Old configurations may already contain plaintext credentials. Do

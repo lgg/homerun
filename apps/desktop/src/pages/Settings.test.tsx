@@ -53,7 +53,10 @@ describe("Settings", () => {
     vi.clearAllMocks();
     mocks.invoke.mockResolvedValue(false);
     mocks.getPreferences.mockResolvedValue(preferences);
-    mocks.updatePreferences.mockImplementation(async (value: Partial<Preferences>) => ({ ...preferences, ...value }));
+    mocks.updatePreferences.mockImplementation(async (value: Partial<Preferences>) => ({
+      ...preferences,
+      ...value,
+    }));
   });
 
   it("serializes rapid preference changes without losing either update", async () => {
@@ -83,9 +86,7 @@ describe("Settings", () => {
     });
 
     await waitFor(() => expect(mocks.updatePreferences).toHaveBeenCalledTimes(2));
-    expect(mocks.updatePreferences).toHaveBeenLastCalledWith(
-      { notify_job_completions: false },
-    );
+    expect(mocks.updatePreferences).toHaveBeenLastCalledWith({ notify_job_completions: false });
   });
 
   it("persists the newest queued snapshot after the screen unmounts", async () => {
@@ -116,9 +117,7 @@ describe("Settings", () => {
     });
 
     await waitFor(() => expect(mocks.updatePreferences).toHaveBeenCalledTimes(2));
-    expect(mocks.updatePreferences).toHaveBeenLastCalledWith(
-      { notify_job_completions: false },
-    );
+    expect(mocks.updatePreferences).toHaveBeenLastCalledWith({ notify_job_completions: false });
   });
 
   it("persists runner list display preferences", async () => {

@@ -2,9 +2,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::api::{service as api_service, updates as api_updates};
-use anyhow::Result;
 #[cfg(unix)]
 use anyhow::Context;
+use anyhow::Result;
 use axum::{
     routing::{delete, get, patch, post},
     Json, Router,
@@ -203,7 +203,10 @@ pub fn create_router(state: AppState) -> Router {
             "/runners/{id}/history",
             get(api::history::get_runner_history).delete(api::history::clear_runner_history),
         )
-        .route("/runners/{id}/history/snapshot", get(api::history::get_history_snapshot))
+        .route(
+            "/runners/{id}/history/snapshot",
+            get(api::history::get_history_snapshot),
+        )
         .route(
             "/runners/{id}/history/entry",
             delete(api::history::delete_history_entry),
@@ -241,7 +244,11 @@ pub fn create_router(state: AppState) -> Router {
         .route("/service/status", get(api_service::service_status))
         .route("/updates/check", get(api_updates::check_updates))
         .route("/system/docker-status", get(api::system::docker_status))
-        .route("/system/container-secrets/{name}", axum::routing::put(api::system::put_container_secret).delete(api::system::delete_container_secret))
+        .route(
+            "/system/container-secrets/{name}",
+            axum::routing::put(api::system::put_container_secret)
+                .delete(api::system::delete_container_secret),
+        )
         .route(
             "/preferences",
             get(api::preferences::get_preferences)
@@ -289,7 +296,11 @@ fn socket_identity(path: &std::path::Path) -> Result<Option<(u64, u64)>> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
-            anyhow::ensure!(meta.file_type().is_socket(), "IPC path is not a Unix socket: {}", path.display());
+            anyhow::ensure!(
+                meta.file_type().is_socket(),
+                "IPC path is not a Unix socket: {}",
+                path.display()
+            );
             Ok(Some((meta.dev(), meta.ino())))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -317,7 +328,9 @@ async fn prepare_unix_socket(path: &std::path::Path) -> Result<()> {
             Err(error) => return Err(error.into()),
         }
     }
-    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     Ok(())
 }
 
@@ -335,10 +348,16 @@ pub async fn package_smoke(directory: std::path::PathBuf) -> Result<()> {
     config.ensure_dirs()?;
     let _instance = acquire_instance_lock(&config)?;
     config.save(&config.config_path())?;
-    anyhow::ensure!(Config::load(&config.config_path())? == config, "Packaged configuration roundtrip failed");
+    anyhow::ensure!(
+        Config::load(&config.config_path())? == config,
+        "Packaged configuration roundtrip failed"
+    );
     let state = AppState::new(config.clone(), DaemonLogState::new(&config.log_dir()));
     state.runner_manager.load_from_disk().await?;
-    anyhow::ensure!(state.runner_manager.list().await.is_empty(), "Isolated smoke runner state is not empty");
+    anyhow::ensure!(
+        state.runner_manager.list().await.is_empty(),
+        "Isolated smoke runner state is not empty"
+    );
     let router = Router::new().route("/health", get(health));
     #[cfg(unix)]
     let (listener, socket) = {
@@ -348,36 +367,64 @@ pub async fn package_smoke(directory: std::path::PathBuf) -> Result<()> {
     };
     #[cfg(windows)]
     let (listener, pipe) = {
-        let name = format!("{}-package-smoke-{}", config.pipe_name()?, uuid::Uuid::new_v4());
-        (crate::platform::ipc::named_pipe::NamedPipeListener::bind(&name)?, name)
+        let name = format!(
+            "{}-package-smoke-{}",
+            config.pipe_name()?,
+            uuid::Uuid::new_v4()
+        );
+        (
+            crate::platform::ipc::named_pipe::NamedPipeListener::bind(&name)?,
+            name,
+        )
     };
     let stop = tokio_util::sync::CancellationToken::new();
     let stop_server = stop.clone();
     let task = tokio::spawn(async move {
-        axum::serve(listener, router).with_graceful_shutdown(stop_server.cancelled_owned()).await
+        axum::serve(listener, router)
+            .with_graceful_shutdown(stop_server.cancelled_owned())
+            .await
     });
     let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         #[cfg(unix)]
         let mut connection = tokio::net::UnixStream::connect(&socket).await?;
         #[cfg(windows)]
         let mut connection = tokio::net::windows::named_pipe::ClientOptions::new().open(&pipe)?;
-        connection.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await?;
+        connection
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await?;
         let mut bytes = Vec::new();
-        (&mut connection).take(16 * 1024).read_to_end(&mut bytes).await?;
+        (&mut connection)
+            .take(16 * 1024)
+            .read_to_end(&mut bytes)
+            .await?;
         let response = String::from_utf8(bytes)?;
-        let (header, body) = response.split_once("\r\n\r\n").ok_or_else(|| anyhow::anyhow!("Invalid IPC response"))?;
-        anyhow::ensure!(header.starts_with("HTTP/1.1 200 "), "Packaged health request failed");
+        let (header, body) = response
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| anyhow::anyhow!("Invalid IPC response"))?;
+        anyhow::ensure!(
+            header.starts_with("HTTP/1.1 200 "),
+            "Packaged health request failed"
+        );
         let body: serde_json::Value = serde_json::from_str(body)?;
-        anyhow::ensure!(body["status"] == "ok" && body["version"] == env!("CARGO_PKG_VERSION") && body["pid"] == std::process::id(), "Packaged health identity mismatch");
+        anyhow::ensure!(
+            body["status"] == "ok"
+                && body["version"] == env!("CARGO_PKG_VERSION")
+                && body["pid"] == std::process::id(),
+            "Packaged health identity mismatch"
+        );
         Ok::<_, anyhow::Error>(())
-    }).await;
+    })
+    .await;
     stop.cancel();
     let result = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
     #[cfg(unix)]
     std::fs::remove_file(socket)?;
     result.map_err(|_| anyhow::anyhow!("Packaged smoke server did not stop"))???;
     outcome.map_err(|_| anyhow::anyhow!("Packaged IPC health check timed out"))??;
-    println!("HomeRun package smoke passed: {}", env!("CARGO_PKG_VERSION"));
+    println!(
+        "HomeRun package smoke passed: {}",
+        env!("CARGO_PKG_VERSION")
+    );
     Ok(())
 }
 

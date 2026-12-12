@@ -462,7 +462,9 @@ pub async fn delete_group(
         let runner_id = id.clone();
         let token = token.clone();
         deletions.push(async move {
-            let result = manager.delete_with_group_reserved(&runner_id, token.as_deref()).await;
+            let result = manager
+                .delete_with_group_reserved(&runner_id, token.as_deref())
+                .await;
             (runner_id, result)
         });
     }

@@ -220,20 +220,25 @@ impl App {
             _ => None,
         };
         self.runners = runners;
-        self.selected_runner_index = self.selected_runner_index.min(self.runners.len().saturating_sub(1));
+        self.selected_runner_index = self
+            .selected_runner_index
+            .min(self.runners.len().saturating_sub(1));
         self.rebuild_display_items();
 
         let selected = self.display_items.iter().position(|item| match item {
-            DisplayItem::RunnerRow { runner_index, .. } => old_runner.as_ref().is_some_and(|old| {
-                self.runners[*runner_index].config.id == old.config.id
-            }),
+            DisplayItem::RunnerRow { runner_index, .. } => old_runner
+                .as_ref()
+                .is_some_and(|old| self.runners[*runner_index].config.id == old.config.id),
             DisplayItem::GroupRow { group_id, .. } => old_group.as_ref() == Some(group_id),
         });
         if let Some(index) = selected {
             self.selected_display_index = index;
         } else {
             // If the old row disappeared, prefer its surviving parent group.
-            if let Some(group) = old_runner.as_ref().and_then(|runner| runner.config.group_id.as_ref()) {
+            if let Some(group) = old_runner
+                .as_ref()
+                .and_then(|runner| runner.config.group_id.as_ref())
+            {
                 if let Some(index) = self.display_items.iter().position(|item| {
                     matches!(item, DisplayItem::GroupRow { group_id, .. } if group_id == group)
                 }) {
@@ -242,14 +247,19 @@ impl App {
             }
         }
 
-        let same_runner = old_runner.as_ref().zip(self.selected_runner())
+        let same_runner = old_runner
+            .as_ref()
+            .zip(self.selected_runner())
             .is_some_and(|(old, current)| old.config.id == current.config.id);
-        let same_job = old_runner.as_ref().zip(self.selected_runner())
-            .is_some_and(|(old, current)| {
-                old.state == current.state
-                    && old.current_job == current.current_job
-                    && old.job_started_at == current.job_started_at
-            });
+        let same_job =
+            old_runner
+                .as_ref()
+                .zip(self.selected_runner())
+                .is_some_and(|(old, current)| {
+                    old.state == current.state
+                        && old.current_job == current.current_job
+                        && old.job_started_at == current.job_started_at
+                });
         if !same_runner {
             self.clear_runner_details();
         } else if !same_job {
@@ -936,10 +946,16 @@ mod tests {
     #[test]
     fn refresh_preserves_selected_runner_identity_after_reordering() {
         let mut app = App::new();
-        app.replace_runners(vec![make_test_runner("first", "online"), make_test_runner("selected", "busy")]);
+        app.replace_runners(vec![
+            make_test_runner("first", "online"),
+            make_test_runner("selected", "busy"),
+        ]);
         app.select_next();
         assert_eq!(app.selected_runner().unwrap().config.id, "selected");
-        app.replace_runners(vec![make_test_runner("selected", "busy"), make_test_runner("first", "online")]);
+        app.replace_runners(vec![
+            make_test_runner("selected", "busy"),
+            make_test_runner("first", "online"),
+        ]);
         assert_eq!(app.selected_display_index, 0);
         assert_eq!(app.selected_runner().unwrap().config.id, "selected");
         app.replace_runners(vec![make_test_runner("first", "online")]);

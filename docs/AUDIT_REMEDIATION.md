@@ -88,25 +88,25 @@ All 52 original acceptance items remain open in their Issues. This tracker recor
 
 Two items remain partial after the current checkpoint. Do not equate implementation status with passing CI.
 
-| Item | Remaining work |
-| --- | --- |
-| 54.3 | Native acceptance for independent Windows Job guardian, cgroup and Darwin lineage; explicit containment limitation for unmarked detached descendants without delegated cgroup/VM, and older macOS without safe signalling. Legacy migration is implemented and requires operator confirmation. |
-| 56.11 | Obtain genuine independent workspace/Tauri/frontend coverage measurements and commit a reviewed non-regression baseline. No fabricated floor. |
+| Item  | Remaining work                                                                                                                                                                                                                                                                                 |
+| ----- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 54.3  | Native acceptance for independent Windows Job guardian, cgroup and Darwin lineage; explicit containment limitation for unmarked detached descendants without delegated cgroup/VM, and older macOS without safe signalling. Legacy migration is implemented and requires operator confirmation. |
+| 56.11 | Obtain genuine independent workspace/Tauri/frontend coverage measurements and commit a reviewed non-regression baseline. No fabricated floor.                                                                                                                                                  |
 
 ### Previously partial items now awaiting final verification only
 
-| Item(s) | Final validation |
-| --- | --- |
-| 51.1 | Native macOS launchd install/rollback/external uninstall, concurrent helper and daemon exit. |
-| 51.3, 56.1, 56.2 | Locked Cargo resolution/build/advisory scans; official archives on supported OS/architectures, malformed/oversize extraction and TLS path. |
-| 52.1 | Real Listener/Worker trace formats, GUID correlation and exact public job-step inventory/log mapping. |
-| 54.6 | Real Docker interruption/reconnect, rotation, clock regression and possible-gap reporting. |
-| 55.1, 55.3 | Native Windows same/different account ACL, verified server SID, reconnect, rotation and stress. |
-| 55.5 | Native disk failure, restart and shutdown/in-flight producer durability. No claim to reconstruct jobs completed while daemon absent. |
-| 56.4 | Verify exact pinned tool/image downloads, emulation, scoped release permissions and build contracts. |
-| 56.10 | Clean source build with documented prerequisites and locked dependencies. |
-| 56.13 | Packaged sidecar IPC and WebView readiness, clean MSI/NSIS installation and declared minimum OS checks. Smoke GUI exposes only its readiness command. |
-| 56.14 | Actual installed listener manifest, auto-update and consumer compatibility. |
+| Item(s)          | Final validation                                                                                                                                      |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 51.1             | Native macOS launchd install/rollback/external uninstall, concurrent helper and daemon exit.                                                          |
+| 51.3, 56.1, 56.2 | Locked Cargo resolution/build/advisory scans; official archives on supported OS/architectures, malformed/oversize extraction and TLS path.            |
+| 52.1             | Real Listener/Worker trace formats, GUID correlation and exact public job-step inventory/log mapping.                                                 |
+| 54.6             | Real Docker interruption/reconnect, rotation, clock regression and possible-gap reporting.                                                            |
+| 55.1, 55.3       | Native Windows same/different account ACL, verified server SID, reconnect, rotation and stress.                                                       |
+| 55.5             | Native disk failure, restart and shutdown/in-flight producer durability. No claim to reconstruct jobs completed while daemon absent.                  |
+| 56.4             | Verify exact pinned tool/image downloads, emulation, scoped release permissions and build contracts.                                                  |
+| 56.10            | Clean source build with documented prerequisites and locked dependencies.                                                                             |
+| 56.13            | Packaged sidecar IPC and WebView readiness, clean MSI/NSIS installation and declared minimum OS checks. Smoke GUI exposes only its readiness command. |
+| 56.14            | Actual installed listener manifest, auto-update and consumer compatibility.                                                                           |
 
 The earlier 35 implemented items also still require their listed verification. All original acceptance checkboxes remain open. No intermediate CI, tag, image publication, release or merge was triggered.
 

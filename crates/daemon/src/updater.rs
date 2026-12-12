@@ -144,7 +144,10 @@ mod tests {
             r#"{"libraries":{"Other/99.0.0":{"type":"package"},"Runner.Listener/2.321.0":{"type":"project"}}}"#,
         )
         .unwrap();
-        assert_eq!(installed_runner_version(dir.path()).unwrap().as_deref(), Some("2.321.0"));
+        assert_eq!(
+            installed_runner_version(dir.path()).unwrap().as_deref(),
+            Some("2.321.0")
+        );
         std::fs::write(
             &manifest,
             r#"{"libraries":{"Runner.Listener/2.322.0":{"type":"project"},"Runner.Listener/2.321.0":{"type":"project"}}}"#,

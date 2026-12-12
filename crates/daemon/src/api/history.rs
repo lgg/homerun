@@ -34,10 +34,16 @@ pub async fn get_history_snapshot(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<HistorySnapshot>, (StatusCode, String)> {
-    state.runner_manager.get(&id).await
+    state
+        .runner_manager
+        .get(&id)
+        .await
         .ok_or_else(|| (StatusCode::NOT_FOUND, format!("Runner '{id}' not found")))?;
     let (entries, persistence_pending) = state.runner_manager.history_snapshot(&id).await;
-    Ok(Json(HistorySnapshot { entries, persistence_pending }))
+    Ok(Json(HistorySnapshot {
+        entries,
+        persistence_pending,
+    }))
 }
 
 pub async fn clear_runner_history(
@@ -113,34 +119,60 @@ struct RerunReservation {
 
 impl RerunGate {
     fn reserve(&self, key: RunKey, attempt: u32) -> Result<RerunReservation, ApiError> {
-        let mut entries = self.entries.lock().map_err(|_| (
-            StatusCode::INTERNAL_SERVER_ERROR, "Rerun admission unavailable".into(),
-        ))?;
+        let mut entries = self.entries.lock().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Rerun admission unavailable".into(),
+            )
+        })?;
         // Bound memory; an uncertain/accepted submission blocks stale attempts
         // for the lifetime of the normal reconciliation window.
         let retention = std::time::Duration::from_secs(24 * 60 * 60);
-        entries.retain(|_, entry| entry.in_flight
-            || entry.last_submitted.is_some_and(|(_, at)| at.elapsed() < retention));
+        entries.retain(|_, entry| {
+            entry.in_flight
+                || entry
+                    .last_submitted
+                    .is_some_and(|(_, at)| at.elapsed() < retention)
+        });
         if !entries.contains_key(&key) && entries.len() >= 4096 {
-            return Err((StatusCode::SERVICE_UNAVAILABLE, "Rerun admission capacity reached".into()));
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Rerun admission capacity reached".into(),
+            ));
         }
         let entry = entries.entry(key.clone()).or_default();
-        if entry.in_flight || entry.last_submitted.is_some_and(|(previous, _)| attempt <= previous) {
-            return Err((StatusCode::CONFLICT, "Workflow attempt already submitted or being checked".into()));
+        if entry.in_flight
+            || entry
+                .last_submitted
+                .is_some_and(|(previous, _)| attempt <= previous)
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "Workflow attempt already submitted or being checked".into(),
+            ));
         }
         entry.in_flight = true;
-        Ok(RerunReservation { gate: self.clone(), key })
+        Ok(RerunReservation {
+            gate: self.clone(),
+            key,
+        })
     }
 }
 
 impl RerunReservation {
     fn mark_submitted(&self, attempt: u32) -> Result<(), ApiError> {
-        let mut entries = self.gate.entries.lock().map_err(|_| (
-            StatusCode::INTERNAL_SERVER_ERROR, "Rerun admission unavailable".into(),
-        ))?;
-        let entry = entries.get_mut(&self.key).ok_or_else(|| (
-            StatusCode::INTERNAL_SERVER_ERROR, "Rerun reservation lost".into(),
-        ))?;
+        let mut entries = self.gate.entries.lock().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Rerun admission unavailable".into(),
+            )
+        })?;
+        let entry = entries.get_mut(&self.key).ok_or_else(|| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Rerun reservation lost".into(),
+            )
+        })?;
         entry.last_submitted = Some((attempt, std::time::Instant::now()));
         Ok(())
     }
@@ -148,7 +180,10 @@ impl RerunReservation {
     fn reject_submission(&self, attempt: u32) {
         if let Ok(mut entries) = self.gate.entries.lock() {
             if let Some(entry) = entries.get_mut(&self.key) {
-                if entry.last_submitted.is_some_and(|(previous, _)| previous == attempt) {
+                if entry
+                    .last_submitted
+                    .is_some_and(|(previous, _)| previous == attempt)
+                {
                     entry.last_submitted = None;
                 }
             }
@@ -243,27 +278,54 @@ pub async fn rerun_workflow(
         )
     })?;
 
-    let expected = req.expected_attempt.filter(|attempt| *attempt > 0).ok_or_else(|| (
-        StatusCode::BAD_REQUEST, "expected_attempt is required".into(),
-    ))?;
-    let key = (runner.config.repo_owner.to_ascii_lowercase(), runner.config.repo_name.to_ascii_lowercase(), run_id);
+    let expected = req
+        .expected_attempt
+        .filter(|attempt| *attempt > 0)
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "expected_attempt is required".into(),
+            )
+        })?;
+    let key = (
+        runner.config.repo_owner.to_ascii_lowercase(),
+        runner.config.repo_name.to_ascii_lowercase(),
+        run_id,
+    );
     let reservation = state.rerun_gate.reserve(key, expected)?;
-    let (status, _, attempt) = gh.get_run_status(&runner.config.repo_owner, &runner.config.repo_name, run_id)
+    let (status, _, attempt) = gh
+        .get_run_status(&runner.config.repo_owner, &runner.config.repo_name, run_id)
         .await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, format!("Cannot confirm current workflow attempt: {error}")))?;
+        .map_err(|error| {
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("Cannot confirm current workflow attempt: {error}"),
+            )
+        })?;
     if status != "completed" || attempt != expected {
-        return Err((StatusCode::CONFLICT, "Workflow attempt changed or is not completed".into()));
+        return Err((
+            StatusCode::CONFLICT,
+            "Workflow attempt changed or is not completed".into(),
+        ));
     }
     // A lost transport response might have accepted the rerun. Record the
     // submission before sending and only clear it for a definitive rejection.
     reservation.mark_submitted(attempt)?;
-    if let Err(error) = gh.rerun_workflow(&runner.config.repo_owner, &runner.config.repo_name, run_id).await {
-        if error.downcast_ref::<reqwest::Error>().and_then(|e| e.status())
+    if let Err(error) = gh
+        .rerun_workflow(&runner.config.repo_owner, &runner.config.repo_name, run_id)
+        .await
+    {
+        if error
+            .downcast_ref::<reqwest::Error>()
+            .and_then(|e| e.status())
             .is_some_and(|status| status.is_client_error() && status.as_u16() != 408)
         {
             reservation.reject_submission(attempt);
         }
-        return Err((StatusCode::BAD_GATEWAY, format!("Failed to confirm re-run workflow: {error}")));
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!("Failed to confirm re-run workflow: {error}"),
+        ));
     }
 
     Ok(StatusCode::NO_CONTENT)
@@ -341,8 +403,11 @@ mod tests {
 
     #[tokio::test]
     async fn rerun_http_contract_fences_clients_and_uncertain_submission() {
-        use std::sync::{Arc, atomic::{AtomicU32, AtomicU16, AtomicUsize, Ordering}};
         use axum::{response::IntoResponse, Router};
+        use std::sync::{
+            atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering},
+            Arc,
+        };
         let attempt = Arc::new(AtomicU32::new(2));
         let result_status = Arc::new(AtomicU16::new(500));
         let submitted = Arc::new(AtomicUsize::new(0));
@@ -365,34 +430,82 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
         let mut state = AppState::new_test_authenticated();
         state.rerun_fixture = Some(format!("http://{address}"));
-        let first = state.runner_manager.create("o/r", Some("first".into()), None, None, None, None).await.unwrap();
-        let other = state.runner_manager.create("o/r", Some("other".into()), None, None, None, None).await.unwrap();
+        let first = state
+            .runner_manager
+            .create("o/r", Some("first".into()), None, None, None, None)
+            .await
+            .unwrap();
+        let other = state
+            .runner_manager
+            .create("o/r", Some("other".into()), None, None, None, None)
+            .await
+            .unwrap();
         let app = create_router(state);
         let request = |runner: &str, action: &str, expected: Option<u32>| {
-            Request::builder().method("POST").uri(format!("/runners/{runner}/{action}"))
+            Request::builder()
+                .method("POST")
+                .uri(format!("/runners/{runner}/{action}"))
                 .header("content-type", "application/json")
-                .body(Body::from(serde_json::json!({
-                    "run_url":"https://github.com/o/r/actions/runs/123/job/456",
-                    "expected_attempt":expected
-                }).to_string())).unwrap()
+                .body(Body::from(
+                    serde_json::json!({
+                        "run_url":"https://github.com/o/r/actions/runs/123/job/456",
+                        "expected_attempt":expected
+                    })
+                    .to_string(),
+                ))
+                .unwrap()
         };
-        let status = app.clone().oneshot(request(&first.config.id, "run-status", None)).await.unwrap();
+        let status = app
+            .clone()
+            .oneshot(request(&first.config.id, "run-status", None))
+            .await
+            .unwrap();
         assert_eq!(status.status(), StatusCode::OK);
-        let json: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(status.into_body(), 4096).await.unwrap()).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(status.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(json["run_attempt"], 2);
-        let a = app.clone().oneshot(request(&first.config.id, "rerun", Some(2)));
-        let b = app.clone().oneshot(request(&other.config.id, "rerun", Some(2)));
+        let a = app
+            .clone()
+            .oneshot(request(&first.config.id, "rerun", Some(2)));
+        let b = app
+            .clone()
+            .oneshot(request(&other.config.id, "rerun", Some(2)));
         let (a, b) = tokio::join!(a, b);
         let statuses = [a.unwrap().status(), b.unwrap().status()];
         assert!(statuses.contains(&StatusCode::BAD_GATEWAY));
         assert!(statuses.contains(&StatusCode::CONFLICT));
         assert_eq!(submitted.load(Ordering::SeqCst), 1);
-        assert_eq!(app.clone().oneshot(request(&first.config.id, "rerun", Some(2))).await.unwrap().status(), StatusCode::CONFLICT);
+        assert_eq!(
+            app.clone()
+                .oneshot(request(&first.config.id, "rerun", Some(2)))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
         attempt.store(3, Ordering::SeqCst);
         result_status.store(422, Ordering::SeqCst);
-        assert_eq!(app.clone().oneshot(request(&first.config.id, "rerun", Some(3))).await.unwrap().status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            app.clone()
+                .oneshot(request(&first.config.id, "rerun", Some(3)))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_GATEWAY
+        );
         result_status.store(201, Ordering::SeqCst);
-        assert_eq!(app.clone().oneshot(request(&other.config.id, "rerun", Some(3))).await.unwrap().status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            app.clone()
+                .oneshot(request(&other.config.id, "rerun", Some(3)))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
         assert_eq!(submitted.load(Ordering::SeqCst), 3);
         server.abort();
     }
@@ -402,10 +515,16 @@ mod tests {
         let gate = super::RerunGate::default();
         let key = ("owner".into(), "repo".into(), 123);
         let first = gate.reserve(key.clone(), 2).unwrap();
-        assert_eq!(gate.reserve(key.clone(), 2).err().unwrap().0, StatusCode::CONFLICT);
+        assert_eq!(
+            gate.reserve(key.clone(), 2).err().unwrap().0,
+            StatusCode::CONFLICT
+        );
         first.mark_submitted(2).unwrap();
         drop(first);
-        assert_eq!(gate.reserve(key.clone(), 2).err().unwrap().0, StatusCode::CONFLICT);
+        assert_eq!(
+            gate.reserve(key.clone(), 2).err().unwrap().0,
+            StatusCode::CONFLICT
+        );
         let next = gate.reserve(key.clone(), 3).unwrap();
         next.mark_submitted(3).unwrap();
         next.reject_submission(3);

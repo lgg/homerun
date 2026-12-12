@@ -92,19 +92,33 @@ pub async fn configure_and_start_container(
         format!("HOMERUN_RUNNER_LABELS={labels_str}"),
     ];
     let helper_id = create_and_start(
-        docker, work_dir, image, &format!("homerun-configure-{name}"),
-        helper_env, vec![CONFIGURE_SCRIPT.to_string()],
-    ).await.context("Failed to start runner registration helper")?;
+        docker,
+        work_dir,
+        image,
+        &format!("homerun-configure-{name}"),
+        helper_env,
+        vec![CONFIGURE_SCRIPT.to_string()],
+    )
+    .await
+    .context("Failed to start runner registration helper")?;
     finish_helper(docker, &helper_id, "registration").await?;
     // The registration credential is not passed to the long-lived container.
     let env = runtime_env(extra_env);
     let container_id = create_and_start(
-        docker, work_dir, image, &format!("homerun-runner-{name}"),
-        env, vec![RUN_SCRIPT.to_string()],
-    ).await.with_context(|| format!("Failed to create/start container for runner '{name}'"))?;
+        docker,
+        work_dir,
+        image,
+        &format!("homerun-runner-{name}"),
+        env,
+        vec![RUN_SCRIPT.to_string()],
+    )
+    .await
+    .with_context(|| format!("Failed to create/start container for runner '{name}'"))?;
     if let Err(error) = wait_until_listening(docker, &container_id).await {
         if let Err(cleanup) = remove_container(docker, &container_id).await {
-            anyhow::bail!("Runner did not become ready: {error:#}; container cleanup failed: {cleanup:#}");
+            anyhow::bail!(
+                "Runner did not become ready: {error:#}; container cleanup failed: {cleanup:#}"
+            );
         }
         return Err(error);
     }
@@ -124,11 +138,20 @@ pub async fn configure_and_start_container(
 pub(super) fn validate_extra_env(extra_env: &[(String, String)]) -> Result<()> {
     let mut keys = std::collections::HashSet::new();
     for (key, value) in extra_env {
-        if key.is_empty() || !key.bytes().enumerate().all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())) || value.contains('\0') {
+        if key.is_empty()
+            || !key
+                .bytes()
+                .enumerate()
+                .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
+            || value.contains('\0')
+        {
             anyhow::bail!("Invalid runner environment variable");
         }
         let normalized = key.to_ascii_uppercase();
-        if normalized.starts_with("HOMERUN_") || normalized == "RUNNER_ALLOW_RUNASROOT" || !keys.insert(normalized) {
+        if normalized.starts_with("HOMERUN_")
+            || normalized == "RUNNER_ALLOW_RUNASROOT"
+            || !keys.insert(normalized)
+        {
             anyhow::bail!("Reserved or duplicate runner environment variable: {key}");
         }
     }
@@ -170,10 +193,20 @@ pub(super) async fn migrate_legacy_environment(
             true
         }
     });
-    if legacy.is_empty() { return Ok(None); }
+    if legacy.is_empty() {
+        return Ok(None);
+    }
     let mut credentials = Vec::new();
     for (name, value) in legacy {
-        let digest = Sha256::digest(format!("{}:{}:{}", runner_id.len(), runner_id, name.to_ascii_uppercase()).as_bytes());
+        let digest = Sha256::digest(
+            format!(
+                "{}:{}:{}",
+                runner_id.len(),
+                runner_id,
+                name.to_ascii_uppercase()
+            )
+            .as_bytes(),
+        );
         let reference = format!("legacy-{:x}", digest);
         next.secret_env.push((name, reference.clone()));
         credentials.push((reference, value));
@@ -184,11 +217,24 @@ pub(super) async fn migrate_legacy_environment(
         crate::auth::keychain::validate_container_secret(reference, value)?;
     }
     for (reference, value) in credentials {
-        match store.get(&reference).await.context("Cannot inspect legacy migration credential")? {
-            Some(existing) => anyhow::ensure!(existing == value, "Legacy migration credential conflicts with existing secure value"),
-            None => store.put(&reference, &value).await.context("Cannot save legacy migration credential")?,
+        match store
+            .get(&reference)
+            .await
+            .context("Cannot inspect legacy migration credential")?
+        {
+            Some(existing) => anyhow::ensure!(
+                existing == value,
+                "Legacy migration credential conflicts with existing secure value"
+            ),
+            None => store
+                .put(&reference, &value)
+                .await
+                .context("Cannot save legacy migration credential")?,
         }
-        anyhow::ensure!(store.get(&reference).await?.as_deref() == Some(value.as_str()), "Cannot verify migrated credential");
+        anyhow::ensure!(
+            store.get(&reference).await?.as_deref() == Some(value.as_str()),
+            "Cannot verify migrated credential"
+        );
     }
     Ok(Some(next))
 }
@@ -200,7 +246,9 @@ pub(super) async fn resolve_container_environment(
     validate_container_environment(config)?;
     let mut resolved = config.extra_env.clone();
     for (key, reference) in &config.secret_env {
-        let value = store.get(reference).await
+        let value = store
+            .get(reference)
+            .await
             .map_err(|_| anyhow::anyhow!("Cannot access stored container secret for {key}"))?
             .with_context(|| format!("Missing stored container secret for {key}"))?;
         if value.is_empty() || value.contains('\0') {
@@ -214,7 +262,11 @@ pub(super) async fn resolve_container_environment(
 
 fn runtime_env(extra_env: &[(String, String)]) -> Vec<String> {
     let mut env = vec!["RUNNER_ALLOW_RUNASROOT=1".to_string()];
-    env.extend(extra_env.iter().map(|(key, value)| format!("{key}={value}")));
+    env.extend(
+        extra_env
+            .iter()
+            .map(|(key, value)| format!("{key}={value}")),
+    );
     env
 }
 
@@ -224,7 +276,8 @@ async fn finish_helper(docker: &Docker, id: &str, operation: &str) -> Result<()>
     if let Err(error) = cleanup {
         anyhow::bail!("Cannot remove {operation} helper container: {error:#}");
     }
-    let code = waited.context("Runner configuration helper timed out")??
+    let code = waited
+        .context("Runner configuration helper timed out")??
         .context("Helper disappeared without a confirmed exit code")?;
     if code != 0 {
         anyhow::bail!("Runner {operation} helper exited with code {code}");
@@ -241,21 +294,36 @@ async fn wait_until_listening(docker: &Docker, id: &str) -> Result<()> {
     wait_until_listening_with_timeout(docker, id, Duration::from_secs(90)).await
 }
 
-async fn wait_until_listening_with_timeout(docker: &Docker, id: &str, timeout: Duration) -> Result<()> {
+async fn wait_until_listening_with_timeout(
+    docker: &Docker,
+    id: &str,
+    timeout: Duration,
+) -> Result<()> {
     tokio::time::timeout(timeout, async {
-        let options = LogsOptionsBuilder::new().follow(true).stdout(true).stderr(true).build();
+        let options = LogsOptionsBuilder::new()
+            .follow(true)
+            .stdout(true)
+            .stderr(true)
+            .build();
         let mut stream = docker.logs(id, Some(options));
         let mut pending = Vec::new();
         let mut overflow = false;
         while let Some(frame) = stream.next().await {
-            if let LogOutput::StdOut { message } = frame.map_err(|error| safe_container_error("readiness logs", id, &error))? {
+            if let LogOutput::StdOut { message } =
+                frame.map_err(|error| safe_container_error("readiness logs", id, &error))?
+            {
                 for byte in message {
                     if byte == b'\n' {
                         if !overflow && std::str::from_utf8(&pending).is_ok_and(listening_line) {
-                            let container = docker.inspect_container(id, None).await
-                                .map_err(|error| safe_container_error("readiness inspection", id, &error))?;
-                            anyhow::ensure!(container.state.as_ref().and_then(|state| state.running) == Some(true),
-                                "Container exited before readiness was confirmed");
+                            let container =
+                                docker.inspect_container(id, None).await.map_err(|error| {
+                                    safe_container_error("readiness inspection", id, &error)
+                                })?;
+                            anyhow::ensure!(
+                                container.state.as_ref().and_then(|state| state.running)
+                                    == Some(true),
+                                "Container exited before readiness was confirmed"
+                            );
                             return Ok(());
                         }
                         pending.clear();
@@ -269,7 +337,9 @@ async fn wait_until_listening_with_timeout(docker: &Docker, id: &str, timeout: D
             }
         }
         anyhow::bail!("Container log stream ended before runner readiness was confirmed")
-    }).await.context("Timed out waiting for runner to listen for jobs")?
+    })
+    .await
+    .context("Timed out waiting for runner to listen for jobs")?
 }
 
 async fn stop_named_container(docker: &Docker, name: &str, work_dir: &Path) -> Result<()> {
@@ -406,10 +476,15 @@ async fn create_and_start(
 }
 
 // Engine error bodies may echo environment values from a create request.
-fn safe_container_error(operation: &str, name: &str, error: &bollard::errors::Error) -> anyhow::Error {
+fn safe_container_error(
+    operation: &str,
+    name: &str,
+    error: &bollard::errors::Error,
+) -> anyhow::Error {
     match error {
-        bollard::errors::Error::DockerResponseServerError { status_code, .. } =>
-            anyhow::anyhow!("Failed to {operation} container '{name}': HTTP {status_code}"),
+        bollard::errors::Error::DockerResponseServerError { status_code, .. } => {
+            anyhow::anyhow!("Failed to {operation} container '{name}': HTTP {status_code}")
+        }
         _ => anyhow::anyhow!("Failed to {operation} container '{name}'"),
     }
 }
@@ -542,10 +617,18 @@ fn linux_runner_arch(os: Option<&str>, architecture: Option<&str>) -> Result<&'s
 
 pub async fn resolve_runner_image(docker: &Docker, image: &str) -> Result<(String, &'static str)> {
     pull_image(docker, image).await?;
-    let info = docker.inspect_image(image).await.context("Cannot inspect runner image platform")?;
+    let info = docker
+        .inspect_image(image)
+        .await
+        .context("Cannot inspect runner image platform")?;
     let arch = linux_runner_arch(info.os.as_deref(), info.architecture.as_deref())?;
     let id = info.id.context("Runner image has no immutable image ID")?;
-    anyhow::ensure!(id.strip_prefix("sha256:").is_some_and(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())), "Invalid runner image ID");
+    anyhow::ensure!(
+        id.strip_prefix("sha256:").is_some_and(
+            |digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        ),
+        "Invalid runner image ID"
+    );
     Ok((id, arch))
 }
 
@@ -557,16 +640,20 @@ pub fn verify_listener_arch(work_dir: &Path, arch: &str) -> Result<()> {
         .context("Cannot inspect installed Linux runner listener")?;
     let mut header = [0u8; 20];
     file.read_exact(&mut header)?;
-    anyhow::ensure!(&header[..4] == b"\x7fELF" && header[4] == 2 && header[5] == 1,
-        "Expected a 64-bit little-endian Linux runner listener");
+    anyhow::ensure!(
+        &header[..4] == b"\x7fELF" && header[4] == 2 && header[5] == 1,
+        "Expected a 64-bit little-endian Linux runner listener"
+    );
     let machine = u16::from_le_bytes([header[18], header[19]]);
     let expected = match arch {
         "x64" => 62,
         "arm64" => 183,
         _ => anyhow::bail!("Unsupported runner architecture: {arch}"),
     };
-    anyhow::ensure!(machine == expected,
-        "Installed runner binary does not match the image architecture; recreate the runner");
+    anyhow::ensure!(
+        machine == expected,
+        "Installed runner binary does not match the image architecture; recreate the runner"
+    );
     Ok(())
 }
 
@@ -584,7 +671,10 @@ async fn pull_image(docker: &Docker, image: &str) -> Result<()> {
     let options = CreateImageOptionsBuilder::new().from_image(image).build();
     let mut stream = docker.create_image(Some(options), None, None);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
-    while let Some(next) = tokio::time::timeout_at(deadline, stream.next()).await.context("Docker image pull deadline exceeded")? {
+    while let Some(next) = tokio::time::timeout_at(deadline, stream.next())
+        .await
+        .context("Docker image pull deadline exceeded")?
+    {
         next.with_context(|| {
             format!("Failed to pull image '{image}'. For private registries, authenticate using Docker CLI and pre-pull the image on the engine used by HomeRun")
         })?;
@@ -608,10 +698,25 @@ pub(super) struct LogHealth {
     pub message: &'static str,
 }
 
-fn report_health(tx: &tokio::sync::watch::Sender<LogHealth>, connected: bool, gap: bool, message: &'static str) {
+fn report_health(
+    tx: &tokio::sync::watch::Sender<LogHealth>,
+    connected: bool,
+    gap: bool,
+    message: &'static str,
+) {
     tx.send_if_modified(|health| {
-        let next = LogHealth { channel: health.channel, connected, gap_possible: health.gap_possible || gap, message };
-        if *health == next { false } else { *health = next; true }
+        let next = LogHealth {
+            channel: health.channel,
+            connected,
+            gap_possible: health.gap_possible || gap,
+            message,
+        };
+        if *health == next {
+            false
+        } else {
+            *health = next;
+            true
+        }
     });
 }
 
@@ -695,7 +800,10 @@ fn spawn_log_channel(docker: Docker, container_id: String, stdout: bool) -> Dock
     let task_cancel = cancel.clone();
     let channel = if stdout { "stdout" } else { "stderr" };
     let (health_tx, health) = tokio::sync::watch::channel(LogHealth {
-        channel, connected: false, gap_possible: false, message: "Connecting Docker log stream",
+        channel,
+        connected: false,
+        gap_possible: false,
+        message: "Connecting Docker log stream",
     });
     tokio::spawn(async move {
         let mut cursor = LogCursor::default();
@@ -726,7 +834,12 @@ fn spawn_log_channel(docker: Docker, container_id: String, stdout: bool) -> Dock
                         continue;
                     }
                     Some(Err(error)) => {
-                        report_health(&health_tx, false, true, "Docker log stream interrupted; reconnecting");
+                        report_health(
+                            &health_tx,
+                            false,
+                            true,
+                            "Docker log stream interrupted; reconnecting",
+                        );
                         tracing::warn!(container = %container_id, channel, %error, "Docker log stream interrupted; retrying");
                         break false;
                     }
@@ -735,7 +848,12 @@ fn spawn_log_channel(docker: Docker, container_id: String, stdout: bool) -> Dock
                 let (time, payload) = match timestamped_log_frame(&message) {
                     Ok(frame) => frame,
                     Err(error) => {
-                        report_health(&health_tx, false, true, "Malformed Docker log timestamp; frame omitted");
+                        report_health(
+                            &health_tx,
+                            false,
+                            true,
+                            "Malformed Docker log timestamp; frame omitted",
+                        );
                         tracing::error!(container = %container_id, channel, %error, "Cannot safely resume Docker log stream; frame omitted");
                         continue;
                     }
@@ -745,14 +863,24 @@ fn spawn_log_channel(docker: Docker, container_id: String, stdout: bool) -> Dock
                         continue;
                     }
                     if seen < replay.count {
-                        report_health(&health_tx, false, true, "Docker replay boundary missing; log rotation may have dropped records");
+                        report_health(
+                            &health_tx,
+                            false,
+                            true,
+                            "Docker replay boundary missing; log rotation may have dropped records",
+                        );
                     }
                     replaying = false;
                 }
                 if cursor.last.is_some_and(|last| time < last) {
                     // Once past the replay boundary, frames on this live
                     // connection are new even if the engine clock regresses.
-                    report_health(&health_tx, true, true, "Docker log clock moved backwards; replay continuity uncertain");
+                    report_health(
+                        &health_tx,
+                        true,
+                        true,
+                        "Docker log clock moved backwards; replay continuity uncertain",
+                    );
                     tracing::warn!(container = %container_id, channel, "Docker log timestamps moved backwards");
                 }
                 let written = tokio::select! {
@@ -763,7 +891,12 @@ fn spawn_log_channel(docker: Docker, container_id: String, stdout: bool) -> Dock
                     return;
                 }
                 cursor.delivered(time);
-                report_health(&health_tx, true, false, "Docker log stream receiving records");
+                report_health(
+                    &health_tx,
+                    true,
+                    false,
+                    "Docker log stream receiving records",
+                );
                 retry = Duration::from_secs(1);
             };
             drop(stream);
@@ -775,21 +908,40 @@ fn spawn_log_channel(docker: Docker, container_id: String, stdout: bool) -> Dock
                 ) => result,
             };
             match inspected {
-                Ok(Ok(container)) if clean_end && container.state
-                    .as_ref()
-                    .and_then(|state| state.running) == Some(false) => return,
+                Ok(Ok(container))
+                    if clean_end
+                        && container.state.as_ref().and_then(|state| state.running)
+                            == Some(false) =>
+                {
+                    return
+                }
                 Ok(Err(bollard::errors::Error::DockerResponseServerError {
-                    status_code: 404, ..
+                    status_code: 404,
+                    ..
                 })) => {
-                    report_health(&health_tx, false, true, "Docker log source no longer exists");
+                    report_health(
+                        &health_tx,
+                        false,
+                        true,
+                        "Docker log source no longer exists",
+                    );
                     tracing::warn!(container = %container_id, channel, "Docker log source no longer exists");
                     return;
                 }
-                Ok(Err(error)) => tracing::warn!(container = %container_id, channel, %error, "Cannot inspect Docker log source"),
-                Err(error) => tracing::warn!(container = %container_id, channel, %error, "Docker log source inspection timed out"),
+                Ok(Err(error)) => {
+                    tracing::warn!(container = %container_id, channel, %error, "Cannot inspect Docker log source")
+                }
+                Err(error) => {
+                    tracing::warn!(container = %container_id, channel, %error, "Docker log source inspection timed out")
+                }
                 _ => {}
             }
-            report_health(&health_tx, false, true, "Docker telemetry unavailable; reconnect scheduled");
+            report_health(
+                &health_tx,
+                false,
+                true,
+                "Docker telemetry unavailable; reconnect scheduled",
+            );
             tracing::warn!(container = %container_id, channel, ?retry, "Docker telemetry unavailable; reconnect scheduled");
             tokio::select! {
                 _ = task_cancel.cancelled() => return,
@@ -798,7 +950,11 @@ fn spawn_log_channel(docker: Docker, container_id: String, stdout: bool) -> Dock
             retry = next_log_retry(retry);
         }
     });
-    DockerLogReader { stream: reader, cancel, health }
+    DockerLogReader {
+        stream: reader,
+        cancel,
+        health,
+    }
 }
 
 #[cfg(test)]
@@ -807,9 +963,11 @@ mod tests {
 
     #[test]
     fn log_replay_skips_delivered_prefix_but_preserves_equal_timestamp_records() {
-        let (first, payload) = timestamped_log_frame(b"2026-01-02T03:04:05.123456789Z first\n").unwrap();
+        let (first, payload) =
+            timestamped_log_frame(b"2026-01-02T03:04:05.123456789Z first\n").unwrap();
         assert_eq!(payload, b"first\n");
-        let (second, _) = timestamped_log_frame(b"2026-01-02T03:04:05.123456790Z second\n").unwrap();
+        let (second, _) =
+            timestamped_log_frame(b"2026-01-02T03:04:05.123456790Z second\n").unwrap();
         assert!(timestamped_log_frame(b"malformed frame\n").is_err());
         let mut cursor = LogCursor::default();
         cursor.delivered(first);
@@ -824,8 +982,16 @@ mod tests {
 
     #[tokio::test]
     async fn docker_log_stream_reconnects_without_replaying_delivered_records() {
-        use axum::{body::Body, http::{Request, StatusCode}, response::IntoResponse, Router};
-        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+            response::IntoResponse,
+            Router,
+        };
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
         use tokio::io::AsyncReadExt;
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();
@@ -848,10 +1014,18 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let docker = Docker::connect_with_http(&format!("http://{address}"), 5, bollard::API_DEFAULT_VERSION).unwrap();
+        let docker = Docker::connect_with_http(
+            &format!("http://{address}"),
+            5,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .unwrap();
         let mut reader = spawn_log_channel(docker, "fixture".into(), true);
         let mut bytes = Vec::new();
-        tokio::time::timeout(Duration::from_secs(6), reader.read_to_end(&mut bytes)).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(6), reader.read_to_end(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(bytes, b"first\nsecond\n");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert!(reader.health.borrow().gap_possible);
@@ -873,16 +1047,28 @@ mod tests {
         let (stderr, _stderr_writer) = duplex(64);
         let out_cancel = tokio_util::sync::CancellationToken::new();
         let err_cancel = tokio_util::sync::CancellationToken::new();
-        let (_tx, health) = tokio::sync::watch::channel(LogHealth { channel: "fixture", connected: false, gap_possible: false, message: "fixture" });
-        let out = DockerLogReader { stream: stdout, cancel: out_cancel.clone(), health: health.clone() };
-        let err = DockerLogReader { stream: stderr, cancel: err_cancel.clone(), health };
+        let (_tx, health) = tokio::sync::watch::channel(LogHealth {
+            channel: "fixture",
+            connected: false,
+            gap_possible: false,
+            message: "fixture",
+        });
+        let out = DockerLogReader {
+            stream: stdout,
+            cancel: out_cancel.clone(),
+            health: health.clone(),
+        };
+        let err = DockerLogReader {
+            stream: stderr,
+            cancel: err_cancel.clone(),
+            health,
+        };
         drop(err);
         assert!(err_cancel.is_cancelled());
         assert!(!out_cancel.is_cancelled());
         drop(out);
         assert!(out_cancel.is_cancelled());
     }
-
 
     /// A `Docker` handle that constructs successfully (points at a real
     /// file, so `connect_with_unix`'s existence check passes) but fails
@@ -946,8 +1132,16 @@ mod tests {
 
     #[tokio::test]
     async fn pull_image_uses_local_image_or_confirms_pull_and_reports_private_registry() {
-        use axum::{body::Body, http::{Request, StatusCode}, response::IntoResponse, Router};
-        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+            response::IntoResponse,
+            Router,
+        };
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
 
         // An isolated HTTP engine fixture, not the user's real Docker socket.
         for mode in 0..3 {
@@ -980,7 +1174,12 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            let docker = Docker::connect_with_http(&format!("http://{address}"), 5, bollard::API_DEFAULT_VERSION).unwrap();
+            let docker = Docker::connect_with_http(
+                &format!("http://{address}"),
+                5,
+                bollard::API_DEFAULT_VERSION,
+            )
+            .unwrap();
             let result = pull_image(&docker, "fixture:latest").await;
             server.abort();
             match mode {
@@ -1004,15 +1203,26 @@ mod tests {
             status_code: 400,
             message: "API_TOKEN=synthetic-secret".into(),
         };
-        let message = format!("{:#}", safe_container_error("create", "runner", &engine_error));
+        let message = format!(
+            "{:#}",
+            safe_container_error("create", "runner", &engine_error)
+        );
         assert!(message.contains("400"));
         assert!(!message.contains("synthetic-secret"));
     }
 
     #[tokio::test]
     async fn inspected_image_selects_explicit_platform_and_immutable_id_on_create() {
-        use axum::{body::{Body, to_bytes}, http::{Request, StatusCode}, response::IntoResponse, Router};
-        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        use axum::{
+            body::{to_bytes, Body},
+            http::{Request, StatusCode},
+            response::IntoResponse,
+            Router,
+        };
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
         for (engine_arch, expected_arch, expected_platform) in [
             ("amd64", "x64", "linux%2Famd64"),
             ("arm64", "arm64", "linux%2Farm64"),
@@ -1026,10 +1236,17 @@ mod tests {
                     let path = request.uri().path().to_owned();
                     let query = request.uri().query().unwrap_or("").to_owned();
                     if path.contains("/images/") && path.ends_with("/json") {
-                        return axum::Json(serde_json::json!({"Id":id,"Os":"linux","Architecture":engine_arch})).into_response();
+                        return axum::Json(
+                            serde_json::json!({"Id":id,"Os":"linux","Architecture":engine_arch}),
+                        )
+                        .into_response();
                     }
                     if path.contains("/containers/") && path.ends_with("/json") {
-                        return (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({"message":"missing"}))).into_response();
+                        return (
+                            StatusCode::NOT_FOUND,
+                            axum::Json(serde_json::json!({"message":"missing"})),
+                        )
+                            .into_response();
                     }
                     if path.ends_with("/containers/create") {
                         assert!(query.contains(expected_platform), "{query}");
@@ -1037,7 +1254,11 @@ mod tests {
                         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
                         assert_eq!(body["Image"], id);
                         observed.store(true, Ordering::SeqCst);
-                        return (StatusCode::CREATED, axum::Json(serde_json::json!({"Id":"fixture","Warnings":[]}))).into_response();
+                        return (
+                            StatusCode::CREATED,
+                            axum::Json(serde_json::json!({"Id":"fixture","Warnings":[]})),
+                        )
+                            .into_response();
                     }
                     if path.ends_with("/containers/fixture/start") {
                         return StatusCode::NO_CONTENT.into_response();
@@ -1048,12 +1269,27 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            let docker = Docker::connect_with_http(&format!("http://{address}"), 5, bollard::API_DEFAULT_VERSION).unwrap();
-            let (resolved, arch) = resolve_runner_image(&docker, "fixture:latest").await.unwrap();
+            let docker = Docker::connect_with_http(
+                &format!("http://{address}"),
+                5,
+                bollard::API_DEFAULT_VERSION,
+            )
+            .unwrap();
+            let (resolved, arch) = resolve_runner_image(&docker, "fixture:latest")
+                .await
+                .unwrap();
             assert_eq!(resolved, id);
             assert_eq!(arch, expected_arch);
             let dir = tempfile::tempdir().unwrap();
-            let result = create_and_start(&docker, dir.path(), &resolved, "fixture", vec![], vec!["true".into()]).await;
+            let result = create_and_start(
+                &docker,
+                dir.path(),
+                &resolved,
+                "fixture",
+                vec![],
+                vec!["true".into()],
+            )
+            .await;
             assert_eq!(result.unwrap(), "fixture");
             assert!(created.load(Ordering::SeqCst));
             server.abort();
@@ -1062,8 +1298,14 @@ mod tests {
 
     #[test]
     fn image_architecture_is_not_inferred_from_host() {
-        assert_eq!(linux_runner_arch(Some("linux"), Some("amd64")).unwrap(), "x64");
-        assert_eq!(linux_runner_arch(Some("linux"), Some("arm64")).unwrap(), "arm64");
+        assert_eq!(
+            linux_runner_arch(Some("linux"), Some("amd64")).unwrap(),
+            "x64"
+        );
+        assert_eq!(
+            linux_runner_arch(Some("linux"), Some("arm64")).unwrap(),
+            "arm64"
+        );
         assert!(linux_runner_arch(Some("windows"), Some("amd64")).is_err());
         assert!(linux_runner_arch(Some("linux"), Some("386")).is_err());
         let dir = tempfile::tempdir().unwrap();
@@ -1083,19 +1325,43 @@ mod tests {
         let store = crate::auth::keychain::ContainerSecretStore::default();
         let original = super::super::types::ContainerConfig {
             image: "fixture".into(),
-            extra_env: vec![("BUILD_TOKEN".into(), "synthetic-old".into()), ("MODE".into(), "test".into())],
+            extra_env: vec![
+                ("BUILD_TOKEN".into(), "synthetic-old".into()),
+                ("MODE".into(), "test".into()),
+            ],
             secret_env: vec![],
         };
-        let migrated = migrate_legacy_environment("r1", &original, &store).await.unwrap().unwrap();
+        let migrated = migrate_legacy_environment("r1", &original, &store)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(migrated.extra_env, vec![("MODE".into(), "test".into())]);
         let reference = &migrated.secret_env[0].1;
-        assert!(!serde_json::to_string(&migrated).unwrap().contains("synthetic-old"));
-        assert_eq!(store.get(reference).await.unwrap().as_deref(), Some("synthetic-old"));
-        assert_eq!(migrate_legacy_environment("r1", &original, &store).await.unwrap(), Some(migrated.clone()));
-        assert!(migrate_legacy_environment("r1", &migrated, &store).await.unwrap().is_none());
+        assert!(!serde_json::to_string(&migrated)
+            .unwrap()
+            .contains("synthetic-old"));
+        assert_eq!(
+            store.get(reference).await.unwrap().as_deref(),
+            Some("synthetic-old")
+        );
+        assert_eq!(
+            migrate_legacy_environment("r1", &original, &store)
+                .await
+                .unwrap(),
+            Some(migrated.clone())
+        );
+        assert!(migrate_legacy_environment("r1", &migrated, &store)
+            .await
+            .unwrap()
+            .is_none());
         store.put(reference, "rotated").await.unwrap();
-        assert!(migrate_legacy_environment("r1", &original, &store).await.is_err());
-        assert_eq!(store.get(reference).await.unwrap().as_deref(), Some("rotated"));
+        assert!(migrate_legacy_environment("r1", &original, &store)
+            .await
+            .is_err());
+        assert_eq!(
+            store.get(reference).await.unwrap().as_deref(),
+            Some("rotated")
+        );
         assert_eq!(original.extra_env[0].1, "synthetic-old");
     }
 
@@ -1103,10 +1369,19 @@ mod tests {
     fn registration_credential_is_never_in_runtime_environment() {
         let env = runtime_env(&[("EXAMPLE".into(), "value".into())]);
         assert_eq!(env, vec!["RUNNER_ALLOW_RUNASROOT=1", "EXAMPLE=value"]);
-        for key in ["HOMERUN_RUNNER_TOKEN", "homerun_runner_url", "RUNNER_ALLOW_RUNASROOT", "bad=key"] {
+        for key in [
+            "HOMERUN_RUNNER_TOKEN",
+            "homerun_runner_url",
+            "RUNNER_ALLOW_RUNASROOT",
+            "bad=key",
+        ] {
             assert!(validate_extra_env(&[(key.into(), "synthetic".into())]).is_err());
         }
-        assert!(validate_extra_env(&[("EXAMPLE".into(), "1".into()), ("example".into(), "2".into())]).is_err());
+        assert!(validate_extra_env(&[
+            ("EXAMPLE".into(), "1".into()),
+            ("example".into(), "2".into())
+        ])
+        .is_err());
     }
 
     #[tokio::test]
@@ -1117,10 +1392,20 @@ mod tests {
             extra_env: vec![("MODE".into(), "test".into())],
             secret_env: vec![("API_TOKEN".into(), "fixture".into())],
         };
-        assert!(resolve_container_environment(&config, &store).await.is_err());
-        store.put("fixture", "synthetic-private-value").await.unwrap();
-        let environment = resolve_container_environment(&config, &store).await.unwrap();
-        assert_eq!(environment[1], ("API_TOKEN".into(), "synthetic-private-value".into()));
+        assert!(resolve_container_environment(&config, &store)
+            .await
+            .is_err());
+        store
+            .put("fixture", "synthetic-private-value")
+            .await
+            .unwrap();
+        let environment = resolve_container_environment(&config, &store)
+            .await
+            .unwrap();
+        assert_eq!(
+            environment[1],
+            ("API_TOKEN".into(), "synthetic-private-value".into())
+        );
         let serialized = serde_json::to_string(&config).unwrap();
         assert!(!serialized.contains("synthetic-private-value"));
         assert!(serialized.contains("fixture"));
@@ -1128,10 +1413,14 @@ mod tests {
         duplicate.secret_env.push(("mode".into(), "fixture".into()));
         assert!(validate_container_environment(&duplicate).is_err());
         let mut legacy = config.clone();
-        legacy.extra_env.push(("OLD_PASSWORD".into(), "synthetic".into()));
+        legacy
+            .extra_env
+            .push(("OLD_PASSWORD".into(), "synthetic".into()));
         assert!(validate_container_environment(&legacy).is_err());
         store.delete("fixture").await.unwrap();
-        assert!(resolve_container_environment(&config, &store).await.is_err());
+        assert!(resolve_container_environment(&config, &store)
+            .await
+            .is_err());
     }
 
     fn docker_fixture_frame(channel: u8, data: &[u8]) -> Vec<u8> {
@@ -1143,7 +1432,12 @@ mod tests {
 
     #[tokio::test]
     async fn docker_registration_and_readiness_are_ordered_and_cleaned_up() {
-        use axum::{body::{Body, to_bytes}, http::{Request, StatusCode}, response::IntoResponse, Router};
+        use axum::{
+            body::{to_bytes, Body},
+            http::{Request, StatusCode},
+            response::IntoResponse,
+            Router,
+        };
         use std::sync::{Arc, Mutex};
         for scenario in 0..4 {
             let operations = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -1202,13 +1496,36 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            let docker = Docker::connect_with_http(&format!("http://{address}"), 5, bollard::API_DEFAULT_VERSION).unwrap();
+            let docker = Docker::connect_with_http(
+                &format!("http://{address}"),
+                5,
+                bollard::API_DEFAULT_VERSION,
+            )
+            .unwrap();
             let dir = tempfile::tempdir().unwrap();
-            let result = configure_and_start_container(&docker, dir.path(), "fixture:latest", "https://github.com/o/r", "synthetic-registration", "fixture", &[], &[]).await;
-            if scenario == 0 { assert_eq!(result.unwrap().container_id, "runtime"); }
-            else { assert!(result.is_err()); }
+            let result = configure_and_start_container(
+                &docker,
+                dir.path(),
+                "fixture:latest",
+                "https://github.com/o/r",
+                "synthetic-registration",
+                "fixture",
+                &[],
+                &[],
+            )
+            .await;
+            if scenario == 0 {
+                assert_eq!(result.unwrap().container_id, "runtime");
+            } else {
+                assert!(result.is_err());
+            }
             let operations = operations.lock().unwrap();
-            assert!(operations.starts_with(&["create-helper".into(), "start-helper".into(), "wait-helper".into(), "remove-helper".into()]));
+            assert!(operations.starts_with(&[
+                "create-helper".into(),
+                "start-helper".into(),
+                "wait-helper".into(),
+                "remove-helper".into()
+            ]));
             if scenario == 1 {
                 assert!(!operations.iter().any(|op| op == "create-runtime"));
             } else if scenario != 0 {

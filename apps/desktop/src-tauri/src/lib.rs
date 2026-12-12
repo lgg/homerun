@@ -15,12 +15,20 @@ fn package_smoke_ready(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, PackageSmoke>,
 ) -> Result<(), String> {
-    let Some(marker) = &state.0 else { return Ok(()); };
-    if window.label() != "main" { return Err("Unexpected smoke window".into()); }
+    let Some(marker) = &state.0 else {
+        return Ok(());
+    };
+    if window.label() != "main" {
+        return Err("Unexpected smoke window".into());
+    }
     use std::io::Write;
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(marker)
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(marker)
         .map_err(|error| error.to_string())?;
-    file.write_all(env!("CARGO_PKG_VERSION").as_bytes()).map_err(|error| error.to_string())?;
+    file.write_all(env!("CARGO_PKG_VERSION").as_bytes())
+        .map_err(|error| error.to_string())?;
     file.sync_all().map_err(|error| error.to_string())?;
     window.app_handle().exit(0);
     Ok(())
@@ -34,9 +42,14 @@ pub struct AppState {
 pub fn run() {
     let args: Vec<_> = std::env::args_os().collect();
     let smoke_marker = if args.get(1).is_some_and(|arg| arg == "--package-smoke") {
-        if args.len() != 3 { eprintln!("Expected --package-smoke MARKER"); std::process::exit(2); }
+        if args.len() != 3 {
+            eprintln!("Expected --package-smoke MARKER");
+            std::process::exit(2);
+        }
         Some(std::path::PathBuf::from(&args[2]))
-    } else { None };
+    } else {
+        None
+    };
     if let Some(marker) = smoke_marker {
         // Only the readiness command exists in smoke mode. No daemon,
         // credential, shell or service mutation can be invoked.

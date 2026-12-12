@@ -29,9 +29,20 @@ impl JobStepInventory {
     fn verify(&self, job_id: u64, name: &str) -> Result<()> {
         anyhow::ensure!(self.id == job_id, "GitHub returned a different job");
         let mut matching = self.steps.iter().filter(|step| step.name == name);
-        let step = matching.next().context("Step is not in the public job inventory")?;
+        let step = matching
+            .next()
+            .context("Step is not in the public job inventory")?;
         anyhow::ensure!(matching.next().is_none(), "Ambiguous public step name");
-        anyhow::ensure!(step.number > 0 && self.steps.iter().filter(|other| other.number == step.number).count() == 1, "Ambiguous public step number");
+        anyhow::ensure!(
+            step.number > 0
+                && self
+                    .steps
+                    .iter()
+                    .filter(|other| other.number == step.number)
+                    .count()
+                    == 1,
+            "Ambiguous public step number"
+        );
         Ok(())
     }
 }
@@ -44,9 +55,11 @@ fn public_job_step_inventory_rejects_mismatches() {
     assert!(job.verify(42, "Build").is_ok());
     assert!(job.verify(43, "Build").is_err());
     assert!(job.verify(42, "Test").is_err());
-    let duplicate = parse(r#"{"id":42,"steps":[{"name":"Build","number":7},{"name":"Build","number":8}]}"#);
+    let duplicate =
+        parse(r#"{"id":42,"steps":[{"name":"Build","number":7},{"name":"Build","number":8}]}"#);
     assert!(duplicate.verify(42, "Build").is_err());
-    let duplicate_number = parse(r#"{"id":42,"steps":[{"name":"Build","number":7},{"name":"Test","number":7}]}"#);
+    let duplicate_number =
+        parse(r#"{"id":42,"steps":[{"name":"Build","number":7},{"name":"Test","number":7}]}"#);
     assert!(duplicate_number.verify(42, "Build").is_err());
 }
 
@@ -66,7 +79,9 @@ impl CorrelatedJob {
         self.runner_name.as_deref() == Some(runner)
             && self.name == name
             && (self.status == "in_progress" || (!active && self.status == "completed"))
-            && self.started_at.is_some_and(|time| time.timestamp_micros().abs_diff(started_at_micros) <= 120_000_000)
+            && self.started_at.is_some_and(|time| {
+                time.timestamp_micros().abs_diff(started_at_micros) <= 120_000_000
+            })
     }
 }
 
@@ -74,10 +89,22 @@ impl CorrelatedJob {
 #[test]
 fn correlation_rejects_stale_and_unassigned_jobs() {
     let now = chrono::Utc::now();
-    let mut job = CorrelatedJob { id: 1, name: "Build".into(), runner_name: Some("runner".into()), status: "in_progress".into(), started_at: Some(now), run_attempt: Some(1) };
+    let mut job = CorrelatedJob {
+        id: 1,
+        name: "Build".into(),
+        runner_name: Some("runner".into()),
+        status: "in_progress".into(),
+        started_at: Some(now),
+        run_attempt: Some(1),
+    };
     assert!(job.matches("runner", "Build", now.timestamp_micros(), true));
     assert!(!job.matches("other", "Build", now.timestamp_micros(), true));
-    assert!(!job.matches("runner", "Build", now.timestamp_micros() - 180_000_000, false));
+    assert!(!job.matches(
+        "runner",
+        "Build",
+        now.timestamp_micros() - 180_000_000,
+        false
+    ));
     job.status = "completed".into();
     assert!(!job.matches("runner", "Build", now.timestamp_micros(), true));
     assert!(job.matches("runner", "Build", now.timestamp_micros(), false));
@@ -88,9 +115,18 @@ fn correlation_rejects_stale_and_unassigned_jobs() {
 #[cfg(test)]
 mod correlation_http_tests {
     use super::*;
-    use axum::{body::Body, http::{Request, StatusCode}, response::IntoResponse, Router};
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+        response::IntoResponse,
+        Router,
+    };
 
-    async fn lookup(ambiguous: bool, active: bool, incomplete: bool) -> Result<Option<crate::runner::types::JobContext>> {
+    async fn lookup(
+        ambiguous: bool,
+        active: bool,
+        incomplete: bool,
+    ) -> Result<Option<crate::runner::types::JobContext>> {
         let start = chrono::Utc::now();
         let timestamp = start.to_rfc3339();
         let micros = start.timestamp_micros();
@@ -140,12 +176,18 @@ mod correlation_http_tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = GitHubClient {
-            octocrab: octocrab::Octocrab::builder().base_uri(format!("http://{address}")).unwrap().build().unwrap(),
+            octocrab: octocrab::Octocrab::builder()
+                .base_uri(format!("http://{address}"))
+                .unwrap()
+                .build()
+                .unwrap(),
             token: "synthetic".into(),
             http: reqwest::Client::new(),
             rerun_base: None,
         };
-        let result = client.find_job_context("o", "r", "runner", "Build", micros, active).await;
+        let result = client
+            .find_job_context("o", "r", "runner", "Build", micros, active)
+            .await;
         server.abort();
         result
     }
@@ -371,12 +413,25 @@ impl GitHubClient {
     }
 
     /// Verify the actual newly registered runner, never a name-only match.
-    pub async fn registered_runner_online(&self, owner: &str, repo: &str, id: u64, name: &str) -> Result<bool> {
+    pub async fn registered_runner_online(
+        &self,
+        owner: &str,
+        repo: &str,
+        id: u64,
+        name: &str,
+    ) -> Result<bool> {
         #[derive(Deserialize)]
-        struct RunnerStatus { id: u64, name: String, status: String }
+        struct RunnerStatus {
+            id: u64,
+            name: String,
+            status: String,
+        }
         let route = format!("/repos/{owner}/{repo}/actions/runners/{id}");
         let runner: RunnerStatus = self.octocrab.get(route, None::<&()>).await?;
-        anyhow::ensure!(runner.id == id && runner.name == name, "GitHub runner identity mismatch");
+        anyhow::ensure!(
+            runner.id == id && runner.name == name,
+            "GitHub runner identity mismatch"
+        );
         Ok(runner.status == "online")
     }
 
@@ -423,21 +478,38 @@ impl GitHubClient {
     /// Correlate by runner identity, exact job name and observed start time.
     /// No match is returned only after all pages in the bounded search completed.
     pub async fn get_active_run_for_runner(
-        &self, owner: &str, repo: &str, runner_name: &str, job_name: &str, started_at_micros: i64,
+        &self,
+        owner: &str,
+        repo: &str,
+        runner_name: &str,
+        job_name: &str,
+        started_at_micros: i64,
     ) -> Result<Option<crate::runner::types::JobContext>> {
-        self.find_job_context(owner, repo, runner_name, job_name, started_at_micros, true).await
+        self.find_job_context(owner, repo, runner_name, job_name, started_at_micros, true)
+            .await
     }
 
     pub async fn get_recent_run_for_job(
-        &self, owner: &str, repo: &str, runner_name: &str, job_name: &str, started_at_micros: i64,
+        &self,
+        owner: &str,
+        repo: &str,
+        runner_name: &str,
+        job_name: &str,
+        started_at_micros: i64,
     ) -> Result<Option<crate::runner::types::JobContext>> {
-        self.find_job_context(owner, repo, runner_name, job_name, started_at_micros, false).await
+        self.find_job_context(owner, repo, runner_name, job_name, started_at_micros, false)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn find_job_context(
-        &self, owner: &str, repo: &str, runner_name: &str, job_name: &str,
-        started_at_micros: i64, active: bool,
+        &self,
+        owner: &str,
+        repo: &str,
+        runner_name: &str,
+        job_name: &str,
+        started_at_micros: i64,
+        active: bool,
     ) -> Result<Option<crate::runner::types::JobContext>> {
         const PAGE_SIZE: usize = 100;
         const MAX_PAGES: usize = 10;
@@ -532,7 +604,10 @@ impl GitHubClient {
         #[cfg(not(test))]
         let base = "https://api.github.com";
         #[cfg(test)]
-        let base = self.rerun_base.as_deref().unwrap_or("https://api.github.com");
+        let base = self
+            .rerun_base
+            .as_deref()
+            .unwrap_or("https://api.github.com");
         let url = format!("{base}/repos/{owner}/{repo}/actions/runs/{run_id}/rerun");
         let client = &self.http;
         let response = client
@@ -544,18 +619,28 @@ impl GitHubClient {
             .await
             .map_err(reqwest::Error::without_url)?;
 
-        response.error_for_status().map_err(reqwest::Error::without_url)?;
+        response
+            .error_for_status()
+            .map_err(reqwest::Error::without_url)?;
         Ok(())
     }
 
     /// Verify the local step name against the public job's actual step inventory.
     /// Worker-local ordinal numbers need not equal GitHub's public numbers.
-    pub async fn verify_job_step(&self, owner: &str, repo: &str, job_id: u64, name: &str) -> Result<()> {
+    pub async fn verify_job_step(
+        &self,
+        owner: &str,
+        repo: &str,
+        job_id: u64,
+        name: &str,
+    ) -> Result<()> {
         let route = format!("/repos/{owner}/{repo}/actions/jobs/{job_id}");
         let job: JobStepInventory = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             self.octocrab.get(&route, None::<&()>),
-        ).await.context("Timed out verifying public job step")??;
+        )
+        .await
+        .context("Timed out verifying public job step")??;
         job.verify(job_id, name)
     }
 
@@ -605,7 +690,9 @@ impl GitHubClient {
             .await
             .map_err(reqwest::Error::without_url)?;
 
-        let response = response.error_for_status().map_err(reqwest::Error::without_url)?;
+        let response = response
+            .error_for_status()
+            .map_err(reqwest::Error::without_url)?;
         let bytes = read_bounded_response(response, 2 * 1024 * 1024, "Job annotations").await?;
         extract_annotation_message(std::str::from_utf8(&bytes)?)
     }
@@ -620,11 +707,17 @@ async fn read_bounded_response(
     kind: &str,
 ) -> Result<Vec<u8>> {
     anyhow::ensure!(
-        !response.content_length().is_some_and(|size| size > limit as u64),
+        !response
+            .content_length()
+            .is_some_and(|size| size > limit as u64),
         "{kind} exceeds retrieval limit ({limit} bytes)"
     );
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(reqwest::Error::without_url)? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
         anyhow::ensure!(
             chunk.len() <= limit.saturating_sub(bytes.len()),
             "{kind} exceeds retrieval limit ({limit} bytes)"
@@ -951,20 +1044,30 @@ mod tests {
     #[tokio::test]
     async fn annotation_body_limit_applies_to_streamed_bytes() {
         use axum::{body::Body, response::Response, routing::get, Router};
-        let app = Router::new().route("/", get(|| async {
-            let stream = futures::stream::iter([
-                Ok::<_, std::io::Error>("1234"),
-                Ok::<_, std::io::Error>("5678"),
-            ]);
-            Response::new(Body::from_stream(stream))
-        }));
+        let app = Router::new().route(
+            "/",
+            get(|| async {
+                let stream = futures::stream::iter([
+                    Ok::<_, std::io::Error>("1234"),
+                    Ok::<_, std::io::Error>("5678"),
+                ]);
+                Response::new(Body::from_stream(stream))
+            }),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let response = reqwest::get(format!("http://{address}/")).await.unwrap();
-        assert!(read_bounded_response(response, 7, "fixture").await.unwrap_err().to_string().contains("exceeds retrieval limit"));
+        assert!(read_bounded_response(response, 7, "fixture")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds retrieval limit"));
         let response = reqwest::get(format!("http://{address}/")).await.unwrap();
-        assert_eq!(read_bounded_response(response, 8, "fixture").await.unwrap(), b"12345678");
+        assert_eq!(
+            read_bounded_response(response, 8, "fixture").await.unwrap(),
+            b"12345678"
+        );
         task.abort();
     }
 

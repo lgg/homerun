@@ -71,7 +71,13 @@ export function useScan() {
   }, []);
 
   const finishIfIdle = useCallback(async () => {
-    if (!scanningRef.current || launchPending.current || activeScanIds.current.size > 0 || finishing.current) return;
+    if (
+      !scanningRef.current ||
+      launchPending.current ||
+      activeScanIds.current.size > 0 ||
+      finishing.current
+    )
+      return;
     const generation = scanGeneration.current;
     finishing.current = true;
     await refreshResults();
@@ -231,7 +237,9 @@ export function useScan() {
           const failures = results.filter((result) => result.status === "rejected");
           if (failures.length > 0 && ownsScan()) {
             setScanError((current) =>
-              [current, `Failed to cancel ${failures.length} scan operation(s).`].filter(Boolean).join("\n"),
+              [current, `Failed to cancel ${failures.length} scan operation(s).`]
+                .filter(Boolean)
+                .join("\n"),
             );
           }
         }
@@ -265,9 +273,16 @@ export function useScan() {
     if (ids.length === 0) return;
     const results = await Promise.allSettled(ids.map((id) => api.cancelScan(id)));
     const failures = results.filter((result) => result.status === "rejected");
-    if (failures.length > 0 && mounted.current && generation === scanGeneration.current && scanningRef.current) {
+    if (
+      failures.length > 0 &&
+      mounted.current &&
+      generation === scanGeneration.current &&
+      scanningRef.current
+    ) {
       setScanError((current) =>
-        [current, `Failed to cancel ${failures.length} scan operation(s).`].filter(Boolean).join("\n"),
+        [current, `Failed to cancel ${failures.length} scan operation(s).`]
+          .filter(Boolean)
+          .join("\n"),
       );
     }
   }, []);

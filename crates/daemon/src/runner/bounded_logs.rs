@@ -55,7 +55,10 @@ pub(super) async fn read_line<R: AsyncBufRead + Unpin>(
     if overflow {
         line.push_str(TRUNCATED);
     }
-    Ok(Some((limit_line(line), terminated && !overflow && valid_utf8)))
+    Ok(Some((
+        limit_line(line),
+        terminated && !overflow && valid_utf8,
+    )))
 }
 
 fn size(entry: &LogEntry) -> usize {
@@ -75,10 +78,14 @@ pub(super) fn insert(
     let mut count: usize = logs.values().map(VecDeque::len).sum();
     let mut bytes: usize = logs.values().flatten().map(size).sum();
     while count > MAX_BUFFER_ENTRIES || bytes > MAX_BUFFER_BYTES {
-        let Some(oldest) = logs.iter()
+        let Some(oldest) = logs
+            .iter()
             .filter_map(|(id, queue)| queue.front().map(|entry| (id, entry.timestamp)))
             .min_by_key(|(_, timestamp)| *timestamp)
-            .map(|(id, _)| id.clone()) else { break; };
+            .map(|(id, _)| id.clone())
+        else {
+            break;
+        };
         let queue = logs.get_mut(&oldest).expect("selected queue exists");
         if let Some(entry) = queue.pop_front() {
             count -= 1;
@@ -103,14 +110,20 @@ mod tests {
         assert!(!complete);
         assert!(line.len() <= MAX_LINE_BYTES);
         assert!(line.ends_with(TRUNCATED));
-        assert_eq!(read_line(&mut reader).await.unwrap(), Some(("next".into(), true)));
+        assert_eq!(
+            read_line(&mut reader).await.unwrap(),
+            Some(("next".into(), true))
+        );
         assert!(read_line(&mut reader).await.unwrap().is_none());
     }
 
     #[tokio::test]
     async fn unterminated_record_is_not_a_control_event() {
         let mut reader = tokio::io::BufReader::new(&b"Running job: fake"[..]);
-        assert_eq!(read_line(&mut reader).await.unwrap(), Some(("Running job: fake".into(), false)));
+        assert_eq!(
+            read_line(&mut reader).await.unwrap(),
+            Some(("Running job: fake".into(), false))
+        );
         assert!(read_line(&mut reader).await.unwrap().is_none());
     }
 
@@ -118,12 +131,16 @@ mod tests {
     fn global_budget_applies_across_runners() {
         let mut logs = HashMap::new();
         for index in 0..(MAX_BUFFER_BYTES / MAX_LINE_BYTES + 100) {
-            insert(&mut logs, LogEntry {
-                runner_id: index.to_string(),
-                timestamp: chrono::Utc::now(),
-                line: "x".repeat(MAX_LINE_BYTES),
-                stream: "stdout".into(),
-            }, 500);
+            insert(
+                &mut logs,
+                LogEntry {
+                    runner_id: index.to_string(),
+                    timestamp: chrono::Utc::now(),
+                    line: "x".repeat(MAX_LINE_BYTES),
+                    stream: "stdout".into(),
+                },
+                500,
+            );
         }
         assert!(logs.values().flatten().map(size).sum::<usize>() <= MAX_BUFFER_BYTES);
         assert!(logs.values().all(|queue| !queue.is_empty()));

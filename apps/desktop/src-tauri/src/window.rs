@@ -268,7 +268,11 @@ pub fn hide_all_windows(app: &AppHandle) -> Result<(), String> {
             }
         }
     }
-    if failures.is_empty() { Ok(()) } else { Err(failures.join("; ")) }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
 }
 
 /// Keep the source visible unless activation of the destination succeeded.
@@ -397,13 +401,28 @@ fn tray_position(
     let (x, y) = if i64::from(center_x) < i64::from(area.x) {
         (i64::from(area.x), center_y - i64::from(panel.height) / 2)
     } else if i64::from(center_x) >= area.right() {
-        (area.right() - i64::from(panel.width), center_y - i64::from(panel.height) / 2)
+        (
+            area.right() - i64::from(panel.width),
+            center_y - i64::from(panel.height) / 2,
+        )
     } else {
         (i64::from(center_x) - i64::from(panel.width) / 2, y)
     };
     PhysicalPosition::new(
-        clamp_axis(x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32, panel.width, area.x, area.width, 0),
-        clamp_axis(y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32, panel.height, area.y, area.height, 0),
+        clamp_axis(
+            x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            panel.width,
+            area.x,
+            area.width,
+            0,
+        ),
+        clamp_axis(
+            y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            panel.height,
+            area.y,
+            area.height,
+            0,
+        ),
     )
 }
 
@@ -421,15 +440,22 @@ fn position_near_tray(
     tray_bottom_y: i32,
 ) -> Result<(), String> {
     let center_y = (f64::from(tray_top_y) + f64::from(tray_bottom_y)) / 2.0;
-    let monitor = win.monitor_from_point(f64::from(tray_center_x), center_y)
+    let monitor = win
+        .monitor_from_point(f64::from(tray_center_x), center_y)
         .map_err(|e| e.to_string())?
         .or(win.primary_monitor().map_err(|e| e.to_string())?)
         .ok_or_else(|| "No monitor available for tray panel".to_string())?;
     let area = work_area_rect(&monitor);
     let panel = tray_panel_size(area, monitor.scale_factor());
     win.set_size(panel).map_err(|e| e.to_string())?;
-    win.set_position(tray_position(area, panel, tray_center_x, tray_top_y, tray_bottom_y))
-        .map_err(|e| e.to_string())?;
+    win.set_position(tray_position(
+        area,
+        panel,
+        tray_center_x,
+        tray_top_y,
+        tray_bottom_y,
+    ))
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -510,27 +536,65 @@ mod transition_regressions {
         let hidden = std::cell::Cell::new(false);
         assert!(switch_visible_window(
             || Err("focus failed".into()),
-            || { hidden.set(true); Ok(()) },
-        ).is_err());
+            || {
+                hidden.set(true);
+                Ok(())
+            },
+        )
+        .is_err());
         assert!(!hidden.get());
-        switch_visible_window(|| Ok(()), || { hidden.set(true); Ok(()) }).unwrap();
+        switch_visible_window(
+            || Ok(()),
+            || {
+                hidden.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
         assert!(hidden.get());
     }
 
     #[test]
     fn side_taskbars_anchor_panel_at_icon_height_and_inside_work_area() {
-        let area = ScreenRect { x: -1800, y: -100, width: 1680, height: 1000 };
+        let area = ScreenRect {
+            x: -1800,
+            y: -100,
+            width: 1680,
+            height: 1000,
+        };
         let panel = tray_panel_size(area, 1.5);
         assert_eq!(panel, PhysicalSize::new(450, 300));
-        assert_eq!(tray_position(area, panel, -1850, 400, 440), PhysicalPosition::new(-1800, 270));
-        assert_eq!(tray_position(area, panel, -60, 400, 440), PhysicalPosition::new(-570, 270));
+        assert_eq!(
+            tray_position(area, panel, -1850, 400, 440),
+            PhysicalPosition::new(-1800, 270)
+        );
+        assert_eq!(
+            tray_position(area, panel, -60, 400, 440),
+            PhysicalPosition::new(-570, 270)
+        );
         assert_eq!(tray_panel_size(area, 1.0), PhysicalSize::new(300, 200));
-        assert_eq!(tray_panel_size(ScreenRect { x: 0, y: 0, width: 100, height: 80 }, 2.0), PhysicalSize::new(100, 80));
+        assert_eq!(
+            tray_panel_size(
+                ScreenRect {
+                    x: 0,
+                    y: 0,
+                    width: 100,
+                    height: 80
+                },
+                2.0
+            ),
+            PhysicalSize::new(100, 80)
+        );
     }
 
     #[test]
     fn tray_panel_clamps_to_monitor_work_area() {
-        let area = ScreenRect { x: -1920, y: -100, width: 1920, height: 1040 };
+        let area = ScreenRect {
+            x: -1920,
+            y: -100,
+            width: 1920,
+            height: 1040,
+        };
         let panel = PhysicalSize::new(450, 300);
         let bottom = tray_position(area, panel, -10, 940, 980);
         assert_eq!(bottom, PhysicalPosition::new(-450, 640));

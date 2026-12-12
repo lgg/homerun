@@ -42,9 +42,12 @@ fn install_plist_transactionally(
             Ok(())
         })();
         if let Err(rollback) = rollback {
-            anyhow::bail!("LaunchAgent installation failed: {error:#}; rollback uncertain: {rollback:#}");
+            anyhow::bail!(
+                "LaunchAgent installation failed: {error:#}; rollback uncertain: {rollback:#}"
+            );
         }
-        return Err(error).context("LaunchAgent installation failed; previous configuration restored");
+        return Err(error)
+            .context("LaunchAgent installation failed; previous configuration restored");
     }
     Ok(())
 }
@@ -62,9 +65,16 @@ fn launch_agent_pid(output: &str, label: &str) -> anyhow::Result<Option<Option<u
     let mut found = None;
     for line in output.lines() {
         let fields: Vec<_> = line.split_whitespace().collect();
-        if fields.last() != Some(&label) { continue; }
-        anyhow::ensure!(fields.len() == 3 && found.is_none(), "Ambiguous LaunchAgent state");
-        let pid = if fields[0] == "-" { None } else {
+        if fields.last() != Some(&label) {
+            continue;
+        }
+        anyhow::ensure!(
+            fields.len() == 3 && found.is_none(),
+            "Ambiguous LaunchAgent state"
+        );
+        let pid = if fields[0] == "-" {
+            None
+        } else {
             let pid = fields[0].parse::<u32>()?;
             anyhow::ensure!(pid > 0, "Invalid LaunchAgent PID");
             Some(pid)
@@ -93,10 +103,17 @@ mod macos {
         use std::os::unix::fs::OpenOptionsExt;
         let path = plist_path()?.with_extension("lock");
         std::fs::create_dir_all(path.parent().context("Missing LaunchAgent directory")?)?;
-        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
-            .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(std::io::Error::last_os_error()).context("Another LaunchAgent operation is in progress");
+            return Err(std::io::Error::last_os_error())
+                .context("Another LaunchAgent operation is in progress");
         }
         Ok(file)
     }
@@ -191,8 +208,14 @@ mod macos {
 
     fn loaded_pid() -> Result<Option<Option<u32>>> {
         let output = std::process::Command::new("/bin/launchctl")
-            .arg("list").output().context("Failed to enumerate launchd services")?;
-        anyhow::ensure!(output.status.success(), "Cannot enumerate launchd services: {}", output.status);
+            .arg("list")
+            .output()
+            .context("Failed to enumerate launchd services")?;
+        anyhow::ensure!(
+            output.status.success(),
+            "Cannot enumerate launchd services: {}",
+            output.status
+        );
         launch_agent_pid(&String::from_utf8(output.stdout)?, PLIST_LABEL)
     }
 
@@ -201,14 +224,21 @@ mod macos {
     }
 
     fn unload_loaded() -> Result<()> {
-        let Some(pid) = loaded_pid()? else { return Ok(()); };
+        let Some(pid) = loaded_pid()? else {
+            return Ok(());
+        };
         // launchctl would terminate this process before it could remove the
         // plist or report a verified result. An external helper must own it.
         anyhow::ensure!(pid != Some(std::process::id()),
             "Cannot unload this daemon's own LaunchAgent; run homerund --uninstall-service from another process");
         let status = std::process::Command::new("/bin/launchctl")
-            .args(["remove", PLIST_LABEL]).status().context("Failed to unload LaunchAgent")?;
-        anyhow::ensure!(!is_loaded()?, "LaunchAgent still loaded after unload: {status}");
+            .args(["remove", PLIST_LABEL])
+            .status()
+            .context("Failed to unload LaunchAgent")?;
+        anyhow::ensure!(
+            !is_loaded()?,
+            "LaunchAgent still loaded after unload: {status}"
+        );
         Ok(())
     }
 
@@ -223,7 +253,10 @@ mod macos {
             Err(error) => return Err(error).context("Failed to remove LaunchAgent plist"),
         }
         crate::persistence::sync_parent(&path)?;
-        anyhow::ensure!(!try_is_daemon_installed()?, "LaunchAgent removal not confirmed");
+        anyhow::ensure!(
+            !try_is_daemon_installed()?,
+            "LaunchAgent removal not confirmed"
+        );
         tracing::info!("Daemon service uninstalled");
         Ok(())
     }
@@ -389,10 +422,23 @@ mod tests {
     #[test]
     fn launch_agent_pid_distinguishes_loaded_waiting_and_absent() {
         let label = "com.homerun.daemon";
-        assert_eq!(launch_agent_pid("PID\tStatus\tLabel\n123\t0\tcom.homerun.daemon\n", label).unwrap(), Some(Some(123)));
-        assert_eq!(launch_agent_pid("-\t0\tcom.homerun.daemon\n", label).unwrap(), Some(None));
-        assert_eq!(launch_agent_pid("123\t0\tcom.homerun.daemon.other\n", label).unwrap(), None);
-        assert!(launch_agent_pid("123 0 com.homerun.daemon\n124 0 com.homerun.daemon\n", label).is_err());
+        assert_eq!(
+            launch_agent_pid("PID\tStatus\tLabel\n123\t0\tcom.homerun.daemon\n", label).unwrap(),
+            Some(Some(123))
+        );
+        assert_eq!(
+            launch_agent_pid("-\t0\tcom.homerun.daemon\n", label).unwrap(),
+            Some(None)
+        );
+        assert_eq!(
+            launch_agent_pid("123\t0\tcom.homerun.daemon.other\n", label).unwrap(),
+            None
+        );
+        assert!(launch_agent_pid(
+            "123 0 com.homerun.daemon\n124 0 com.homerun.daemon\n",
+            label
+        )
+        .is_err());
         assert!(launch_agent_pid("invalid 0 com.homerun.daemon\n", label).is_err());
     }
 
@@ -402,7 +448,9 @@ mod tests {
         let path = dir.path().join("agent.plist");
         std::fs::write(&path, b"old").unwrap();
         let result = install_plist_transactionally(
-            &path, b"new", || Ok(false),
+            &path,
+            b"new",
+            || Ok(false),
             || anyhow::bail!("load failed"),
             || panic!("unloaded service must not be unloaded"),
         );
@@ -415,13 +463,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("agent.plist");
         assert!(install_plist_transactionally(
-            &path, b"new", || Ok(false), || anyhow::bail!("load failed"), || Ok(())
-        ).is_err());
+            &path,
+            b"new",
+            || Ok(false),
+            || anyhow::bail!("load failed"),
+            || Ok(())
+        )
+        .is_err());
         assert!(!path.exists());
         std::fs::write(&path, b"old").unwrap();
         assert!(install_plist_transactionally(
-            &path, b"new", || Ok(true), || panic!("already loaded"), || Ok(())
-        ).is_err());
+            &path,
+            b"new",
+            || Ok(true),
+            || panic!("already loaded"),
+            || Ok(())
+        )
+        .is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
     }
 

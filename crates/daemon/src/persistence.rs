@@ -27,11 +27,24 @@ pub(crate) fn replace_path(source: &Path, destination: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
         let source: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
         let destination: Vec<u16> = destination.as_os_str().encode_wide().chain([0]).collect();
-        anyhow::ensure!(!source[..source.len()-1].contains(&0) && !destination[..destination.len()-1].contains(&0), "Invalid persistence path");
-        if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
+        anyhow::ensure!(
+            !source[..source.len() - 1].contains(&0)
+                && !destination[..destination.len() - 1].contains(&0),
+            "Invalid persistence path"
+        );
+        if unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        } == 0
+        {
             return Err(std::io::Error::last_os_error().into());
         }
     }
@@ -44,8 +57,12 @@ pub(crate) fn replace_path(source: &Path, destination: &Path) -> Result<()> {
 pub(crate) fn sync_parent(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        let parent = path.parent().context("Persistence path has no parent directory")?;
-        File::open(parent)?.sync_all().context("Cannot sync persistence directory")?;
+        let parent = path
+            .parent()
+            .context("Persistence path has no parent directory")?;
+        File::open(parent)?
+            .sync_all()
+            .context("Cannot sync persistence directory")?;
     }
     #[cfg(not(unix))]
     let _ = path;

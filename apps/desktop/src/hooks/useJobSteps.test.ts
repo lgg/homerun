@@ -60,16 +60,24 @@ describe("useJobSteps", () => {
     const first: StepsResponse = {
       job_name: "Old job",
       steps_discovered: 1,
-      steps: [{ number: 1, name: "Old step", status: "running", started_at: null, completed_at: null }],
+      steps: [
+        { number: 1, name: "Old step", status: "running", started_at: null, completed_at: null },
+      ],
     };
     let finishNew!: (data: StepsResponse) => void;
     mockedApi.getRunnerSteps.mockResolvedValueOnce(first).mockReturnValueOnce(
-      new Promise<StepsResponse>((resolve) => { finishNew = resolve; }),
+      new Promise<StepsResponse>((resolve) => {
+        finishNew = resolve;
+      }),
     );
-    mockedApi.getStepLogs.mockResolvedValue({ step_number: 1, step_name: "Old step", lines: ["old"] });
-    const { result, rerender, unmount } = renderHook(
-      ({ id }) => useJobSteps(id, true), { initialProps: { id: "runner-1" } },
-    );
+    mockedApi.getStepLogs.mockResolvedValue({
+      step_number: 1,
+      step_name: "Old step",
+      lines: ["old"],
+    });
+    const { result, rerender, unmount } = renderHook(({ id }) => useJobSteps(id, true), {
+      initialProps: { id: "runner-1" },
+    });
     await waitFor(() => expect(result.current.jobName).toBe("Old job"));
     act(() => result.current.toggleStep(1));
     await waitFor(() => expect(result.current.stepLogs[1]).toEqual(["old"]));
@@ -87,10 +95,13 @@ describe("useJobSteps", () => {
     const job: StepsResponse = {
       job_name: "Same job",
       steps_discovered: 1,
-      steps: [{ number: 1, name: "Build", status: "succeeded", started_at: null, completed_at: null }],
+      steps: [
+        { number: 1, name: "Build", status: "succeeded", started_at: null, completed_at: null },
+      ],
     };
     mockedApi.getRunnerSteps.mockResolvedValue(job);
-    mockedApi.getStepLogs.mockResolvedValueOnce({ step_number: 1, step_name: "Build", lines: ["first"] })
+    mockedApi.getStepLogs
+      .mockResolvedValueOnce({ step_number: 1, step_name: "Build", lines: ["first"] })
       .mockResolvedValueOnce({ step_number: 1, step_name: "Build", lines: ["second"] });
     const { result, rerender, unmount } = renderHook(
       ({ execution }) => useJobSteps("runner-1", true, execution),

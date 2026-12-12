@@ -333,7 +333,9 @@ function LastJobSummary({ runner }: { runner: RunnerInfo }) {
       <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{nameDisplay}</span>
       <span style={{ flexShrink: 0, opacity: 0.5 }}>&middot;</span>
       <span style={{ flexShrink: 0 }}>{formatDuration(job.duration_secs)}</span>
-      {job.run_attempt != null && job.run_attempt > 1 && <span style={{ flexShrink: 0 }}>Attempt {job.run_attempt}</span>}
+      {job.run_attempt != null && job.run_attempt > 1 && (
+        <span style={{ flexShrink: 0 }}>Attempt {job.run_attempt}</span>
+      )}
     </div>
   );
 }

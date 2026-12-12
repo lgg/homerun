@@ -73,19 +73,23 @@ export function useRunners() {
     const existing = actionPromises.current.get(id);
     if (existing) {
       if (existing.action === action) return existing.promise as Promise<T>;
-      return Promise.reject(new Error(`Cannot ${action}: ${existing.action} is already in progress`));
+      return Promise.reject(
+        new Error(`Cannot ${action}: ${existing.action} is already in progress`),
+      );
     }
 
     setPendingActions((previous) => new Set(previous).add(id));
     // Reserve before invoking even a synchronously throwing operation.
-    const promise = Promise.resolve().then(operation).finally(() => {
-      actionPromises.current.delete(id);
-      setPendingActions((previous) => {
-        const next = new Set(previous);
-        next.delete(id);
-        return next;
+    const promise = Promise.resolve()
+      .then(operation)
+      .finally(() => {
+        actionPromises.current.delete(id);
+        setPendingActions((previous) => {
+          const next = new Set(previous);
+          next.delete(id);
+          return next;
+        });
       });
-    });
     actionPromises.current.set(id, { action, promise });
     return promise;
   }, []);

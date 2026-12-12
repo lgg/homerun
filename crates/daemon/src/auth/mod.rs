@@ -173,7 +173,10 @@ impl AuthManager {
             if !self.is_current_attempt(generation) {
                 return Ok(());
             }
-            self.credentials.get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).await.map_err(|_| AuthFailure::Storage)?
+            self.credentials
+                .get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
+                .await
+                .map_err(|_| AuthFailure::Storage)?
         };
         let Some(token) = token else {
             return Ok(());
@@ -210,7 +213,10 @@ impl AuthManager {
         if !self.is_current_attempt(generation) {
             return Err(AuthFailure::Superseded.into());
         }
-        self.credentials.store(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, token).await.map_err(|_| AuthFailure::Storage)?;
+        self.credentials
+            .store(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, token)
+            .await
+            .map_err(|_| AuthFailure::Storage)?;
         *self.state.write().await = Some(AuthState {
             token: token.to_string(),
             user: user.clone(),
@@ -223,7 +229,10 @@ impl AuthManager {
         let _commit = self.commit_lock.lock().await;
         self.begin_auth_attempt();
         *self.pending_device_flow.lock().await = None;
-        self.credentials.delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).await.map_err(|_| AuthFailure::Storage)?;
+        self.credentials
+            .delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
+            .await
+            .map_err(|_| AuthFailure::Storage)?;
         *self.state.write().await = None;
         Ok(())
     }
@@ -236,7 +245,10 @@ impl AuthManager {
         }
         // Do not supersede a newer login that is still being validated.
         *self.state.write().await = None;
-        self.credentials.delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).await.map_err(|_| AuthFailure::Storage)?;
+        self.credentials
+            .delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
+            .await
+            .map_err(|_| AuthFailure::Storage)?;
         Ok(true)
     }
 
@@ -286,12 +298,15 @@ impl AuthManager {
         }
 
         let mut flow: DeviceFlowResponse = response.json().await?;
-        let deadline = requested_at + std::time::Duration::from_secs(effective_device_flow_expiry(flow.expires_in));
+        let deadline = requested_at
+            + std::time::Duration::from_secs(effective_device_flow_expiry(flow.expires_in));
         let _commit = self.commit_lock.lock().await;
         if !self.is_current_attempt(generation) {
             return Err(AuthFailure::Superseded.into());
         }
-        flow.expires_in = deadline.saturating_duration_since(tokio::time::Instant::now()).as_secs();
+        flow.expires_in = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .as_secs();
         if flow.device_code.is_empty() || flow.interval == 0 {
             return Err(AuthFailure::Upstream.into());
         }
@@ -312,9 +327,7 @@ impl AuthManager {
     async fn claim_device_flow(&self, device_code: &str) -> Result<PendingDeviceFlow> {
         let _commit = self.commit_lock.lock().await;
         let mut pending = self.pending_device_flow.lock().await;
-        let flow = pending
-            .as_ref()
-            .ok_or(AuthFailure::Superseded)?;
+        let flow = pending.as_ref().ok_or(AuthFailure::Superseded)?;
         if flow.code != device_code || !self.is_current_attempt(flow.generation) {
             return Err(AuthFailure::Superseded.into());
         }
@@ -322,13 +335,12 @@ impl AuthManager {
             *pending = None;
             return Err(AuthFailure::Expired.into());
         }
-        pending
-            .take()
-            .ok_or_else(|| AuthFailure::Superseded.into())
+        pending.take().ok_or_else(|| AuthFailure::Superseded.into())
     }
 
     pub async fn poll_device_flow(&self, device_code: &str, _interval: u64) -> Result<GitHubUser> {
-        self.poll_device_flow_at(device_code, ACCESS_TOKEN_URL).await
+        self.poll_device_flow_at(device_code, ACCESS_TOKEN_URL)
+            .await
     }
 
     async fn poll_device_flow_at(&self, device_code: &str, endpoint: &str) -> Result<GitHubUser> {
@@ -380,21 +392,22 @@ impl AuthManager {
             }
 
             if let Some(token) = poll.access_token {
-                let user = tokio::time::timeout_at(
-                    deadline,
-                    self.validate_token(&token),
-                )
-                .await
-                .map_err(|_| AuthFailure::Expired)??;
+                let user = tokio::time::timeout_at(deadline, self.validate_token(&token))
+                    .await
+                    .map_err(|_| AuthFailure::Expired)??;
                 let _commit = tokio::time::timeout_at(deadline, self.commit_lock.lock())
-                    .await.map_err(|_| AuthFailure::Expired)?;
+                    .await
+                    .map_err(|_| AuthFailure::Expired)?;
                 if tokio::time::Instant::now() >= deadline {
                     return Err(AuthFailure::Expired.into());
                 }
                 if !self.is_current_attempt(generation) {
                     return Err(AuthFailure::Superseded.into());
                 }
-                self.credentials.store(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, &token).await.map_err(|_| AuthFailure::Storage)?;
+                self.credentials
+                    .store(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, &token)
+                    .await
+                    .map_err(|_| AuthFailure::Storage)?;
                 tracing::info!("Token stored in the HomeRun credential store");
                 *self.state.write().await = Some(AuthState {
                     token,
@@ -435,17 +448,19 @@ impl AuthManager {
         }
         let octocrab = octocrab::Octocrab::builder()
             .personal_token(token.to_string())
-            .build().map_err(|_| AuthFailure::InvalidCredential)?;
+            .build()
+            .map_err(|_| AuthFailure::InvalidCredential)?;
         let user = tokio::time::timeout(
             std::time::Duration::from_secs(20),
             octocrab.current().user(),
         )
-        .await.map_err(|_| AuthFailure::Timeout)?
-        .map_err(|error| {
-            match &error {
-                octocrab::Error::GitHub { source, .. } if source.status_code.as_u16() == 401 => AuthFailure::InvalidCredential,
-                _ => AuthFailure::Upstream,
+        .await
+        .map_err(|_| AuthFailure::Timeout)?
+        .map_err(|error| match &error {
+            octocrab::Error::GitHub { source, .. } if source.status_code.as_u16() == 401 => {
+                AuthFailure::InvalidCredential
             }
+            _ => AuthFailure::Upstream,
         })?;
         Ok(GitHubUser {
             login: user.login,
@@ -582,9 +597,19 @@ mod tests {
     async fn test_login_with_invalid_pat_leaves_state_unauthenticated() {
         let manager = AuthManager::new();
         let error = manager.login_with_pat("invalid").await.unwrap_err();
-        assert_eq!(error.downcast_ref::<AuthFailure>(), Some(&AuthFailure::InvalidCredential));
+        assert_eq!(
+            error.downcast_ref::<AuthFailure>(),
+            Some(&AuthFailure::InvalidCredential)
+        );
         assert!(!manager.status().await.authenticated);
-        assert_eq!(manager.credentials.get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).await.unwrap(), None);
+        assert_eq!(
+            manager
+                .credentials
+                .get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     /// Validate that `validate_token` (indirectly via login_with_pat) returns
@@ -592,14 +617,31 @@ mod tests {
     #[tokio::test]
     async fn failed_secure_store_mutations_preserve_confirmed_auth() {
         let manager = AuthManager::new();
-        *manager.validation.lock().await = Ok(GitHubUser { login: "test".into(), avatar_url: String::new() });
+        *manager.validation.lock().await = Ok(GitHubUser {
+            login: "test".into(),
+            avatar_url: String::new(),
+        });
         manager.login_with_pat("first").await.unwrap();
-        manager.credentials.fail_writes.store(true, Ordering::SeqCst);
+        manager
+            .credentials
+            .fail_writes
+            .store(true, Ordering::SeqCst);
         let error = manager.login_with_pat("replacement").await.unwrap_err();
-        assert_eq!(error.downcast_ref::<AuthFailure>(), Some(&AuthFailure::Storage));
+        assert_eq!(
+            error.downcast_ref::<AuthFailure>(),
+            Some(&AuthFailure::Storage)
+        );
         assert!(manager.logout().await.is_err());
         assert_eq!(manager.token().await.as_deref(), Some("first"));
-        assert_eq!(manager.credentials.get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).await.unwrap().as_deref(), Some("first"));
+        assert_eq!(
+            manager
+                .credentials
+                .get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("first")
+        );
     }
 
     #[tokio::test]
@@ -709,23 +751,44 @@ mod tests {
         let received = Arc::new(tokio::sync::Notify::new());
         let signal = received.clone();
         let server = tokio::spawn(async move {
-            axum::serve(listener, Router::new().route("/", post(move || {
-                let signal = signal.clone();
-                async move {
-                    signal.notify_one();
-                    std::future::pending::<()>().await;
-                    axum::Json(serde_json::json!({"access_token": "fixture"}))
-                }
-            }))).await.unwrap();
+            axum::serve(
+                listener,
+                Router::new().route(
+                    "/",
+                    post(move || {
+                        let signal = signal.clone();
+                        async move {
+                            signal.notify_one();
+                            std::future::pending::<()>().await;
+                            axum::Json(serde_json::json!({"access_token": "fixture"}))
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
         });
         let endpoint = format!("http://{address}");
         let m = manager.clone();
         let task = tokio::spawn(async move { m.poll_device_flow_at("fixture", &endpoint).await });
-        tokio::time::timeout(std::time::Duration::from_secs(2), received.notified()).await.unwrap();
-        let result = tokio::time::timeout(std::time::Duration::from_secs(4), task).await.unwrap().unwrap();
-        assert_eq!(result.unwrap_err().downcast_ref::<AuthFailure>(), Some(&AuthFailure::Expired));
+        tokio::time::timeout(std::time::Duration::from_secs(2), received.notified())
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(4), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<AuthFailure>(),
+            Some(&AuthFailure::Expired)
+        );
         assert!(!manager.status().await.authenticated);
-        assert!(manager.credentials.get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).await.unwrap().is_none());
+        assert!(manager
+            .credentials
+            .get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
+            .await
+            .unwrap()
+            .is_none());
         server.abort();
     }
 
@@ -733,9 +796,18 @@ mod tests {
     async fn device_poll_maps_denial_expiry_and_success_from_real_http() {
         use axum::{routing::post, Router};
         for (body, expected) in [
-            (serde_json::json!({"error":"access_denied"}), Some(AuthFailure::Denied)),
-            (serde_json::json!({"error":"expired_token"}), Some(AuthFailure::Expired)),
-            (serde_json::json!({"error":"unknown"}), Some(AuthFailure::Upstream)),
+            (
+                serde_json::json!({"error":"access_denied"}),
+                Some(AuthFailure::Denied),
+            ),
+            (
+                serde_json::json!({"error":"expired_token"}),
+                Some(AuthFailure::Expired),
+            ),
+            (
+                serde_json::json!({"error":"unknown"}),
+                Some(AuthFailure::Upstream),
+            ),
             (serde_json::json!({"access_token":"synthetic"}), None),
         ] {
             let manager = AuthManager::new();
@@ -743,20 +815,41 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let server = tokio::spawn(async move {
-                axum::serve(listener, Router::new().route("/", post(move || {
-                    let body = body.clone();
-                    async move { axum::Json(body) }
-                }))).await.unwrap();
+                axum::serve(
+                    listener,
+                    Router::new().route(
+                        "/",
+                        post(move || {
+                            let body = body.clone();
+                            async move { axum::Json(body) }
+                        }),
+                    ),
+                )
+                .await
+                .unwrap();
             });
-            let result = manager.poll_device_flow_at("fixture", &format!("http://{addr}")).await;
+            let result = manager
+                .poll_device_flow_at("fixture", &format!("http://{addr}"))
+                .await;
             match expected {
                 Some(error) => {
-                    assert_eq!(result.unwrap_err().downcast_ref::<AuthFailure>(), Some(&error));
+                    assert_eq!(
+                        result.unwrap_err().downcast_ref::<AuthFailure>(),
+                        Some(&error)
+                    );
                     assert!(!manager.status().await.authenticated);
                 }
                 None => {
                     assert_eq!(result.unwrap().login, "fixture");
-                    assert_eq!(manager.credentials.get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).await.unwrap().as_deref(), Some("synthetic"));
+                    assert_eq!(
+                        manager
+                            .credentials
+                            .get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
+                            .await
+                            .unwrap()
+                            .as_deref(),
+                        Some("synthetic")
+                    );
                 }
             }
             server.abort();

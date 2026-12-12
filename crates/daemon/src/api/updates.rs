@@ -37,19 +37,43 @@ fn compare_versions(
         Err(error) => (None, Some(error)),
     };
     for runner in &mut runners {
-        runner.update_available = runner.installed.as_deref().zip(latest.as_deref())
+        runner.update_available = runner
+            .installed
+            .as_deref()
+            .zip(latest.as_deref())
             .map(|(installed, latest)| updater::is_newer_runner_version(installed, latest));
     }
-    let current = runners.first().and_then(|first| first.installed.clone())
-        .filter(|version| runners.iter().all(|runner| runner.installed.as_ref() == Some(version)));
-    let update_available = if runners.iter().any(|runner| runner.update_available == Some(true)) {
+    let current = runners
+        .first()
+        .and_then(|first| first.installed.clone())
+        .filter(|version| {
+            runners
+                .iter()
+                .all(|runner| runner.installed.as_ref() == Some(version))
+        });
+    let update_available = if runners
+        .iter()
+        .any(|runner| runner.update_available == Some(true))
+    {
         Some(true)
-    } else if !runners.is_empty() && runners.iter().all(|runner| runner.update_available == Some(false)) {
+    } else if !runners.is_empty()
+        && runners
+            .iter()
+            .all(|runner| runner.update_available == Some(false))
+    {
         Some(false)
     } else {
         None
     };
-    UpdateCheckResponse { update_available, current, cached, latest, latest_error, runners, verified_caches: Vec::new() }
+    UpdateCheckResponse {
+        update_available,
+        current,
+        cached,
+        latest,
+        latest_error,
+        runners,
+        verified_caches: Vec::new(),
+    }
 }
 
 pub async fn check_updates(
@@ -60,18 +84,22 @@ pub async fn check_updates(
     let (cached, verified_caches, mut versions) = tokio::task::spawn_blocking(move || {
         let cached = updater::try_read_cached_version(&cache_dir)?;
         let verified_caches = crate::runner::binary::verified_cache_inventory(&cache_dir)?;
-        let versions: Vec<_> = runners.into_iter().map(|runner| {
-            let (installed, error) = match updater::installed_runner_version(&runner.config.work_dir) {
-                Ok(version) => (version, None),
-                Err(error) => (None, Some(error.to_string())),
-            };
-            RunnerVersionStatus {
-                runner_id: runner.config.id,
-                installed,
-                update_available: None,
-                error,
-            }
-        }).collect();
+        let versions: Vec<_> = runners
+            .into_iter()
+            .map(|runner| {
+                let (installed, error) =
+                    match updater::installed_runner_version(&runner.config.work_dir) {
+                        Ok(version) => (version, None),
+                        Err(error) => (None, Some(error.to_string())),
+                    };
+                RunnerVersionStatus {
+                    runner_id: runner.config.id,
+                    installed,
+                    update_available: None,
+                    error,
+                }
+            })
+            .collect();
         Ok::<_, anyhow::Error>((cached, verified_caches, versions))
     })
     .await
@@ -79,7 +107,9 @@ pub async fn check_updates(
     .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     versions.sort_by(|left, right| left.runner_id.cmp(&right.runner_id));
 
-    let latest = updater::fetch_latest_version().await.map_err(|error| error.to_string());
+    let latest = updater::fetch_latest_version()
+        .await
+        .map_err(|error| error.to_string());
     let mut response = compare_versions(cached, latest, versions);
     response.verified_caches = verified_caches;
     let status = if response.latest.is_some() {
@@ -112,7 +142,10 @@ mod tests {
         let result = compare_versions(
             Some("2.999.0".into()),
             Ok("2.322.0".into()),
-            vec![runner("older", Some("2.321.0")), runner("newer", Some("2.323.0"))],
+            vec![
+                runner("older", Some("2.321.0")),
+                runner("newer", Some("2.323.0")),
+            ],
         );
         assert_eq!(result.update_available, Some(true));
         assert_eq!(result.current, None);
@@ -129,7 +162,9 @@ mod tests {
         let empty = compare_versions(None, Ok("2.322.0".into()), Vec::new());
         assert_eq!(empty.update_available, None);
         let known = compare_versions(
-            None, Ok("2.322.0".into()), vec![runner("current", Some("2.322.0"))],
+            None,
+            Ok("2.322.0".into()),
+            vec![runner("current", Some("2.322.0"))],
         );
         assert_eq!(known.update_available, Some(false));
         assert_eq!(known.current.as_deref(), Some("2.322.0"));
@@ -138,7 +173,9 @@ mod tests {
     #[test]
     fn offline_lookup_preserves_installed_version_without_claiming_comparison() {
         let response = compare_versions(
-            None, Err("offline".into()), vec![runner("r1", Some("2.321.0"))],
+            None,
+            Err("offline".into()),
+            vec![runner("r1", Some("2.321.0"))],
         );
         let value = serde_json::to_value(response).unwrap();
         assert_eq!(value["current"], "2.321.0");

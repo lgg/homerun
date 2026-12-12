@@ -263,11 +263,11 @@ export function RunnerDetail() {
     error: historyError,
     persistencePending: historyPersistencePending,
   } = useJobHistory(id);
-  const { tracked: rerunningEntries, requestRerun, error: rerunStatusError } = useRunReruns(
-    id,
-    history,
-    !historyLoading && !historyError,
-  );
+  const {
+    tracked: rerunningEntries,
+    requestRerun,
+    error: rerunStatusError,
+  } = useRunReruns(id, history, !historyLoading && !historyError);
   const [expandedHistoryKeys, setExpandedHistoryKeys] = useState<Set<string>>(new Set());
   const expandedHistoryRef = useRef<HTMLDivElement | null>(null);
   const [deletingHistoryEntries, setDeletingHistoryEntries] = useState<Set<string>>(new Set());
@@ -406,7 +406,6 @@ export function RunnerDetail() {
     }
   }
 
-
   return (
     <div className="runner-detail-page">
       {/* Top bar: breadcrumbs + status + uptime */}
@@ -452,13 +451,15 @@ export function RunnerDetail() {
       <div className="runner-detail-content">
         {actionError && <div className="error-banner">{actionError}</div>}
         {historyError && <div className="error-banner">Job history: {historyError}</div>}
-        {historyPersistencePending && <div className="error-banner" role="status">Job history contains unsaved records. The daemon is retrying persistence.</div>}
+        {historyPersistencePending && (
+          <div className="error-banner" role="status">
+            Job history contains unsaved records. The daemon is retrying persistence.
+          </div>
+        )}
         {stepsError && <div className="error-banner">Job steps: {stepsError}</div>}
         {stepLogError && <div className="error-banner">Step logs: {stepLogError}</div>}
         {runnerLogsError && <div className="error-banner">Runner logs: {runnerLogsError}</div>}
-        {rerunStatusError && (
-          <div className="error-banner">Workflow rerun: {rerunStatusError}</div>
-        )}
+        {rerunStatusError && <div className="error-banner">Workflow rerun: {rerunStatusError}</div>}
         {state === "error" && runner.error_message && !actionError && (
           <div className="error-banner">{runner.error_message}</div>
         )}
@@ -958,8 +959,7 @@ export function RunnerDetail() {
                   const key = historyIdentity(id ?? "", entry);
                   const isExpanded = expandedHistoryKeys.has(key);
                   const hasSteps = entry.steps && entry.steps.length > 0;
-                  const isDeleting =
-                    deleting || clearingHistory || deletingHistoryEntries.has(key);
+                  const isDeleting = deleting || clearingHistory || deletingHistoryEntries.has(key);
                   return (
                     <div key={key} ref={isExpanded ? expandedHistoryRef : undefined}>
                       <div
@@ -1025,7 +1025,12 @@ export function RunnerDetail() {
                         )}
                         <div style={{ flex: 1, minWidth: 0 }}>
                           {entry.run_attempt != null && entry.run_attempt > 1 && (
-                            <span title="GitHub workflow attempt" style={{ fontSize: 10, color: "var(--text-secondary)" }}>Attempt {entry.run_attempt}</span>
+                            <span
+                              title="GitHub workflow attempt"
+                              style={{ fontSize: 10, color: "var(--text-secondary)" }}
+                            >
+                              Attempt {entry.run_attempt}
+                            </span>
                           )}
                           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                             <span

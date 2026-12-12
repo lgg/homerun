@@ -214,7 +214,11 @@ describe("useScan", () => {
 
   it("does not report or cancel an unconfirmed scan from another window", async () => {
     let finish!: (ids: string[]) => void;
-    mockedApi.startScan.mockReturnValueOnce(new Promise<string[]>((resolve) => { finish = resolve; }));
+    mockedApi.startScan.mockReturnValueOnce(
+      new Promise<string[]>((resolve) => {
+        finish = resolve;
+      }),
+    );
     const { result } = renderHook(() => useScan());
     let run!: Promise<void>;
     await act(async () => {
@@ -223,12 +227,20 @@ describe("useScan", () => {
     });
     act(() => {
       emitProgress({ type: "started", scan_id: "foreign", scan_type: "remote", total: 1 });
-      emitProgress({ type: "failed", scan_id: "foreign", scan_type: "remote", message: "foreign failure" });
+      emitProgress({
+        type: "failed",
+        scan_id: "foreign",
+        scan_type: "remote",
+        message: "foreign failure",
+      });
       emitProgress({ type: "started", scan_id: "foreign-2", scan_type: "local", total: 1 });
     });
     await act(async () => result.current.cancelScan());
     expect(mockedApi.cancelScan).not.toHaveBeenCalled();
-    await act(async () => { finish(["ours"]); await run; });
+    await act(async () => {
+      finish(["ours"]);
+      await run;
+    });
     expect(mockedApi.cancelScan).toHaveBeenCalledWith("ours");
     expect(mockedApi.cancelScan).not.toHaveBeenCalledWith("foreign-2");
     expect(result.current.scanError).toBeNull();
@@ -242,24 +254,47 @@ describe("useScan", () => {
   it("ignores an old cancellation failure after a new scan has begun", async () => {
     let failCancel!: (reason: Error) => void;
     mockedApi.startScan.mockResolvedValueOnce(["first"]).mockResolvedValueOnce(["second"]);
-    mockedApi.cancelScan.mockReturnValueOnce(new Promise((_resolve, reject) => {
-      failCancel = reject;
-    }));
+    mockedApi.cancelScan.mockReturnValueOnce(
+      new Promise((_resolve, reject) => {
+        failCancel = reject;
+      }),
+    );
     const { result } = renderHook(() => useScan());
-    await act(async () => result.current.runScan({ workspacePath: "/workspace", authenticated: false }));
+    await act(async () =>
+      result.current.runScan({ workspacePath: "/workspace", authenticated: false }),
+    );
     let cancellation!: Promise<void>;
-    act(() => { cancellation = result.current.cancelScan(); });
+    act(() => {
+      cancellation = result.current.cancelScan();
+    });
     await act(async () => {
-      emitProgress({ type: "done", scan_id: "first", scan_type: "local", total_checked: 1, total_found: 0 });
+      emitProgress({
+        type: "done",
+        scan_id: "first",
+        scan_type: "local",
+        total_checked: 1,
+        total_found: 0,
+      });
       await Promise.resolve();
     });
     expect(result.current.scanning).toBe(false);
-    await act(async () => result.current.runScan({ workspacePath: "/workspace", authenticated: false }));
-    await act(async () => { failCancel(new Error("old cancellation failure")); await cancellation; });
+    await act(async () =>
+      result.current.runScan({ workspacePath: "/workspace", authenticated: false }),
+    );
+    await act(async () => {
+      failCancel(new Error("old cancellation failure"));
+      await cancellation;
+    });
     expect(result.current.scanning).toBe(true);
     expect(result.current.scanError).toBeNull();
     await act(async () => {
-      emitProgress({ type: "done", scan_id: "second", scan_type: "local", total_checked: 1, total_found: 0 });
+      emitProgress({
+        type: "done",
+        scan_id: "second",
+        scan_type: "local",
+        total_checked: 1,
+        total_found: 0,
+      });
       await Promise.resolve();
     });
     expect(result.current.scanning).toBe(false);
@@ -267,14 +302,26 @@ describe("useScan", () => {
 
   it("ignores an initial results failure after a scan succeeds", async () => {
     let failOldRead!: (reason: Error) => void;
-    mockedApi.getScanResults.mockReturnValueOnce(new Promise((_resolve, reject) => {
-      failOldRead = reject;
-    })).mockResolvedValue(null);
+    mockedApi.getScanResults
+      .mockReturnValueOnce(
+        new Promise((_resolve, reject) => {
+          failOldRead = reject;
+        }),
+      )
+      .mockResolvedValue(null);
     mockedApi.startScan.mockResolvedValueOnce(["fresh"]);
     const { result } = renderHook(() => useScan());
-    await act(async () => result.current.runScan({ workspacePath: "/workspace", authenticated: false }));
+    await act(async () =>
+      result.current.runScan({ workspacePath: "/workspace", authenticated: false }),
+    );
     await act(async () => {
-      emitProgress({ type: "done", scan_id: "fresh", scan_type: "local", total_checked: 1, total_found: 0 });
+      emitProgress({
+        type: "done",
+        scan_id: "fresh",
+        scan_type: "local",
+        total_checked: 1,
+        total_found: 0,
+      });
       await Promise.resolve();
       failOldRead(new Error("old read failure"));
     });

@@ -73,7 +73,10 @@ pub fn parse_step_event(line: &str) -> Option<StepEvent> {
     let line = message;
 
     // Match patterns
-    if let Some(name) = line.strip_prefix("Processing step: DisplayName='").and_then(|name| name.strip_suffix('\'')) {
+    if let Some(name) = line
+        .strip_prefix("Processing step: DisplayName='")
+        .and_then(|name| name.strip_suffix('\''))
+    {
         let name = name.to_string();
         return Some(StepEvent::Discovered { name, timestamp });
     }
@@ -140,11 +143,16 @@ impl WorkerLogWatcher {
     /// process hasn't spawned yet.
     #[cfg(test)]
     pub async fn start_watching(&self, runner_id: &str, job_name: &str, work_dir: &Path) {
-        self.start_watching_for_job(runner_id, job_name, work_dir, None, None).await;
+        self.start_watching_for_job(runner_id, job_name, work_dir, None, None)
+            .await;
     }
 
     pub(super) async fn start_watching_for_job(
-        &self, runner_id: &str, job_name: &str, work_dir: &Path, job_started_at: Option<DateTime<Utc>>,
+        &self,
+        runner_id: &str,
+        job_name: &str,
+        work_dir: &Path,
+        job_started_at: Option<DateTime<Utc>>,
         reported_start: Option<DateTime<Utc>>,
     ) {
         let state = RunnerStepState {
@@ -170,7 +178,10 @@ impl WorkerLogWatcher {
 
     pub(super) async fn stop_watching_for_job(&self, runner_id: &str, started_at: DateTime<Utc>) {
         let mut map = self.step_state.write().await;
-        if map.get(runner_id).is_some_and(|state| state.job_started_at == Some(started_at)) {
+        if map
+            .get(runner_id)
+            .is_some_and(|state| state.job_started_at == Some(started_at))
+        {
             map.remove(runner_id);
         }
     }
@@ -198,15 +209,22 @@ impl WorkerLogWatcher {
         // If we don't have a log path yet, try to find one
         if state.log_path.is_none() {
             state.log_path = if state.job_started_at.is_some() {
-                let Some(reported) = state.reported_start else { return true; };
+                let Some(reported) = state.reported_start else {
+                    return true;
+                };
                 let directory = state.work_dir.clone();
                 let name = state.job_name.clone();
                 let previous_id = state.worker_job_id;
                 let Ok((id, path)) = tokio::task::spawn_blocking(move || {
-                    let id = previous_id.or_else(|| find_listener_job_id(&directory, reported, &name));
+                    let id =
+                        previous_id.or_else(|| find_listener_job_id(&directory, reported, &name));
                     let path = id.and_then(|id| find_worker_log_for_job(&directory, reported, id));
                     (id, path)
-                }).await else { return true; };
+                })
+                .await
+                else {
+                    return true;
+                };
                 state.worker_job_id = id;
                 path
             } else {
@@ -267,9 +285,14 @@ impl WorkerLogWatcher {
         for line in new_text.lines() {
             if let Some(event) = parse_step_event(line) {
                 let timestamp = match &event {
-                    StepEvent::Discovered { timestamp, .. } | StepEvent::Started { timestamp } | StepEvent::Completed { timestamp, .. } => timestamp,
+                    StepEvent::Discovered { timestamp, .. }
+                    | StepEvent::Started { timestamp }
+                    | StepEvent::Completed { timestamp, .. } => timestamp,
                 };
-                if state.job_started_at.is_some_and(|start| *timestamp < start - chrono::Duration::seconds(30)) {
+                if state
+                    .job_started_at
+                    .is_some_and(|start| *timestamp < start - chrono::Duration::seconds(30))
+                {
                     continue;
                 }
                 apply_step_event(&mut state.steps, event);
@@ -365,9 +388,13 @@ fn recent_logs(work_dir: &Path, prefix: &str) -> Option<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(work_dir.join("_diag")).ok()? {
         let entry = entry.ok()?;
-        if !entry.file_type().ok()?.is_file() { continue; }
+        if !entry.file_type().ok()?.is_file() {
+            continue;
+        }
         let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue; };
+        let Some(name) = name.to_str() else {
+            continue;
+        };
         if name.starts_with(prefix) && name.ends_with(".log") {
             files.push((entry.metadata().ok()?.modified().ok()?, entry.path()));
             // Bound directory enumeration memory even with very large log history.
@@ -384,11 +411,19 @@ fn bounded_log(path: &Path, tail: bool) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path).ok()?;
     let length = file.metadata().ok()?.len();
-    let offset = if tail { length.saturating_sub(MAX_IDENTITY_BYTES) } else { 0 };
+    let offset = if tail {
+        length.saturating_sub(MAX_IDENTITY_BYTES)
+    } else {
+        0
+    };
     file.seek(SeekFrom::Start(offset)).ok()?;
     let mut bytes = Vec::new();
     file.take(MAX_IDENTITY_BYTES).read_to_end(&mut bytes).ok()?;
-    let start = if offset > 0 { bytes.iter().position(|byte| *byte == b'\n')? + 1 } else { 0 };
+    let start = if offset > 0 {
+        bytes.iter().position(|byte| *byte == b'\n')? + 1
+    } else {
+        0
+    };
     let end = bytes.iter().rposition(|byte| *byte == b'\n')? + 1;
     String::from_utf8(bytes.get(start..end)?.to_vec()).ok()
 }
@@ -398,25 +433,35 @@ fn bounded_log(path: &Path, tail: bool) -> Option<String> {
 // Those two GUIDs identify the same internal request; the public GitHub
 // numeric job ID is a different identifier.
 fn find_listener_job_id(work_dir: &Path, start: DateTime<Utc>, name: &str) -> Option<uuid::Uuid> {
-    let expected = format!("WRITE LINE: {}: Running job: {name}", start.format("%Y-%m-%d %H:%M:%SZ"));
+    let expected = format!(
+        "WRITE LINE: {}: Running job: {name}",
+        start.format("%Y-%m-%d %H:%M:%SZ")
+    );
     let mut matched = 0usize;
     let mut found = None;
     for path in recent_logs(work_dir, "Runner_")? {
-        let Some(log) = bounded_log(&path, true) else { continue; };
+        let Some(log) = bounded_log(&path, true) else {
+            continue;
+        };
         let mut pending = false;
         for line in log.lines() {
             if let Some(message) = trace_message(line, "Terminal") {
                 if message.starts_with("WRITE LINE: ") && message.contains(": Running job: ") {
                     pending = message == expected;
-                    if pending { matched += 1; }
+                    if pending {
+                        matched += 1;
+                    }
                 }
             } else if pending {
                 if let Some(message) = trace_message(line, "JobDispatcher") {
-                    if let Some((request, id)) = message.strip_prefix("Start renew job request ")
+                    if let Some((request, id)) = message
+                        .strip_prefix("Start renew job request ")
                         .and_then(|value| value.strip_suffix('.'))
                         .and_then(|value| value.split_once(" for job "))
                     {
-                        if request.parse::<u64>().is_err() { return None; }
+                        if request.parse::<u64>().is_err() {
+                            return None;
+                        }
                         found = Some(uuid::Uuid::parse_str(id).ok()?);
                         pending = false;
                     }
@@ -427,21 +472,42 @@ fn find_listener_job_id(work_dir: &Path, start: DateTime<Utc>, name: &str) -> Op
     (matched == 1).then_some(found).flatten()
 }
 
-fn find_worker_log_for_job(work_dir: &Path, start: DateTime<Utc>, id: uuid::Uuid) -> Option<PathBuf> {
+fn find_worker_log_for_job(
+    work_dir: &Path,
+    start: DateTime<Utc>,
+    id: uuid::Uuid,
+) -> Option<PathBuf> {
     let mut found = None;
     for path in recent_logs(work_dir, "Worker_")? {
-        let Some(stamp) = path.file_name().and_then(|name| name.to_str())
+        let Some(stamp) = path
+            .file_name()
+            .and_then(|name| name.to_str())
             .and_then(|name| name.strip_prefix("Worker_"))
-            .and_then(|name| name.strip_suffix("-utc.log")) else { continue; };
-        let Ok(time) = NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S") else { continue; };
+            .and_then(|name| name.strip_suffix("-utc.log"))
+        else {
+            continue;
+        };
+        let Ok(time) = NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S") else {
+            continue;
+        };
         // Clock check is merely a bounded search filter, never the identity.
-        if (time.and_utc() - start).num_seconds().abs() > 600 { continue; }
-        let Some(log) = bounded_log(&path, false) else { continue; };
-        let mut ids = log.lines().filter_map(|line| trace_message(line, "JobRunner"))
+        if (time.and_utc() - start).num_seconds().abs() > 600 {
+            continue;
+        }
+        let Some(log) = bounded_log(&path, false) else {
+            continue;
+        };
+        let mut ids = log
+            .lines()
+            .filter_map(|line| trace_message(line, "JobRunner"))
             .filter_map(|message| message.strip_prefix("Job ID "))
             .filter_map(|value| uuid::Uuid::parse_str(value).ok());
-        if ids.next() != Some(id) || ids.next().is_some() { continue; }
-        if found.is_some() { return None; }
+        if ids.next() != Some(id) || ids.next().is_some() {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
         found = Some(path);
     }
     found
@@ -490,10 +556,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let first = Utc::now();
         let next = first + chrono::Duration::seconds(1);
-        watcher.start_watching_for_job("runner", "first", dir.path(), Some(first), Some(first)).await;
-        watcher.start_watching_for_job("runner", "next", dir.path(), Some(next), Some(next)).await;
+        watcher
+            .start_watching_for_job("runner", "first", dir.path(), Some(first), Some(first))
+            .await;
+        watcher
+            .start_watching_for_job("runner", "next", dir.path(), Some(next), Some(next))
+            .await;
         watcher.stop_watching_for_job("runner", first).await;
-        assert_eq!(watcher.get_steps_for_job("runner", next).await.unwrap().job_name, "next");
+        assert_eq!(
+            watcher
+                .get_steps_for_job("runner", next)
+                .await
+                .unwrap()
+                .job_name,
+            "next"
+        );
         watcher.stop_watching_for_job("runner", next).await;
         assert!(watcher.get_steps("runner").await.is_none());
     }
@@ -504,9 +581,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let first = Utc::now();
         let second = first + chrono::Duration::seconds(1);
-        watcher.start_watching_for_job("runner", "same", dir.path(), Some(first), Some(first)).await;
+        watcher
+            .start_watching_for_job("runner", "same", dir.path(), Some(first), Some(first))
+            .await;
         assert!(watcher.get_steps_for_job("runner", first).await.is_some());
-        watcher.start_watching_for_job("runner", "same", dir.path(), Some(second), Some(second)).await;
+        watcher
+            .start_watching_for_job("runner", "same", dir.path(), Some(second), Some(second))
+            .await;
         assert!(watcher.get_steps_for_job("runner", first).await.is_none());
         assert!(watcher.get_steps_for_job("runner", second).await.is_some());
     }
@@ -528,13 +609,22 @@ mod tests {
         let ambiguous = diag.join("Worker_20260323-080001-utc.log");
         std::fs::write(&ambiguous, &worker).unwrap();
         let watcher = WorkerLogWatcher::new();
-        watcher.start_watching_for_job("r", "job", dir.path(), Some(start), Some(start)).await;
-        assert!(!watcher.poll_for_job("r", start - chrono::Duration::minutes(1)).await);
+        watcher
+            .start_watching_for_job("r", "job", dir.path(), Some(start), Some(start))
+            .await;
+        assert!(
+            !watcher
+                .poll_for_job("r", start - chrono::Duration::minutes(1))
+                .await
+        );
         assert!(watcher.poll_for_job("r", start).await);
         assert!(watcher.get_steps("r").await.unwrap().steps.is_empty());
         std::fs::write(ambiguous, "[2026-03-23 08:00:01Z INFO JobRunner] Job ID 99999999-2222-4333-8444-555555555555\n[2026-03-23 08:00:01Z INFO StepsRunner] Processing step: DisplayName='Wrong'\n").unwrap();
         assert!(watcher.poll_for_job("r", start).await);
-        assert_eq!(watcher.get_steps("r").await.unwrap().steps[0].name, "Current");
+        assert_eq!(
+            watcher.get_steps("r").await.unwrap().steps[0].name,
+            "Current"
+        );
     }
 
     #[test]

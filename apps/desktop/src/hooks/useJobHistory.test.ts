@@ -12,7 +12,9 @@ const mockedApi = vi.mocked(api);
 
 describe("useJobHistory", () => {
   it("reports a failed history request and clears the error after recovery", async () => {
-    mockedApi.getHistorySnapshot.mockRejectedValueOnce(new Error("offline")).mockResolvedValue({ entries: [], persistence_pending: false });
+    mockedApi.getHistorySnapshot
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValue({ entries: [], persistence_pending: false });
     const { result, unmount } = renderHook(() => useJobHistory("runner-1"));
     await act(async () => Promise.resolve());
     expect(result.current.error).toContain("offline");
@@ -22,7 +24,9 @@ describe("useJobHistory", () => {
   });
 
   it("reports pending history persistence without hiding completed jobs", async () => {
-    mockedApi.getHistorySnapshot.mockResolvedValueOnce({ entries: [], persistence_pending: true }).mockResolvedValue({ entries: [], persistence_pending: false });
+    mockedApi.getHistorySnapshot
+      .mockResolvedValueOnce({ entries: [], persistence_pending: true })
+      .mockResolvedValue({ entries: [], persistence_pending: false });
     const { result, unmount } = renderHook(() => useJobHistory("runner-1"));
     await act(async () => Promise.resolve());
     expect(result.current.persistencePending).toBe(true);

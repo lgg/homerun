@@ -94,15 +94,24 @@ describe("workflow reruns", () => {
 
   it("does not submit a delayed request after runner navigation", async () => {
     let finish!: (value: RunStatusResponse) => void;
-    mock.getRunStatus.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    mock.getRunStatus.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
     const { result, rerender, unmount } = renderHook(
       (runnerId: string) => useRunReruns(runnerId, rows, true),
       { initialProps: "r1" },
     );
     let request!: Promise<void>;
-    act(() => { request = result.current.requestRerun(job); });
+    act(() => {
+      request = result.current.requestRerun(job);
+    });
     rerender("r2");
-    await act(async () => { finish(status(3, "completed")); await request; });
+    await act(async () => {
+      finish(status(3, "completed"));
+      await request;
+    });
     expect(mock.rerunWorkflow).not.toHaveBeenCalled();
     expect(result.current.tracked.size).toBe(0);
     unmount();

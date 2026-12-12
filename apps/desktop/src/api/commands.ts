@@ -80,15 +80,25 @@ export const api = {
   getRunnerHistory: (runnerId: string) =>
     invoke<JobHistoryEntry[]>("get_runner_history", { runner_id: runnerId }),
   getHistorySnapshot: (runnerId: string) =>
-    invoke<{ entries: JobHistoryEntry[]; persistence_pending: boolean }>("get_history_snapshot", { runner_id: runnerId }),
+    invoke<{ entries: JobHistoryEntry[]; persistence_pending: boolean }>("get_history_snapshot", {
+      runner_id: runnerId,
+    }),
   rerunWorkflow: (runnerId: string, runUrl: string, expectedAttempt: number) =>
-    invoke<void>("rerun_workflow", { runner_id: runnerId, run_url: runUrl, expected_attempt: expectedAttempt }),
+    invoke<void>("rerun_workflow", {
+      runner_id: runnerId,
+      run_url: runUrl,
+      expected_attempt: expectedAttempt,
+    }),
   getRunStatus: (runnerId: string, runUrl: string) =>
     invoke<RunStatusResponse>("get_run_status", { runner_id: runnerId, run_url: runUrl }),
   clearRunnerHistory: (runnerId: string) =>
     invoke<void>("clear_runner_history", { runner_id: runnerId }),
   deleteHistoryEntry: (runnerId: string, startedAt: string, jobNumber: number) =>
-    invoke<void>("delete_history_entry", { runner_id: runnerId, started_at: startedAt, job_number: jobNumber }),
+    invoke<void>("delete_history_entry", {
+      runner_id: runnerId,
+      started_at: startedAt,
+      job_number: jobNumber,
+    }),
 
   // Health
   healthCheck: () => invoke<boolean>("health_check"),

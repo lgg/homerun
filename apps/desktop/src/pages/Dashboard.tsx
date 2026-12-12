@@ -154,11 +154,19 @@ export function Dashboard() {
         <StatsCard label="Total Runners" value={runners.length} />
         <StatsCard label="Online" value={online} color="var(--accent-green)" />
         <StatsCard label="Busy" value={busy} color="var(--accent-yellow)" />
-        <StatsCard label="Avg CPU" value={avgCpu === null ? "Unavailable" : `${avgCpu.toFixed(1)}%`} color="var(--accent-blue)" />
+        <StatsCard
+          label="Avg CPU"
+          value={avgCpu === null ? "Unavailable" : `${avgCpu.toFixed(1)}%`}
+          color="var(--accent-blue)"
+        />
       </div>
 
       {metricsError && (
-        <p role="status">Metrics unavailable{sampledAt ? ` (last sample ${new Date(sampledAt).toLocaleTimeString()})` : ""}: {metricsError}</p>
+        <p role="status">
+          Metrics unavailable
+          {sampledAt ? ` (last sample ${new Date(sampledAt).toLocaleTimeString()})` : ""}:{" "}
+          {metricsError}
+        </p>
       )}
       <RunnerTable
         runners={filtered}

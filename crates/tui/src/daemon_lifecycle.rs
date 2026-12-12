@@ -71,8 +71,14 @@ async fn is_daemon_running() -> bool {
 pub async fn start_daemon() -> Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let client = DaemonClient::default_socket()?;
-    if !matches!(tokio::time::timeout_at(deadline, client.may_start_daemon()).await, Ok(true)) {
-        if matches!(tokio::time::timeout_at(deadline, client.health()).await, Ok(Ok(_))) {
+    if !matches!(
+        tokio::time::timeout_at(deadline, client.may_start_daemon()).await,
+        Ok(true)
+    ) {
+        if matches!(
+            tokio::time::timeout_at(deadline, client.health()).await,
+            Ok(Ok(_))
+        ) {
             bail!("Daemon is already running");
         }
         bail!("Daemon IPC is present or inaccessible; startup not attempted, refresh health");
@@ -92,10 +98,17 @@ pub async fn start_daemon() -> Result<()> {
     wait_for_startup(&client, &mut child, deadline).await
 }
 
-async fn wait_for_startup(client: &DaemonClient, child: &mut Child, deadline: tokio::time::Instant) -> Result<()> {
+async fn wait_for_startup(
+    client: &DaemonClient,
+    child: &mut Child,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
     loop {
         let probe_deadline = deadline.min(tokio::time::Instant::now() + Duration::from_millis(500));
-        if matches!(tokio::time::timeout_at(probe_deadline, client.health()).await, Ok(Ok(_))) {
+        if matches!(
+            tokio::time::timeout_at(probe_deadline, client.health()).await,
+            Ok(Ok(_))
+        ) {
             return Ok(());
         }
 
@@ -113,7 +126,10 @@ async fn wait_for_startup(client: &DaemonClient, child: &mut Child, deadline: to
             // A timeout is not permission to kill that daemon or its children.
             bail!("Daemon startup not confirmed within 5 seconds; refresh health before retrying — check logs at ~/.homerun/logs/");
         }
-        tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + Duration::from_millis(200))).await;
+        tokio::time::sleep_until(
+            deadline.min(tokio::time::Instant::now() + Duration::from_millis(200)),
+        )
+        .await;
     }
 }
 
@@ -227,7 +243,13 @@ mod tests {
         child.wait().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let client = DaemonClient::new(dir.path().join("missing.sock"));
-        let error = wait_for_startup(&client, &mut child, tokio::time::Instant::now() + Duration::from_secs(1)).await.unwrap_err();
+        let error = wait_for_startup(
+            &client,
+            &mut child,
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
         assert!(error.to_string().contains("exited before becoming healthy"));
     }
 
@@ -247,7 +269,12 @@ mod tests {
         let path = dir.path().join("daemon.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let client = DaemonClient::new(path);
-        let result = wait_for_startup(&client, &mut child, tokio::time::Instant::now() + Duration::from_millis(50)).await;
+        let result = wait_for_startup(
+            &client,
+            &mut child,
+            tokio::time::Instant::now() + Duration::from_millis(50),
+        )
+        .await;
         let alive = child.try_wait().unwrap().is_none();
         let _ = child.kill();
         let _ = child.wait();

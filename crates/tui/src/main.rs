@@ -421,13 +421,17 @@ impl PollSnapshot {
             bounded_poll(client.list_runners()),
             async {
                 match selected.as_ref() {
-                    Some(selected) if selected.busy => Some(bounded_poll(client.get_runner_steps(&selected.id)).await),
+                    Some(selected) if selected.busy => {
+                        Some(bounded_poll(client.get_runner_steps(&selected.id)).await)
+                    }
                     _ => None,
                 }
             },
             async {
                 match selected.as_ref() {
-                    Some(selected) => Some(bounded_poll(client.get_job_history(&selected.id)).await),
+                    Some(selected) => {
+                        Some(bounded_poll(client.get_job_history(&selected.id)).await)
+                    }
                     None => None,
                 }
             },
@@ -484,9 +488,15 @@ impl PollSnapshot {
                 app.status_message = Some(format!("Refresh failed: {error}"));
             }
         }
-        let same_runner = self.selected.as_ref().zip(app.selected_runner())
+        let same_runner = self
+            .selected
+            .as_ref()
+            .zip(app.selected_runner())
             .is_some_and(|(requested, current)| requested.id == current.config.id);
-        let same_job = self.selected.as_ref().zip(app.selected_runner())
+        let same_job = self
+            .selected
+            .as_ref()
+            .zip(app.selected_runner())
             .is_some_and(|(requested, current)| {
                 requested.busy == (current.state == "busy")
                     && requested.job == current.current_job
@@ -795,8 +805,11 @@ mod action_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn normal_poll_reconciles_external_auth_changes_and_daemon_reconnect() {
+        use std::sync::{
+            atomic::{AtomicU8, Ordering},
+            Arc,
+        };
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use std::sync::{Arc, atomic::{AtomicU8, Ordering}};
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("poll.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -819,7 +832,10 @@ mod action_tests {
                         ("503 Service Unavailable", "{}")
                     } else if request.starts_with(b"GET /auth/status ") {
                         if mode == 1 || mode == 3 {
-                            ("200 OK", r#"{"authenticated":true,"user":{"login":"fixture","avatar_url":""}}"#)
+                            (
+                                "200 OK",
+                                r#"{"authenticated":true,"user":{"login":"fixture","avatar_url":""}}"#,
+                            )
                         } else {
                             ("200 OK", r#"{"authenticated":false,"user":null}"#)
                         }
@@ -835,11 +851,17 @@ mod action_tests {
         for mode in [0, 1, 0, 2, 3] {
             state.store(mode, Ordering::SeqCst);
             let client = DaemonClient::new(socket.clone());
-            PollSnapshot::fetch(client, None, None, false, false).await.apply(&mut app);
+            PollSnapshot::fetch(client, None, None, false, false)
+                .await
+                .apply(&mut app);
             assert_eq!(app.daemon_connected, mode != 2);
             assert_eq!(
                 app.auth_status.as_ref().map(|auth| auth.authenticated),
-                if mode == 2 { None } else { Some(mode == 1 || mode == 3) }
+                if mode == 2 {
+                    None
+                } else {
+                    Some(mode == 1 || mode == 3)
+                }
             );
         }
         server.abort();

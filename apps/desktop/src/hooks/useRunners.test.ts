@@ -104,9 +104,11 @@ describe("useRunners", () => {
   it("rejects conflicting actions rather than reporting the first action as the second", async () => {
     vi.clearAllMocks();
     let finish!: () => void;
-    vi.mocked(api.startRunner).mockReturnValueOnce(new Promise<void>((resolve) => {
-      finish = resolve;
-    }));
+    vi.mocked(api.startRunner).mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+    );
     const { result } = renderHook(() => useRunners());
     let start!: Promise<void>;
     await act(async () => {

@@ -77,12 +77,17 @@ fn save_completion(history_dir: &Path, runner_id: &str, entries: &[JobHistoryEnt
     crate::persistence::sync_parent(&history_dir.join(format!("{runner_id}.json")))
 }
 
-pub async fn save_completion_async(history_dir: &Path, runner_id: &str, entries: &[JobHistoryEntry]) -> Result<()> {
+pub async fn save_completion_async(
+    history_dir: &Path,
+    runner_id: &str,
+    entries: &[JobHistoryEntry],
+) -> Result<()> {
     let directory = history_dir.to_path_buf();
     let id = runner_id.to_string();
     let entries = entries.to_vec();
     tokio::task::spawn_blocking(move || save_completion(&directory, &id, &entries))
-        .await.context("history completion persistence task failed")?
+        .await
+        .context("history completion persistence task failed")?
 }
 
 pub async fn save_async(
@@ -113,7 +118,9 @@ pub fn delete(history_dir: &Path, runner_id: &str) -> Result<()> {
     match std::fs::symlink_metadata(&path) {
         Ok(metadata) => anyhow::ensure!(metadata.is_file(), "History path is not a regular file"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if history_dir.try_exists()? { crate::persistence::sync_parent(&path)?; }
+            if history_dir.try_exists()? {
+                crate::persistence::sync_parent(&path)?;
+            }
             return Ok(());
         }
         Err(error) => return Err(error.into()),
@@ -148,11 +155,17 @@ pub fn extract_run_id_from_url(run_url: &str) -> Option<u64> {
 /// Preserve existing unique nonzero IDs; repair legacy zero/duplicate IDs.
 pub(super) fn repair_legacy_numbers(entries: &mut [JobHistoryEntry]) -> Result<bool> {
     let mut used = std::collections::HashSet::new();
-    let mut next = entries.iter().map(|entry| entry.job_number).max().unwrap_or(0);
+    let mut next = entries
+        .iter()
+        .map(|entry| entry.job_number)
+        .max()
+        .unwrap_or(0);
     let mut changed = false;
     for entry in entries {
         if entry.job_number == 0 || !used.insert(entry.job_number) {
-            next = next.checked_add(1).context("History job number exhausted")?;
+            next = next
+                .checked_add(1)
+                .context("History job number exhausted")?;
             entry.job_number = next;
             used.insert(next);
             changed = true;
@@ -186,7 +199,9 @@ fn job_identity(url: &str) -> Option<(&str, &str, u64, u64)> {
     let path = url.strip_prefix("https://github.com/")?;
     let parts: Vec<_> = path.split('/').collect();
     match parts.as_slice() {
-        [owner, repo, "actions", "runs", run, "job", job] if !owner.is_empty() && !repo.is_empty() => {
+        [owner, repo, "actions", "runs", run, "job", job]
+            if !owner.is_empty() && !repo.is_empty() =>
+        {
             Some((owner, repo, run.parse().ok()?, job.parse().ok()?))
         }
         _ => None,
@@ -208,7 +223,12 @@ pub fn append(entries: &mut Vec<JobHistoryEntry>, mut entry: JobHistoryEntry, _r
         }
     }
 
-    entry.job_number = entries.iter().map(|e| e.job_number).max().unwrap_or(0).saturating_add(1);
+    entry.job_number = entries
+        .iter()
+        .map(|e| e.job_number)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
     entries.push(entry);
     sort_history(entries);
     if entries.len() > MAX_HISTORY_PER_RUNNER {
@@ -499,7 +519,7 @@ mod tests {
                 error_message: None,
                 steps: vec![],
                 latest_attempt: None,
-            run_attempt: None,
+                run_attempt: None,
                 job_number: 0,
             },
             JobHistoryEntry {
@@ -513,7 +533,7 @@ mod tests {
                 error_message: None,
                 steps: vec![],
                 latest_attempt: None,
-            run_attempt: None,
+                run_attempt: None,
                 job_number: 0,
             },
             JobHistoryEntry {
@@ -527,7 +547,7 @@ mod tests {
                 error_message: None,
                 steps: vec![],
                 latest_attempt: None,
-            run_attempt: None,
+                run_attempt: None,
                 job_number: 0,
             },
         ];
@@ -785,12 +805,23 @@ mod tests {
 
     #[test]
     fn legacy_backfill_preserves_unique_ids_and_repairs_collisions() {
-        let mut entries = vec![make_entry("a"), make_entry("b"), make_entry("c"), make_entry("d")];
+        let mut entries = vec![
+            make_entry("a"),
+            make_entry("b"),
+            make_entry("c"),
+            make_entry("d"),
+        ];
         entries[0].job_number = 4;
         entries[2].job_number = 4;
         entries[3].job_number = 8;
         assert!(repair_legacy_numbers(&mut entries).unwrap());
-        assert_eq!(entries.iter().map(|entry| entry.job_number).collect::<Vec<_>>(), vec![4, 9, 10, 8]);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.job_number)
+                .collect::<Vec<_>>(),
+            vec![4, 9, 10, 8]
+        );
         assert!(!repair_legacy_numbers(&mut entries).unwrap());
     }
 

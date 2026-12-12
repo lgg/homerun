@@ -76,7 +76,9 @@ pub fn start_ws_forwarding(
 }
 
 fn spawn_ws_forwarding(
-    tx: mpsc::Sender<AppEvent>, refresh: Arc<Notify>, client: crate::client::DaemonClient,
+    tx: mpsc::Sender<AppEvent>,
+    refresh: Arc<Notify>,
+    client: crate::client::DaemonClient,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut backoff = Duration::from_secs(1);
@@ -127,28 +129,53 @@ mod tests {
         let path = dir.path().join("events.sock");
         let (tx, rx) = mpsc::channel(8);
         let refresh = Arc::new(Notify::new());
-        let task = spawn_ws_forwarding(tx, refresh.clone(), crate::client::DaemonClient::new(path.clone()));
+        let task = spawn_ws_forwarding(
+            tx,
+            refresh.clone(),
+            crate::client::DaemonClient::new(path.clone()),
+        );
         // Initially there is no socket. The retry loop must survive this.
         tokio::time::sleep(Duration::from_millis(100)).await;
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
-        let (first, _) = tokio::time::timeout(Duration::from_secs(4), listener.accept()).await.unwrap().unwrap();
+        let (first, _) = tokio::time::timeout(Duration::from_secs(4), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
         let mut ws = tokio_tungstenite::accept_async(first).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(1), refresh.notified()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), refresh.notified())
+            .await
+            .unwrap();
         ws.send(WsMessage::Text("event".into())).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(1), refresh.notified()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), refresh.notified())
+            .await
+            .unwrap();
         drop(ws);
-        let (second, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+        let (second, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
         let _second_ws = tokio_tungstenite::accept_async(second).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(1), refresh.notified()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), refresh.notified())
+            .await
+            .unwrap();
         drop(rx);
-        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[test]
     fn reconnect_backoff_is_bounded() {
         assert_eq!(next_backoff(Duration::from_secs(1)), Duration::from_secs(2));
-        assert_eq!(next_backoff(Duration::from_secs(16)), Duration::from_secs(30));
-        assert_eq!(next_backoff(Duration::from_secs(30)), Duration::from_secs(30));
+        assert_eq!(
+            next_backoff(Duration::from_secs(16)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            next_backoff(Duration::from_secs(30)),
+            Duration::from_secs(30)
+        );
     }
 
     #[tokio::test]

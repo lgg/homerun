@@ -116,8 +116,12 @@ async fn drain_and_shutdown(state: &AppState, preserve_services: bool) -> anyhow
         let service = state.service.installed().await;
         let failure = match service {
             Ok(false) => None,
-            Ok(true) => Some(anyhow::anyhow!("Daemon service was installed during shutdown admission; daemon remains running")),
-            Err(error) => Some(error.context("Cannot confirm daemon service state before shutdown")),
+            Ok(true) => Some(anyhow::anyhow!(
+                "Daemon service was installed during shutdown admission; daemon remains running"
+            )),
+            Err(error) => {
+                Some(error.context("Cannot confirm daemon service state before shutdown"))
+            }
         };
         if let Some(error) = failure {
             state.runner_manager.cancel_shutdown_operation().await;
@@ -133,7 +137,8 @@ async fn drain_and_shutdown(state: &AppState, preserve_services: bool) -> anyhow
         use crate::runner::{state::RunnerState, types::RunnerMode};
         // Only preserve a live runner when the next daemon can reattach
         // and terminate its persisted scope with identity-bound signals.
-        if preserve_services && runner.config.mode == RunnerMode::Service
+        if preserve_services
+            && runner.config.mode == RunnerMode::Service
             && crate::platform::process::supports_live_native_reattachment()
         {
             continue;
@@ -190,7 +195,8 @@ async fn drain_and_shutdown(state: &AppState, preserve_services: bool) -> anyhow
     let history = tokio::time::timeout(
         std::time::Duration::from_secs(120),
         state.runner_manager.drain_history_producers(),
-    ).await;
+    )
+    .await;
     let history = match history {
         Ok(mut barrier) => match state.runner_manager.retry_dirty_history().await {
             Ok(()) => {
@@ -199,7 +205,9 @@ async fn drain_and_shutdown(state: &AppState, preserve_services: bool) -> anyhow
             }
             Err(error) => Err(error.context("Cannot persist job history; daemon remains running")),
         },
-        Err(_) => Err(anyhow::anyhow!("Timed out draining history producers; daemon remains running")),
+        Err(_) => Err(anyhow::anyhow!(
+            "Timed out draining history producers; daemon remains running"
+        )),
     };
     let _history_barrier = match history {
         Ok(barrier) => barrier,
@@ -278,22 +286,39 @@ mod tests {
     async fn installed_service_after_initial_check_aborts_before_stopping_runners() {
         let state = AppState::new_test();
         assert!(!state.service.installed().await.unwrap());
-        state.runner_manager.begin_shutdown_operation().await.unwrap();
+        state
+            .runner_manager
+            .begin_shutdown_operation()
+            .await
+            .unwrap();
         // Model an install admitted before the mutation barrier closed.
-        crate::api::service::install_service(State(state.clone())).await.unwrap();
+        crate::api::service::install_service(State(state.clone()))
+            .await
+            .unwrap();
         let error = drain_and_shutdown(&state, false).await.unwrap_err();
         assert!(error.to_string().contains("installed during shutdown"));
         assert!(!state.shutdown.is_cancelled());
         assert!(state.service.installed().await.unwrap());
         // Both lifecycle and ordinary mutation admission must be reopened.
-        state.runner_manager.begin_shutdown_operation().await.unwrap();
-        state.runner_manager.cancel_shutdown_operation().await;
-        crate::api::service::uninstall_service(State(state.clone())).await.unwrap();
-        let (status, _) = shutdown_with_service_status(state.clone(), false).await.unwrap();
-        assert_eq!(status, StatusCode::ACCEPTED);
-        tokio::time::timeout(std::time::Duration::from_secs(2), state.shutdown.cancelled())
+        state
+            .runner_manager
+            .begin_shutdown_operation()
             .await
             .unwrap();
+        state.runner_manager.cancel_shutdown_operation().await;
+        crate::api::service::uninstall_service(State(state.clone()))
+            .await
+            .unwrap();
+        let (status, _) = shutdown_with_service_status(state.clone(), false)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            state.shutdown.cancelled(),
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

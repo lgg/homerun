@@ -26,7 +26,10 @@ fn cache_is_ready(runner_dir: &Path, os: &str) -> bool {
     let mut marker = Vec::with_capacity(VERIFIED_MARKER.len());
     marker_path.is_file()
         && std::fs::File::open(marker_path)
-            .and_then(|file| file.take(VERIFIED_MARKER.len() as u64 + 1).read_to_end(&mut marker))
+            .and_then(|file| {
+                file.take(VERIFIED_MARKER.len() as u64 + 1)
+                    .read_to_end(&mut marker)
+            })
             .is_ok()
         && marker == VERIFIED_MARKER
         && runner_dir.join(runner_script_name(os, "run")).is_file()
@@ -134,7 +137,9 @@ async fn ensure_versioned_runner(
                 tracing::warn!(%upstream, %version, "Latest runner release unavailable; using verified platform cache");
                 Ok(path)
             } else {
-                Err(upstream).context("Latest runner release unavailable and no verified platform cache exists")
+                Err(upstream).context(
+                    "Latest runner release unavailable and no verified platform cache exists",
+                )
             }
         }
     }
@@ -157,20 +162,40 @@ pub(crate) fn verified_cache_inventory(cache_dir: &Path) -> Result<Vec<VerifiedC
     let mut result = Vec::new();
     for entry in entries {
         let entry = entry?;
-        if !entry.file_type()?.is_dir() { continue; }
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
         let name = entry.file_name();
-        let Some(name) = name.to_str().and_then(|name| name.strip_prefix("runner-")) else { continue; };
-        let Some((version, target)) = name.split_once('-') else { continue; };
+        let Some(name) = name.to_str().and_then(|name| name.strip_prefix("runner-")) else {
+            continue;
+        };
+        let Some((version, target)) = name.split_once('-') else {
+            continue;
+        };
         let os = match target {
             "native-win-x64" | "native-win-arm64" => "win",
             "native-osx-x64" | "native-osx-arm64" => "osx",
-            "native-linux-x64" | "native-linux-arm64" | "linux-x64" | "linux-arm64" | "linux-arm" => "linux",
+            "native-linux-x64" | "native-linux-arm64" | "linux-x64" | "linux-arm64"
+            | "linux-arm" => "linux",
             _ => continue,
         };
-        if version.starts_with('v') || crate::updater::parse_runner_version(version).is_none() || !cache_is_ready(&entry.path(), os) { continue; }
-        result.push(VerifiedCache { version: version.into(), target: target.into() });
+        if version.starts_with('v')
+            || crate::updater::parse_runner_version(version).is_none()
+            || !cache_is_ready(&entry.path(), os)
+        {
+            continue;
+        }
+        result.push(VerifiedCache {
+            version: version.into(),
+            target: target.into(),
+        });
     }
-    result.sort_by(|a,b| a.target.cmp(&b.target).then_with(|| crate::updater::parse_runner_version(&b.version).cmp(&crate::updater::parse_runner_version(&a.version))));
+    result.sort_by(|a, b| {
+        a.target.cmp(&b.target).then_with(|| {
+            crate::updater::parse_runner_version(&b.version)
+                .cmp(&crate::updater::parse_runner_version(&a.version))
+        })
+    });
     Ok(result)
 }
 
@@ -191,14 +216,23 @@ fn latest_verified_cache(
             continue;
         }
         let name = entry.file_name();
-        let Some(version) = name.to_str()
+        let Some(version) = name
+            .to_str()
             .and_then(|name| name.strip_prefix("runner-"))
-            .and_then(|name| name.strip_suffix(suffix)) else { continue; };
-        let Some(parsed) = crate::updater::parse_runner_version(version) else { continue; };
+            .and_then(|name| name.strip_suffix(suffix))
+        else {
+            continue;
+        };
+        let Some(parsed) = crate::updater::parse_runner_version(version) else {
+            continue;
+        };
         if version.starts_with('v') || !cache_is_ready(&entry.path(), os) {
             continue;
         }
-        if best.as_ref().is_none_or(|(previous, _, _)| parsed > *previous) {
+        if best
+            .as_ref()
+            .is_none_or(|(previous, _, _)| parsed > *previous)
+        {
             best = Some((parsed, version.to_owned(), entry.path()));
         }
     }
@@ -222,11 +256,22 @@ fn inventory_excludes_incomplete_unknown_and_legacy_caches() {
         for script in ["run", "config"] {
             std::fs::write(path.join(runner_script_name(os, script)), b"fixture").unwrap();
         }
-        if ready { std::fs::write(path.join(CACHE_READY_MARKER), VERIFIED_MARKER).unwrap(); }
+        if ready {
+            std::fs::write(path.join(CACHE_READY_MARKER), VERIFIED_MARKER).unwrap();
+        }
     }
     let entries = verified_cache_inventory(dir.path()).unwrap();
-    assert_eq!(entries.iter().map(|e| (e.target.as_str(), e.version.as_str())).collect::<Vec<_>>(),
-        vec![("linux-x64", "2.10.0"), ("linux-x64", "2.9.0"), ("native-win-x64", "2.11.0")]);
+    assert_eq!(
+        entries
+            .iter()
+            .map(|e| (e.target.as_str(), e.version.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("linux-x64", "2.10.0"),
+            ("linux-x64", "2.9.0"),
+            ("native-win-x64", "2.11.0")
+        ]
+    );
 }
 
 #[cfg(test)]
@@ -254,7 +299,9 @@ fn fallback_cache_uses_numeric_version_and_exact_target() {
         .unwrap();
     assert_eq!(version, "2.10.0");
     assert_eq!(path, dir.path().join("runner-2.10.0-linux-x64"));
-    assert!(latest_verified_cache(dir.path(), "linux", "-linux-arm").unwrap().is_none());
+    assert!(latest_verified_cache(dir.path(), "linux", "-linux-arm")
+        .unwrap()
+        .is_none());
 }
 
 /// Shared download/extract/cache logic for a given `(os, arch)` runner build,
@@ -383,9 +430,7 @@ fn extract_zip_until<R: std::io::Read + std::io::Seek>(
     for index in 0..archive.len() {
         check_extraction_deadline(deadline)?;
         let entry = archive.by_index(index)?;
-        let relative = entry
-            .enclosed_name()
-            .context("Unsafe path in runner ZIP")?;
+        let relative = entry.enclosed_name().context("Unsafe path in runner ZIP")?;
         if relative.as_os_str().is_empty()
             || relative
                 .components()
@@ -448,7 +493,10 @@ fn zip_extraction_rejects_expansion_and_entry_limits() {
     assert!(extract_zip(Cursor::new(&bytes), dir.path(), 4, 10).is_err());
     assert!(extract_zip(Cursor::new(&bytes), dir.path(), 10, 0).is_err());
     extract_zip(Cursor::new(bytes), dir.path(), 10, 10).unwrap();
-    assert_eq!(std::fs::read(dir.path().join("file.txt")).unwrap(), b"12345");
+    assert_eq!(
+        std::fs::read(dir.path().join("file.txt")).unwrap(),
+        b"12345"
+    );
 }
 
 #[cfg(test)]
@@ -489,7 +537,9 @@ impl<R: std::io::Read> std::io::Read for TarBudget<R> {
         let limit = buf.len().min(self.remaining.saturating_add(1) as usize);
         let read = self.inner.read(&mut buf[..limit])?;
         if read as u64 > self.remaining {
-            return Err(std::io::Error::other("Runner tar exceeds decoded stream limit"));
+            return Err(std::io::Error::other(
+                "Runner tar exceeds decoded stream limit",
+            ));
         }
         self.remaining -= read as u64;
         Ok(read)
@@ -503,7 +553,9 @@ fn tar_stream<R: std::io::Read>(
     deadline: std::time::Instant,
 ) -> tar::Archive<TarBudget<flate2::read::MultiGzDecoder<R>>> {
     // Include a bounded allowance for tar headers and extension metadata.
-    let overhead = (max_entries as u64).saturating_mul(2048).saturating_add(1024 * 1024);
+    let overhead = (max_entries as u64)
+        .saturating_mul(2048)
+        .saturating_add(1024 * 1024);
     tar::Archive::new(TarBudget {
         inner: flate2::read::MultiGzDecoder::new(reader),
         remaining: max_bytes.saturating_add(overhead),
@@ -536,7 +588,9 @@ fn extract_tar<R: std::io::Read + std::io::Seek>(
                     anyhow::bail!("Runner tar extension exceeds metadata limit");
                 }
             } else if !(kind.is_file() || kind.is_dir()) {
-                anyhow::bail!("Unsupported runner tar entry type (links and special files are not allowed)");
+                anyhow::bail!(
+                    "Unsupported runner tar entry type (links and special files are not allowed)"
+                );
             }
         }
         // Consume the remainder to enforce the decoded-byte limit and gzip CRC.
@@ -553,9 +607,12 @@ fn extract_tar<R: std::io::Read + std::io::Seek>(
         }
         let mut entry = entry?;
         let relative = entry.path()?.into_owned();
-        if relative.components().any(|part| !matches!(
-            part, std::path::Component::Normal(_) | std::path::Component::CurDir
-        )) {
+        if relative.components().any(|part| {
+            !matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        }) {
             anyhow::bail!("Unsafe path in runner tar");
         }
         // Reject Windows path separators and drive prefixes on all hosts.
@@ -581,13 +638,18 @@ fn extract_tar<R: std::io::Read + std::io::Seek>(
         if let Some(parent) = output.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&output)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&output)?;
         let mut written = 0u64;
         let mut chunk = [0u8; 64 * 1024];
         loop {
             check_extraction_deadline(deadline)?;
             let count = entry.read(&mut chunk)?;
-            if count == 0 { break; }
+            if count == 0 {
+                break;
+            }
             written += count as u64;
             if written > expected || written > remaining {
                 anyhow::bail!("Inconsistent runner tar size");
@@ -601,7 +663,9 @@ fn extract_tar<R: std::io::Read + std::io::Seek>(
         {
             use std::os::unix::fs::PermissionsExt;
             // Keep executable bits, but never restore setuid/setgid/sticky bits.
-            file.set_permissions(std::fs::Permissions::from_mode(entry.header().mode()? & 0o777))?;
+            file.set_permissions(std::fs::Permissions::from_mode(
+                entry.header().mode()? & 0o777,
+            ))?;
         }
         remaining -= written;
     }
@@ -614,12 +678,17 @@ fn extract_tar<R: std::io::Read + std::io::Seek>(
 #[test]
 fn tar_expansion_limits_and_legacy_cache_marker() {
     use std::io::Cursor;
-    let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+    let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::fast(),
+    ));
     let mut header = tar::Header::new_gnu();
     header.set_mode(0o755);
     header.set_size(5);
     header.set_cksum();
-    archive.append_data(&mut header, "run.sh", &b"12345"[..]).unwrap();
+    archive
+        .append_data(&mut header, "run.sh", &b"12345"[..])
+        .unwrap();
     let bytes = archive.into_inner().unwrap().finish().unwrap();
     let dir = tempfile::tempdir().unwrap();
     assert!(extract_tar(Cursor::new(&bytes), dir.path(), 4, 10).is_err());
@@ -647,7 +716,10 @@ fn expected_asset_digest(metadata: ReleaseMetadata, version: &str, name: &str) -
     if metadata.tag_name != format!("v{version}") {
         anyhow::bail!("Runner metadata refers to an unexpected release");
     }
-    let mut matching = metadata.assets.into_iter().filter(|asset| asset.name == name);
+    let mut matching = metadata
+        .assets
+        .into_iter()
+        .filter(|asset| asset.name == name);
     let digest = matching
         .next()
         .and_then(|asset| asset.digest)
@@ -655,7 +727,9 @@ fn expected_asset_digest(metadata: ReleaseMetadata, version: &str, name: &str) -
     if matching.next().is_some() {
         anyhow::bail!("Ambiguous runner archive metadata");
     }
-    let digest = digest.strip_prefix("sha256:").context("Unsupported runner digest algorithm")?;
+    let digest = digest
+        .strip_prefix("sha256:")
+        .context("Unsupported runner digest algorithm")?;
     if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         anyhow::bail!("Invalid runner archive SHA-256 digest");
     }
@@ -664,7 +738,9 @@ fn expected_asset_digest(metadata: ReleaseMetadata, version: &str, name: &str) -
 
 async fn fetch_asset_digest(client: &reqwest::Client, version: &str, name: &str) -> Result<String> {
     let mut response = client
-        .get(format!("https://api.github.com/repos/actions/runner/releases/tags/v{version}"))
+        .get(format!(
+            "https://api.github.com/repos/actions/runner/releases/tags/v{version}"
+        ))
         .header("User-Agent", "homerun-runner-manager")
         .send()
         .await?
@@ -827,11 +903,19 @@ mod tests {
         let digest = format!("{:x}", Sha256::digest(b"verified archive"));
         let metadata = |value: Option<String>| ReleaseMetadata {
             tag_name: "v2.321.0".into(),
-            assets: vec![ReleaseAsset { name: name.into(), digest: value }],
+            assets: vec![ReleaseAsset {
+                name: name.into(),
+                digest: value,
+            }],
         };
         assert!(expected_asset_digest(metadata(None), "2.321.0", name).is_err());
-        assert!(expected_asset_digest(metadata(Some("sha256:invalid".into())), "2.321.0", name).is_err());
-        let expected = expected_asset_digest(metadata(Some(format!("sha256:{digest}"))), "2.321.0", name).unwrap();
+        assert!(
+            expected_asset_digest(metadata(Some("sha256:invalid".into())), "2.321.0", name)
+                .is_err()
+        );
+        let expected =
+            expected_asset_digest(metadata(Some(format!("sha256:{digest}"))), "2.321.0", name)
+                .unwrap();
         let mut valid = Sha256::new();
         valid.update(b"verified archive");
         assert!(verify_digest(valid, &expected).is_ok());

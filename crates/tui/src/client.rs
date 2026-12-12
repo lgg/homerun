@@ -1,8 +1,8 @@
-#[path = "../../ipc_probe.rs"]
-mod ipc_probe;
 #[cfg(windows)]
 #[path = "../../ipc_identity.rs"]
 mod ipc_identity;
+#[path = "../../ipc_probe.rs"]
+mod ipc_probe;
 use anyhow::{bail, Context, Result};
 use futures::stream::SplitStream;
 use futures::StreamExt;
@@ -423,9 +423,13 @@ impl DaemonClient {
     /// A stalled health response does not imply the endpoint is absent.
     pub async fn may_start_daemon(&self) -> bool {
         #[cfg(unix)]
-        { ipc_probe::may_start(&self.socket_path).await }
+        {
+            ipc_probe::may_start(&self.socket_path).await
+        }
         #[cfg(windows)]
-        { ipc_probe::may_start(&self.pipe_name).await }
+        {
+            ipc_probe::may_start(&self.pipe_name).await
+        }
     }
 
     /// Check if the daemon socket/pipe exists.
@@ -506,9 +510,12 @@ impl DaemonClient {
         };
 
         let status = response.status().as_u16();
-        let collected = http_body_util::BodyExt::collect(http_body_util::Limited::new(response.into_body(), 64 * 1024 * 1024))
-            .await
-            .context("Failed to read response body")?;
+        let collected = http_body_util::BodyExt::collect(http_body_util::Limited::new(
+            response.into_body(),
+            64 * 1024 * 1024,
+        ))
+        .await
+        .context("Failed to read response body")?;
         let bytes = collected.to_bytes();
         let text = String::from_utf8_lossy(&bytes).to_string();
         Ok((status, text))
@@ -516,10 +523,17 @@ impl DaemonClient {
 
     async fn request(&self, method: &str, path: &str, body: Option<String>) -> Result<String> {
         let timeout = if method == "GET" { 15 } else { 360 };
-        self.request_with_timeout(method, path, body, std::time::Duration::from_secs(timeout)).await
+        self.request_with_timeout(method, path, body, std::time::Duration::from_secs(timeout))
+            .await
     }
 
-    async fn request_with_timeout(&self, method: &str, path: &str, body: Option<String>, timeout: std::time::Duration) -> Result<String> {
+    async fn request_with_timeout(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<String>,
+        timeout: std::time::Duration,
+    ) -> Result<String> {
         let (status_code, text) = tokio::time::timeout(timeout, self.send_request(method, path, body))
             .await
             .with_context(|| if method == "GET" {
@@ -787,11 +801,22 @@ impl DaemonClient {
         #[cfg(target_os = "macos")]
         {
             let binary = which::which("homerund")?;
-            let output = tokio::time::timeout(std::time::Duration::from_secs(320),
-                tokio::process::Command::new(binary).arg("--uninstall-service")
-                    .stdin(std::process::Stdio::null()).output())
-                .await.map_err(|_| anyhow::anyhow!("LaunchAgent removal not confirmed; inspect status before retrying"))??;
-            anyhow::ensure!(output.status.success(), "LaunchAgent removal failed: {}", String::from_utf8_lossy(&output.stderr));
+            let output = tokio::time::timeout(
+                std::time::Duration::from_secs(320),
+                tokio::process::Command::new(binary)
+                    .arg("--uninstall-service")
+                    .stdin(std::process::Stdio::null())
+                    .output(),
+            )
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("LaunchAgent removal not confirmed; inspect status before retrying")
+            })??;
+            anyhow::ensure!(
+                output.status.success(),
+                "LaunchAgent removal failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
             Ok(())
         }
         #[cfg(not(target_os = "macos"))]
@@ -883,7 +908,11 @@ mod tests {
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let client = DaemonClient::new(path.clone());
         assert!(!client.may_start_daemon().await);
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(30), client.health()).await.is_err());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), client.health())
+                .await
+                .is_err()
+        );
         assert!(!client.may_start_daemon().await);
         assert!(path.exists());
         drop(listener);
@@ -916,11 +945,22 @@ mod tests {
             while !request.ends_with(b"\r\n\r\n") {
                 request.push(stream.read_u8().await.unwrap());
             }
-            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial").await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial")
+                .await
+                .unwrap();
             std::future::pending::<()>().await;
         });
         let client = DaemonClient::new(socket);
-        let error = client.request_with_timeout("GET", "/health", None, std::time::Duration::from_millis(250)).await.unwrap_err();
+        let error = client
+            .request_with_timeout(
+                "GET",
+                "/health",
+                None,
+                std::time::Duration::from_millis(250),
+            )
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("timed out"));
         assert!(!error.to_string().contains("outcome unknown"));
         server.abort();

@@ -54,7 +54,8 @@ function cpuColor(percent: number): string {
 }
 
 export function Daemon() {
-  const { daemonStarting, daemonConnected, handleStartDaemon } = useOutletContext<RunnersContextType>();
+  const { daemonStarting, daemonConnected, handleStartDaemon } =
+    useOutletContext<RunnersContextType>();
   const { logs, level, setLevel, search, setSearch, follow, setFollow, loading, error } =
     useDaemonLogs();
   const { metrics, error: metricsError, sampledAt } = useMetrics();
@@ -112,7 +113,13 @@ export function Daemon() {
 
       {error && !error.includes("connect") && <div className="error-banner">{error}</div>}
 
-      {metricsError && <p role="status">Metrics unavailable{sampledAt ? ` (last sample ${new Date(sampledAt).toLocaleTimeString()})` : ""}: {metricsError}</p>}
+      {metricsError && (
+        <p role="status">
+          Metrics unavailable
+          {sampledAt ? ` (last sample ${new Date(sampledAt).toLocaleTimeString()})` : ""}:{" "}
+          {metricsError}
+        </p>
+      )}
 
       {/* Daemon controls */}
       <div style={{ display: "flex", gap: "8px", marginBottom: "16px" }}>
@@ -168,7 +175,9 @@ export function Daemon() {
             {daemon ? (
               <span style={{ color: "var(--accent-green)" }}>Running</span>
             ) : (
-              <span style={{ color: "var(--text-secondary)" }}>{daemonConnected === true ? "Connected; metrics unavailable" : "Unavailable"}</span>
+              <span style={{ color: "var(--text-secondary)" }}>
+                {daemonConnected === true ? "Connected; metrics unavailable" : "Unavailable"}
+              </span>
             )}
             {daemon && (
               <span

@@ -40,10 +40,16 @@ pub(crate) async fn do_start_daemon(
     use tauri_plugin_shell::{process::CommandEvent, ShellExt};
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    if !matches!(tokio::time::timeout_at(deadline, client.may_start_daemon()).await, Ok(true)) {
+    if !matches!(
+        tokio::time::timeout_at(deadline, client.may_start_daemon()).await,
+        Ok(true)
+    ) {
         return match tokio::time::timeout_at(deadline, client.health()).await {
             Ok(Ok(_)) => Err("Daemon is already running".into()),
-            _ => Err("Daemon IPC is present or inaccessible; startup not attempted, refresh health".into()),
+            _ => Err(
+                "Daemon IPC is present or inaccessible; startup not attempted, refresh health"
+                    .into(),
+            ),
         };
     }
 
@@ -75,8 +81,7 @@ pub(crate) async fn do_start_daemon(
     });
 
     loop {
-        let probe_deadline =
-            deadline.min(tokio::time::Instant::now() + Duration::from_millis(500));
+        let probe_deadline = deadline.min(tokio::time::Instant::now() + Duration::from_millis(500));
         if matches!(
             tokio::time::timeout_at(probe_deadline, client.health()).await,
             Ok(Ok(_))
@@ -110,18 +115,30 @@ pub async fn start_daemon(
 }
 
 /// Helper: stop the daemon (not a Tauri command — avoids State<> lifetime issues)
-async fn remove_startup_service(_app: &tauri::AppHandle, client: &crate::client::DaemonClient) -> Result<(), String> {
+async fn remove_startup_service(
+    _app: &tauri::AppHandle,
+    client: &crate::client::DaemonClient,
+) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         use tauri_plugin_shell::ShellExt;
         let _ = client;
-        let command = _app.shell().sidecar("homerund").map_err(|error| error.to_string())?
+        let command = _app
+            .shell()
+            .sidecar("homerund")
+            .map_err(|error| error.to_string())?
             .args(["--uninstall-service"]);
         let output = tokio::time::timeout(std::time::Duration::from_secs(320), command.output())
-            .await.map_err(|_| "LaunchAgent removal not confirmed; inspect status before retrying".to_owned())?
+            .await
+            .map_err(|_| {
+                "LaunchAgent removal not confirmed; inspect status before retrying".to_owned()
+            })?
             .map_err(|error| error.to_string())?;
         if !output.status.success() {
-            return Err(format!("LaunchAgent removal failed: {}", String::from_utf8_lossy(&output.stderr)));
+            return Err(format!(
+                "LaunchAgent removal failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
         }
         Ok(())
     }
@@ -129,7 +146,10 @@ async fn remove_startup_service(_app: &tauri::AppHandle, client: &crate::client:
     client.uninstall_service().await
 }
 
-async fn do_stop_daemon(app: &tauri::AppHandle, client: crate::client::DaemonClient) -> Result<bool, String> {
+async fn do_stop_daemon(
+    app: &tauri::AppHandle,
+    client: crate::client::DaemonClient,
+) -> Result<bool, String> {
     let active_runners = match client.shutdown().await {
         Ok(count) => count,
         Err(error) => {
@@ -137,9 +157,11 @@ async fn do_stop_daemon(app: &tauri::AppHandle, client: crate::client::DaemonCli
             match classify_shutdown_error(&message, client.socket_exists()) {
                 ShutdownErrorDisposition::ServiceManaged => {
                     let retry_client = client.clone_connection();
-                    remove_startup_service(app, &retry_client).await.map_err(|error| {
-                        format!("Failed to uninstall daemon startup service: {error}")
-                    })?;
+                    remove_startup_service(app, &retry_client)
+                        .await
+                        .map_err(|error| {
+                            format!("Failed to uninstall daemon startup service: {error}")
+                        })?;
                     match retry_client.shutdown().await {
                         Ok(count) => count,
                         Err(retry_error) => {
@@ -177,7 +199,10 @@ async fn do_stop_daemon(app: &tauri::AppHandle, client: crate::client::DaemonCli
 }
 
 #[tauri::command]
-pub async fn stop_daemon(app_handle: tauri::AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+pub async fn stop_daemon(
+    app_handle: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
     let _lifecycle = DAEMON_LIFECYCLE.lock().await;
     let client = state.client.lock().await.clone_connection();
     do_stop_daemon(&app_handle, client).await
@@ -334,7 +359,10 @@ pub async fn install_service(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn uninstall_service(app_handle: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+pub async fn uninstall_service(
+    app_handle: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
     let _lifecycle = DAEMON_LIFECYCLE.lock().await;
     let client = state.client.lock().await.clone_connection();
     remove_startup_service(&app_handle, &client).await
@@ -479,7 +507,9 @@ pub async fn rerun_workflow(
     expected_attempt: u32,
 ) -> Result<(), String> {
     let client = state.client.lock().await.clone_connection();
-    client.rerun_workflow(&runner_id, &run_url, expected_attempt).await
+    client
+        .rerun_workflow(&runner_id, &run_url, expected_attempt)
+        .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -509,7 +539,9 @@ pub async fn delete_history_entry(
     job_number: Option<u32>,
 ) -> Result<(), String> {
     let client = state.client.lock().await.clone_connection();
-    client.delete_history_entry(&runner_id, &started_at, job_number).await
+    client
+        .delete_history_entry(&runner_id, &started_at, job_number)
+        .await
 }
 
 #[tauri::command]

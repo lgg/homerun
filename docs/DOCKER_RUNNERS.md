@@ -60,11 +60,11 @@ You don't need to install the runner itself, `git`, or anything runner-specific 
 
 Fields on a container runner's config (`container` object in the API; only `image` is currently exposed in the desktop wizard):
 
-| Field       | Type                    | Required | Notes                                                                                                  |
-| ----------- | ----------------------- | -------- | ------------------------------------------------------------------------------------------------------ |
-| `image`     | string                  | yes      | Any pullable registry ref, or a locally built/tagged image name.                                       |
-| `extra_env` | array of `[key, value]` | no | Nonsecret environment variables only. API-only. |
-| `secret_env` | array of `[key, reference]` | no | References to native credentials, resolved before registration. API-only. |
+| Field        | Type                        | Required | Notes                                                                     |
+| ------------ | --------------------------- | -------- | ------------------------------------------------------------------------- |
+| `image`      | string                      | yes      | Any pullable registry ref, or a locally built/tagged image name.          |
+| `extra_env`  | array of `[key, value]`     | no       | Nonsecret environment variables only. API-only.                           |
+| `secret_env` | array of `[key, reference]` | no       | References to native credentials, resolved before registration. API-only. |
 
 Not yet configurable (planned, see [roadmap](../README.md#roadmap)): per-runner CPU/memory limits, ephemeral (per-job) lifecycle.
 

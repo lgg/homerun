@@ -17,7 +17,9 @@ export function Layout() {
     // The native command is a no-op unless an explicit package smoke marker
     // was requested. A committed layout proves the packaged JS actually ran.
     if ("__TAURI_INTERNALS__" in window) {
-      void invoke("package_smoke_ready").catch((error) => console.error("Package readiness:", error));
+      void invoke("package_smoke_ready").catch((error) =>
+        console.error("Package readiness:", error),
+      );
     }
   }, []);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
@@ -179,7 +181,9 @@ export function Layout() {
             </button>
           </div>
         )}
-        <Outlet context={{ ...runnersHook, daemonStarting: starting, daemonConnected, handleStartDaemon }} />
+        <Outlet
+          context={{ ...runnersHook, daemonStarting: starting, daemonConnected, handleStartDaemon }}
+        />
       </main>
     </div>
   );

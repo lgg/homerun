@@ -28,12 +28,14 @@ pub async fn patch_preferences(
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
         for (key, value) in changes {
             let field = merged.get_mut(key).ok_or_else(|| {
-                (StatusCode::BAD_REQUEST, format!("Unknown preference: {key}"))
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("Unknown preference: {key}"),
+                )
             })?;
             *field = value.clone();
         }
-        serde_json::from_value(merged)
-            .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))
+        serde_json::from_value(merged).map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))
     })
     .await
 }
@@ -169,11 +171,9 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         let mut changed = previous.clone();
         changed.notify_status_changes = !previous.notify_status_changes;
-        let result = super::update_preferences(
-            axum::extract::State(state.clone()),
-            axum::Json(changed),
-        )
-        .await;
+        let result =
+            super::update_preferences(axum::extract::State(state.clone()), axum::Json(changed))
+                .await;
         assert_eq!(result.unwrap_err().0, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(state.config.read().await.preferences, previous);
         assert!(path.is_dir());

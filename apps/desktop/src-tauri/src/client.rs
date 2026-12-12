@@ -1,8 +1,8 @@
-#[path = "../../../../crates/ipc_probe.rs"]
-mod ipc_probe;
 #[cfg(windows)]
 #[path = "../../../../crates/ipc_identity.rs"]
 mod ipc_identity;
+#[path = "../../../../crates/ipc_probe.rs"]
+mod ipc_probe;
 use futures::{stream::SplitStream, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -456,16 +456,22 @@ impl DaemonClient {
         }
         #[cfg(windows)]
         {
-            Ok(Self::new_pipe(ipc_identity::pipe_name().map_err(|error| error.to_string())?))
+            Ok(Self::new_pipe(
+                ipc_identity::pipe_name().map_err(|error| error.to_string())?,
+            ))
         }
     }
 
     /// A stalled health response does not imply the endpoint is absent.
     pub async fn may_start_daemon(&self) -> bool {
         #[cfg(unix)]
-        { ipc_probe::may_start(&self.socket_path).await }
+        {
+            ipc_probe::may_start(&self.socket_path).await
+        }
         #[cfg(windows)]
-        { ipc_probe::may_start(&self.pipe_name).await }
+        {
+            ipc_probe::may_start(&self.pipe_name).await
+        }
     }
 
     /// Check if the daemon socket/pipe exists.
@@ -547,12 +553,21 @@ impl DaemonClient {
         path: &str,
         body: Option<String>,
     ) -> Result<String, String> {
-        let seconds = if method == "GET" || path.ends_with("/run-status") { 15 } else { 360 };
-        self.request_with_timeout(method, path, body, std::time::Duration::from_secs(seconds)).await
+        let seconds = if method == "GET" || path.ends_with("/run-status") {
+            15
+        } else {
+            360
+        };
+        self.request_with_timeout(method, path, body, std::time::Duration::from_secs(seconds))
+            .await
     }
 
     async fn request_with_timeout(
-        &self, method: &str, path: &str, body: Option<String>, timeout: std::time::Duration,
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<String>,
+        timeout: std::time::Duration,
     ) -> Result<String, String> {
         // A timed-out mutation may have been accepted by the daemon.
         // Never retry it automatically: reconcile state with a subsequent read.
@@ -835,12 +850,25 @@ impl DaemonClient {
     }
 
     pub async fn get_history_snapshot(&self, runner_id: &str) -> Result<HistorySnapshot, String> {
-        let body = self.request("GET", &format!("/runners/{runner_id}/history/snapshot"), None).await?;
+        let body = self
+            .request(
+                "GET",
+                &format!("/runners/{runner_id}/history/snapshot"),
+                None,
+            )
+            .await?;
         serde_json::from_str(&body).map_err(|e| e.to_string())
     }
 
-    pub async fn rerun_workflow(&self, runner_id: &str, run_url: &str, expected_attempt: u32) -> Result<(), String> {
-        let payload = serde_json::json!({ "run_url": run_url, "expected_attempt": expected_attempt }).to_string();
+    pub async fn rerun_workflow(
+        &self,
+        runner_id: &str,
+        run_url: &str,
+        expected_attempt: u32,
+    ) -> Result<(), String> {
+        let payload =
+            serde_json::json!({ "run_url": run_url, "expected_attempt": expected_attempt })
+                .to_string();
         self.request(
             "POST",
             &format!("/runners/{runner_id}/rerun"),
@@ -878,7 +906,8 @@ impl DaemonClient {
         started_at: &str,
         job_number: Option<u32>,
     ) -> Result<(), String> {
-        let payload = serde_json::json!({ "started_at": started_at, "job_number": job_number }).to_string();
+        let payload =
+            serde_json::json!({ "started_at": started_at, "job_number": job_number }).to_string();
         self.request(
             "DELETE",
             &format!("/runners/{runner_id}/history/entry"),
@@ -1054,10 +1083,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn request_deadline_covers_headers_and_body_without_replaying_mutations() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         for send_headers in [false, true] {
-            let directory = std::env::temp_dir().join(format!("homerun-ipc-{}", uuid::Uuid::new_v4()));
+            let directory =
+                std::env::temp_dir().join(format!("homerun-ipc-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir(&directory).unwrap();
             let socket = directory.join("fixture.sock");
             let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -1072,12 +1102,18 @@ mod tests {
                 }
                 assert!(request.starts_with(b"POST /mutation "));
                 if send_headers {
-                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial").await.unwrap();
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial")
+                        .await
+                        .unwrap();
                 }
                 std::future::pending::<()>().await;
             });
             let client = DaemonClient::new(socket);
-            let error = client.request_with_timeout("POST", "/mutation", None, Duration::from_millis(250)).await.unwrap_err();
+            let error = client
+                .request_with_timeout("POST", "/mutation", None, Duration::from_millis(250))
+                .await
+                .unwrap_err();
             assert!(error.contains("outcome unknown"));
             assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
             server.abort();
@@ -1108,7 +1144,10 @@ fn parse_shutdown_response(body: &str) -> Result<usize, String> {
 #[cfg(test)]
 #[test]
 fn shutdown_requires_confirmed_active_runner_count() {
-    assert_eq!(parse_shutdown_response(r#"{"active_runners":0}"#).unwrap(), 0);
+    assert_eq!(
+        parse_shutdown_response(r#"{"active_runners":0}"#).unwrap(),
+        0
+    );
     for invalid in [
         "{}",
         "not json",

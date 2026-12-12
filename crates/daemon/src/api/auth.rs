@@ -5,13 +5,19 @@ use crate::auth::{AuthFailure, AuthStatus, DeviceFlowResponse};
 use crate::server::AppState;
 
 fn auth_error(error: anyhow::Error) -> (StatusCode, String) {
-    let kind = error.downcast_ref::<AuthFailure>().copied().unwrap_or_else(|| {
-        if error.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout) {
-            AuthFailure::Timeout
-        } else {
-            AuthFailure::Upstream
-        }
-    });
+    let kind = error
+        .downcast_ref::<AuthFailure>()
+        .copied()
+        .unwrap_or_else(|| {
+            if error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout)
+            {
+                AuthFailure::Timeout
+            } else {
+                AuthFailure::Upstream
+            }
+        });
     let status = match kind {
         AuthFailure::InvalidCredential => StatusCode::UNAUTHORIZED,
         AuthFailure::Denied => StatusCode::FORBIDDEN,
