@@ -1,6 +1,44 @@
 # Audit remediation tracker — #50–#56
 
-Status: **CI validation in progress; do not merge or publish yet**. See the latest CI checkpoint below for platform evidence and outstanding acceptance. Original issue checkboxes remain open pending their individual acceptance.
+Status: **Implementation merged and v0.12.16 published.** The active remaining
+acceptance tracker is [#60](https://github.com/lgg/homerun/issues/60); the Docker
+image security investigation is [#58](https://github.com/lgg/homerun/issues/58).
+The seven original audit issues are closed as superseded, not as a claim that
+every external acceptance scenario passed.
+
+## Current verified checkpoint — 2026-12-13
+
+- [PR #57](https://github.com/lgg/homerun/pull/57) merged. The final
+  [CI run 48990054461](https://github.com/lgg/homerun/actions/runs/48990054461)
+  passed all four native quality jobs, including the three required delegated
+  Linux cgroup fixtures. The isolated native credential-store contract remains
+  opt-in and was not executed.
+- Reviewed coverage floors passed: workspace 77.47% lines / 80.62% functions;
+  Tauri 19.47% / 10.04%; frontend 55.82% / 42.84% / 40.38% branches.
+  Rust branch metrics were unavailable. Both Rust lockfile advisory scans and
+  the existing npm high-severity gate passed; warnings and three moderate npm
+  findings remain visible.
+- [v0.12.16](https://github.com/lgg/homerun/releases/tag/v0.12.16) is stable;
+  all 11 platform files and SHA256SUMS.txt were published after package smoke
+  checks. Clean installer/minimum OS and interactive native acceptance are not
+  inferred from smoke tests. Homebrew Tap update was skipped.
+- [PR #59](https://github.com/lgg/homerun/pull/59) merged. Its
+  [CI run 49091008545](https://github.com/lgg/homerun/actions/runs/49091008545)
+  passed 50 policy tests and reused the prior four native quality results
+  without rebuilding or rerunning the native gates. No new release was made.
+  End-to-end package reuse awaits the next actual release.
+- The Docker images passed architecture/runtime smoke checks but failed the
+  security scan. Do not promote the candidates until #58 is resolved.
+- All outstanding acceptance and maintenance are consolidated in #60, including
+  the documented native detached-process containment limits. No repeat full CI
+  or release is needed for this documentation reconciliation.
+
+## Historical implementation record
+
+The original checkboxes, status labels and dated checkpoints below are preserved
+as historical implementation evidence. They are **not current instructions** to
+run CI, merge, or publish; consult the current checkpoint and active issues
+above for outstanding work.
 
 Base: `8289bd9294b67b77b6df95ac1b7cb36ae977b275`.
 Working branch: `audit/fix-50-56`.
