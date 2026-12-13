@@ -2,6 +2,7 @@
 """Publish a trusted tag only after independent native platform runs pass."""
 
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -36,6 +37,28 @@ PLATFORMS = {
         "HomeRun-x86_64": ["HomeRun_{version}_x64.dmg"],
     },
 }
+
+
+# Candidate and release runs share exactly the same package identity policy.
+SPEC = importlib.util.spec_from_file_location("quality_receipt", Path(__file__).with_name("quality-receipt.py"))
+evidence = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(evidence)
+
+
+def content_pipeline(sha):
+    return subprocess.run(
+        ["git", "cat-file", "-e", f"{sha}:.github/actions/package-linux/action.yml"],
+        capture_output=True,
+    ).returncode == 0
+
+
+def candidate_run(workflow, tag, sha, required, with_receipt=False):
+    if not content_pipeline(sha):
+        return None
+    platform = next(key for key, (_, file) in evidence.PLATFORMS.items() if file == workflow)
+    key = evidence.fingerprint(sha, "package")
+    return evidence.find_receipt("package", platform, key, tag[1:],
+                                 required_artifacts=required, with_receipt=with_receipt)
 
 
 def run(*args):
@@ -107,6 +130,9 @@ def recover(tag, sha):
     subprocess.run(["git", "merge-base", "--is-ancestor", sha, "HEAD"], check=True)
 
     def workflow_action(workflow, required):
+        if workflow in PLATFORMS and candidate_run(workflow, tag, sha, required) is not None:
+            print(f"{workflow}: verified candidate package reused")
+            return True
         candidates = pages(
             f"repos/{REPO}/actions/workflows/{workflow}/runs?head_sha={sha}&per_page=100",
             "workflow_runs",
@@ -115,6 +141,10 @@ def recover(tag, sha):
             candidates, tag, sha, required,
             lambda rid: pages(f"repos/{REPO}/actions/runs/{rid}/artifacts?per_page=100", "artifacts"),
         )
+        # A content-era success without valid retained package evidence is
+        # not reusable. Legacy exact-tag runs keep their original contract.
+        if workflow in PLATFORMS and content_pipeline(sha) and decision == "ready":
+            decision, run_id = "dispatch", None
         print(f"{workflow}: {decision}")
         if decision == "retry":
             subprocess.run(["gh", "run", "rerun", str(run_id), "--failed", "--repo", REPO], check=True)
@@ -139,7 +169,19 @@ def recover(tag, sha):
                 )
         else:
             workflow_action("release-build.yml", [])
-    workflow_action("docker-runner-image.yml", [])
+    # Docker has a separate security/publication lifecycle. Start its first
+    # run for a new tag, but never retry a failed image audit while recovering
+    # a desktop release.
+    if not published:
+        docker_runs = pages(
+            f"repos/{REPO}/actions/workflows/docker-runner-image.yml/runs?head_sha={sha}&per_page=100",
+            "workflow_runs",
+        )
+        if not any(trusted_candidate(candidate, tag, sha) for candidate in docker_runs):
+            subprocess.run(
+                ["gh", "workflow", "run", "docker-runner-image.yml", "--repo", REPO, "--ref", tag],
+                check=True,
+            )
 
 
 def collect_files(directory, expected):
@@ -166,55 +208,42 @@ def has_newer_release(releases, tag):
     )
 
 
-def recovery_macos_runs(tag, sha):
-    """Reuse the completed Intel recovery; collect only the new ARM64 package."""
-    workflow = ".github/workflows/release-recovery-v0.12.16.yml"
-    if (tag != "v0.12.16"
-            or sha != "66206509fbc7231d2f89dbba46af4dfb71afa457"
-            or os.environ.get("GITHUB_REF") != "refs/heads/master"
-            or os.environ.get("GITHUB_WORKFLOW_REF") != f"{REPO}/{workflow}@refs/heads/master"):
-        raise RuntimeError("Untrusted macOS recovery request")
-    arm_run = int(os.environ["GITHUB_RUN_ID"])
-    intel_run = 48998117082
-
-    def verified(run_id, revision, job_name, required, completed=False):
-        metadata = json.loads(run("gh", "api", f"repos/{REPO}/actions/runs/{run_id}"))
-        if (metadata.get("path") != workflow
-                or metadata.get("head_sha") != revision
-                or metadata.get("head_branch") != "master"
-                or metadata.get("event") not in ("push", "workflow_dispatch")
-                or (metadata.get("head_repository") or {}).get("full_name") != REPO
-                or (completed and metadata.get("status") != "completed")):
-            raise RuntimeError("Recovery run identity mismatch")
-        jobs = pages(f"repos/{REPO}/actions/runs/{run_id}/jobs?filter=all&per_page=100", "jobs")
-        required_steps = {"Verify tag and previously successful quality gates",
-                          "Reuse the retained verified CLI and daemon",
-                          "Rebuild only the missing DMG", "Run full native package smoke checks"}
-        if not any(job["name"] == job_name and job.get("status") == "completed"
-                   and job.get("conclusion") == "success"
-                   and required_steps <= {step["name"] for step in job.get("steps", [])
-                                          if step.get("conclusion") == "success"}
-                   for job in jobs):
-            raise RuntimeError(f"Native package recovery not verified: {job_name}")
-        artifacts = pages(f"repos/{REPO}/actions/runs/{run_id}/artifacts?per_page=100", "artifacts")
-        for name in required:
-            matches = [item for item in artifacts if item["name"] == name
-                       and not item["expired"] and item["size_in_bytes"] > 0]
-            if len(matches) != 1:
-                raise RuntimeError(f"Expected one retained recovery artifact: {name}")
-        return run_id
-
-    return {
-        "release-macos-arm64.yml": verified(
-            arm_run, os.environ["GITHUB_SHA"], "Recover macOS ARM64",
-            {"cli-aarch64", "HomeRun-aarch64"}),
-        "release-macos-intel.yml": verified(
-            intel_run, "46025a307b95cee1e6d03084f4f9879a0b1153ab", "Recover macOS Intel",
-            {"cli-x86_64", "HomeRun-x86_64"}, completed=True),
-    }
+def repository_policy_verified(run_id):
+    metadata = json.loads(run("gh", "api", f"repos/{REPO}/actions/runs/{run_id}"))
+    if metadata.get("path") != ".github/workflows/ci.yml":
+        return False
+    jobs = pages(f"repos/{REPO}/actions/runs/{run_id}/jobs?filter=all&per_page=100", "jobs")
+    required = {"Verify release versions", "Resolve native input identity",
+                "Release orchestration regression tests", "Repository checks"}
+    return any(job.get("name") == "Repository and release policy"
+               and job.get("status") == "completed" and job.get("conclusion") == "success"
+               and required <= {step["name"] for step in job.get("steps", []) if step.get("conclusion") == "success"}
+               for job in jobs)
 
 
-def main(recover_macos=False):
+def ensure_repository_policy(sha, selected):
+    if not content_pipeline(sha) or any(repository_policy_verified(run_id) for run_id in set(selected.values())):
+        return
+    # A direct tag may have no PR candidate. Run the independent lightweight
+    # policy once, not the native application quality matrix again.
+    with tempfile.TemporaryDirectory(prefix="homerun-policy-") as directory:
+        root = Path(directory) / "source"
+        subprocess.run(["git", "worktree", "add", "--detach", str(root), sha], check=True)
+        try:
+            safe_env = {key: value for key, value in os.environ.items() if key not in ("GH_TOKEN", "GITHUB_TOKEN")}
+            subprocess.run(["python3", "scripts/ci/check-release-version.py"], cwd=root, check=True, env=safe_env)
+            subprocess.run(["python3", "-m", "unittest", "discover", "-s", "scripts/ci", "-p", "test_*.py"], cwd=root, check=True, env=safe_env)
+            subprocess.run(["pipx", "install", "pre-commit"], check=True, env=safe_env)
+            subprocess.run(
+                ["pre-commit", "run", "--all-files", "--show-diff-on-failure"],
+                cwd=root, check=True,
+                env={**safe_env, "SKIP": "no-commit-to-branch,cargo-test,cargo-clippy,cargo-fmt,typescript-check"},
+            )
+        finally:
+            subprocess.run(["git", "worktree", "remove", "--force", str(root)], check=True)
+
+
+def main():
     if os.environ["GITHUB_REPOSITORY"] != REPO:
         raise RuntimeError("Release publication is restricted to the maintained fork.")
     tag = os.environ.get("RELEASE_TAG", "")
@@ -238,9 +267,16 @@ def main(recover_macos=False):
         print(f"{tag} is already published; no assets will be overwritten.")
         return
 
-    selected = recovery_macos_runs(tag, sha) if recover_macos else {}
+    selected = {}
+    digests = {}
     for workflow, required in PLATFORMS.items():
-        if workflow in selected:
+        candidate = candidate_run(workflow, tag, sha, required, with_receipt=True)
+        if candidate is not None:
+            selected[workflow], receipt = candidate
+            digests.update(receipt["files"])
+            continue
+        if content_pipeline(sha):
+            selected[workflow] = None
             continue
         candidates = pages(
             f"repos/{REPO}/actions/workflows/{workflow}/runs?head_sha={sha}&per_page=100",
@@ -263,6 +299,7 @@ def main(recover_macos=False):
         print(f"::notice::{message}")
         return
 
+    ensure_repository_policy(sha, selected)
     with tempfile.TemporaryDirectory(prefix="homerun-release-") as temp:
         root = Path(temp)
         output = root / "release"
@@ -279,6 +316,10 @@ def main(recover_macos=False):
                 )
                 expected = [name.format(tag=tag, version=tag[1:]) for name in templates]
                 for name, file in collect_files(target, expected).items():
+                    if name in digests:
+                        with file.open("rb") as stream:
+                            if hashlib.file_digest(stream, "sha256").hexdigest() != digests[name]:
+                                raise RuntimeError(f"Package differs from verified build: {name}")
                     destination = output / name
                     if destination.exists():
                         raise RuntimeError(f"Duplicate release asset: {name}")
@@ -319,8 +360,6 @@ def main(recover_macos=False):
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "--recover":
         recover(sys.argv[2], sys.argv[3])
-    elif sys.argv[1:] == ["--recover-macos-v0.12.16"]:
-        main(recover_macos=True)
     elif len(sys.argv) == 1:
         main()
     else:

@@ -21,12 +21,40 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
+  identity:
+    name: Resolve release input identity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      quality: ${{ steps.identity.outputs.quality }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify immutable release tag and version
+        run: |
+          test "$GITHUB_REPOSITORY" = lgg/homerun
+          test "$GITHUB_REF_TYPE" = tag
+          git merge-base --is-ancestor HEAD origin/master
+          python3 scripts/ci/check-release-version.py --tag "$GITHUB_REF_NAME"
+      - name: Compute native input identity
+        id: identity
+        run: python3 scripts/ci/quality-receipt.py identity
+
   platform:
+    needs: identity
+    concurrency:
+      group: homerun-native-${{ needs.identity.outputs.quality }}-ubuntu-24.04
+      cancel-in-progress: false
     name: Quality and build (Ubuntu x64)
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
       APPIMAGE_EXTRACT_AND_RUN: "1"
+      QUALITY_PLATFORM: ubuntu-24.04
+      PACKAGE_ARTIFACTS: HomeRun-linux-x64
+      RELEASE_TAG: ${{ github.ref_name }}
     steps:
       - name: Require a release tag in the fork
         shell: bash
@@ -45,42 +73,60 @@ jobs:
       - name: Verify release versions
         shell: bash
         run: python3 scripts/ci/check-release-version.py --tag "$GITHUB_REF_NAME"
-      - uses: ./.github/actions/setup-build
-      - name: Find verified quality receipt
-        id: quality-reuse
+      - name: Find verified package receipt
+        id: package-reuse
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          QUALITY_PLATFORM: ubuntu-24.04
-        run: python3 scripts/ci/quality-receipt.py reuse
+        run: python3 scripts/ci/quality-receipt.py reuse-package
+      - uses: ./.github/actions/setup-build
+        if: steps.package-reuse.outputs.reused != 'true'
+      - name: Find verified quality receipt
+        id: quality-reuse
+        if: steps.package-reuse.outputs.reused != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/quality-receipt.py reuse --tools
       - name: Quality gates
-        if: steps.quality-reuse.outputs.reused != 'true'
+        id: gates
+        if: steps.package-reuse.outputs.reused != 'true' && steps.quality-reuse.outputs.reused != 'true'
         uses: ./.github/actions/quality
-      - name: Build and package CLI and sidecar
+      - name: Record verified quality evidence
+        if: steps.gates.outcome == 'success'
+        id: quality-record
         shell: bash
-        run: |
-          cargo build --locked --release -p homerund -p homerun
-          mkdir -p apps/desktop/src-tauri/binaries cli-dist ci-output
-          cp target/release/homerund apps/desktop/src-tauri/binaries/homerund-x86_64-unknown-linux-gnu
-          cp target/release/homerun target/release/homerund cli-dist/
-          tar --owner=0 --group=0 --numeric-owner -czf "ci-output/homerun-$GITHUB_REF_NAME-x86_64-unknown-linux-gnu.tar.gz" -C cli-dist .
-      - name: Install Linux credential runtime prerequisite
-        run: sudo apt-get update && sudo apt-get install -y libsecret-tools xvfb xauth
-      - name: Build Tauri app (AppImage + DEB)
-        working-directory: apps/desktop
-        run: npx --no-install tauri build --bundles appimage,deb
-      - name: Collect desktop packages
-        run: |
-          cp apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage ci-output/
-          cp apps/desktop/src-tauri/target/release/bundle/deb/*.deb ci-output/
-      - name: Smoke-check packaged CLI and desktop artifacts
+        run: python3 scripts/ci/quality-receipt.py record
+      - name: Adopt verified legacy quality evidence
+        if: steps.quality-reuse.outputs.legacy == 'true'
+        id: quality-adopt
         shell: bash
-        run: python3 scripts/ci/smoke-packages.py "$GITHUB_REF_NAME"
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        run: python3 scripts/ci/quality-receipt.py adopt
+      - name: Upload verified quality receipt
+        if: steps.quality-record.outcome == 'success' || steps.quality-adopt.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: HomeRun-linux-x64
-          path: ci-output/*
+          name: ${{ steps.quality-record.outputs.name || steps.quality-adopt.outputs.name }}
+          path: ${{ runner.temp }}/homerun-quality-receipt.json
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 90
+          overwrite: true
+      - name: Build and smoke-check release packages
+        if: steps.package-reuse.outputs.reused != 'true'
+        uses: ./.github/actions/package-linux
+      - name: Record verified package evidence
+        if: steps.package-reuse.outputs.reused != 'true'
+        id: package-record
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/quality-receipt.py record-package
+      - name: Upload verified package receipt
+        if: steps.package-record.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.package-record.outputs.name }}
+          path: ${{ runner.temp }}/homerun-package-receipt.json
+          if-no-files-found: error
+          retention-days: 90
           overwrite: true

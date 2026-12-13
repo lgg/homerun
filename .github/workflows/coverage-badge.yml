@@ -5,10 +5,11 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: homerun-coverage-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -17,19 +18,72 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
+  identity:
+    name: Resolve coverage input identity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      quality: ${{ steps.identity.outputs.quality }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Compute native input identity
+        id: identity
+        run: python3 scripts/ci/quality-receipt.py identity
+
   coverage:
     name: Measure coverage on Ubuntu
+    needs: identity
+    concurrency:
+      group: homerun-native-${{ needs.identity.outputs.quality }}-ubuntu-24.04
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - name: Find existing measured coverage
+        id: coverage-reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QUALITY_PLATFORM: ubuntu-24.04
+        run: python3 scripts/ci/quality-receipt.py reuse-coverage
+      - name: Reuse measured coverage without running tests
+        if: steps.coverage-reuse.outputs.reused == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ steps.coverage-reuse.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name measured-coverage --dir "$RUNNER_TEMP/retained-coverage"
+          mkdir -p ci-output
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import shutil
+
+          source = Path(os.environ["RUNNER_TEMP"], "retained-coverage")
+          for old, new in (("workspace.info", "rust-lcov.info"), ("tauri.info", "tauri-lcov.info"),
+                           ("lcov.info", "react-lcov.info"), ("measurement-provenance.json", "measurement-provenance.json")):
+              matches = list(source.rglob(old))
+              if len(matches) != 1:
+                  raise RuntimeError(f"Expected one retained report: {old}")
+              shutil.copy2(matches[0], Path("ci-output", new))
+          PY
+          cat ci-output/rust-lcov.info ci-output/tauri-lcov.info ci-output/react-lcov.info > ci-output/lcov.info
+          python3 scripts/ci/coverage-gate.py --workspace ci-output/rust-lcov.info --tauri ci-output/tauri-lcov.info --frontend ci-output/react-lcov.info --baseline scripts/ci/coverage-baseline.json --candidate ci-output/baseline-candidate.json --require-baseline | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Reused measured coverage from run $SOURCE_RUN" >> "$GITHUB_STEP_SUMMARY"
       - uses: ./.github/actions/setup-build
+        if: steps.coverage-reuse.outputs.reused != 'true'
       - name: Install pinned coverage tool
+        if: steps.coverage-reuse.outputs.reused != 'true'
         shell: bash
         run: cargo install cargo-llvm-cov --version 0.9.4 --locked
       - name: Measure Rust and frontend coverage
+        if: steps.coverage-reuse.outputs.reused != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -44,12 +98,13 @@ jobs:
           sed -i "s|^SF:$GITHUB_WORKSPACE/|SF:|" ci-output/rust-lcov.info
           sed -i "s|^SF:$GITHUB_WORKSPACE/|SF:|" ci-output/tauri-lcov.info
           cat ci-output/rust-lcov.info ci-output/tauri-lcov.info ci-output/react-lcov.info > ci-output/lcov.info
-          python3 scripts/ci/coverage-gate.py --workspace ci-output/rust-lcov.info --tauri ci-output/tauri-lcov.info --frontend ci-output/react-lcov.info --baseline scripts/ci/coverage-baseline.json --candidate ci-output/baseline-candidate.json --require-baseline | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 scripts/ci/coverage-gate.py --workspace ci-output/rust-lcov.info --tauri ci-output/tauri-lcov.info --frontend ci-output/react-lcov.info --baseline scripts/ci/coverage-baseline.json --candidate ci-output/baseline-candidate.json --require-baseline --revision "$(git rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: quality-coverage
           path: |
             ci-output/*lcov.info
             ci-output/baseline-candidate.json
+            ci-output/measurement-provenance.json
           if-no-files-found: error
           retention-days: 1
