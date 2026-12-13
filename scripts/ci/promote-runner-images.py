@@ -41,23 +41,10 @@ def newest(tags):
 
 
 def trusted_release():
-    recovery = os.environ.get("HOMERUN_RECOVERY_TAG")
-    if recovery:
-        if (os.environ["GITHUB_REPOSITORY"] != "lgg/homerun"
-                or os.environ["GITHUB_REF"] != "refs/heads/master"
-                or recovery != "v0.12.16"
-                or os.environ.get("GITHUB_WORKFLOW_REF") !=
-                "lgg/homerun/.github/workflows/release-recovery-v0.12.16.yml@refs/heads/master"):
-            raise RuntimeError("Untrusted release recovery")
-        tag = recovery
-        expected_commit = "66206509fbc7231d2f89dbba46af4dfb71afa457"
-        if run("git", "rev-parse", "HEAD") != expected_commit:
-            raise RuntimeError("Recovery checkout is not the immutable release revision")
-    else:
-        if os.environ["GITHUB_REF_TYPE"] != "tag":
-            return None, None
-        tag = os.environ["GITHUB_REF_NAME"]
-        expected_commit = os.environ["GITHUB_SHA"]
+    if os.environ["GITHUB_REF_TYPE"] != "tag":
+        return None, None
+    tag = os.environ["GITHUB_REF_NAME"]
+    expected_commit = os.environ["GITHUB_SHA"]
     if version(tag) is None:
         raise RuntimeError("Release image requires a canonical vX.Y.Z tag")
     # Refresh the public repository's refs without persisting an auth token.

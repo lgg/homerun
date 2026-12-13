@@ -4,14 +4,24 @@ on:
   pull_request:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      package:
+        description: Build release candidate packages for the current manifest version
+        type: boolean
+        default: false
   workflow_call:
+    inputs:
+      package:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: homerun-ci-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -21,38 +31,176 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
-  quality:
-    name: Quality (${{ matrix.platform }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: Ubuntu x64
-            runner: ubuntu-24.04
-          - platform: Windows x64
-            runner: windows-2022
-          - platform: macOS ARM64
-            runner: macos-26
-          - platform: macOS Intel
-            runner: macos-15-intel
+  repository:
+    name: Repository and release policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      quality: ${{ steps.identity.outputs.quality }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-build
-      - uses: ./.github/actions/quality
-      - name: Record verified revision and environment
+      - name: Verify release versions
+        run: python3 scripts/ci/check-release-version.py
+      - name: Resolve native input identity
+        id: identity
+        run: python3 scripts/ci/quality-receipt.py identity
+      - name: Release orchestration regression tests
+        run: python3 -m unittest discover -s scripts/ci -p 'test_*.py'
+      - name: Repository checks
+        run: |
+          pipx install pre-commit
+          # Native tests, clippy, formatting and TypeScript compilation have
+          # their own mandatory quality gate; do not invoke them twice.
+          SKIP=no-commit-to-branch,cargo-test,cargo-clippy,cargo-fmt,typescript-check pre-commit run --all-files --show-diff-on-failure
+
+  quality:
+    name: Quality (${{ matrix.platform }})
+    needs: repository
+    if: ${{ !cancelled() }}
+    runs-on: ${{ matrix.runner }}
+    concurrency:
+      group: homerun-native-${{ needs.repository.outputs.quality }}-${{ matrix.runner }}
+      cancel-in-progress: false
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Windows x64
+            runner: windows-2022
+            package: windows
+            artifacts: cli-windows-x64 HomeRun-windows-x64-portable HomeRun-windows-x64-msi HomeRun-windows-x64-nsis
+          - platform: Ubuntu x64
+            runner: ubuntu-24.04
+            package: linux
+            artifacts: HomeRun-linux-x64
+          - platform: macOS ARM64
+            runner: macos-26
+            package: macos-arm64
+            artifacts: cli-aarch64 HomeRun-aarch64
+          - platform: macOS Intel
+            runner: macos-15-intel
+            package: macos-intel
+            artifacts: cli-x86_64 HomeRun-x86_64
+    env:
+      QUALITY_PLATFORM: ${{ matrix.runner }}
+      PACKAGE_ARTIFACTS: ${{ matrix.artifacts }}
+    steps:
+      - name: Require independent repository policy
+        if: needs.repository.result != 'success'
+        shell: bash
+        run: |
+          echo "::error::Repository policy failed; do not execute native work."
+          exit 1
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify versions and determine candidate
+        id: candidate
         shell: bash
         env:
-          QUALITY_PLATFORM: ${{ matrix.runner }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PACKAGE_REQUESTED: ${{ inputs.package }}
+        run: |
+          python3 scripts/ci/check-release-version.py
+          python3 scripts/ci/quality-receipt.py candidate
+      - name: Find verified candidate packages
+        if: steps.candidate.outputs.package == 'true'
+        id: package-reuse
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/quality-receipt.py reuse-package
+      - name: Find verified quality evidence without rebuilding
+        if: steps.candidate.outputs.package != 'true'
+        id: preflight
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/quality-receipt.py reuse
+      - uses: ./.github/actions/setup-build
+        if: steps.package-reuse.outputs.reused != 'true' && steps.preflight.outputs.reused != 'true'
+      - name: Find verified quality evidence for the resolved toolchain
+        if: steps.candidate.outputs.package == 'true' && steps.package-reuse.outputs.reused != 'true'
+        id: quality-reuse
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/quality-receipt.py reuse --tools
+      - name: Quality gates
+        id: gates
+        if: >-
+          steps.package-reuse.outputs.reused != 'true' &&
+          steps.preflight.outputs.reused != 'true' &&
+          steps.quality-reuse.outputs.reused != 'true'
+        uses: ./.github/actions/quality
+      - name: Record verified quality evidence
+        if: steps.gates.outcome == 'success'
+        id: quality-record
+        shell: bash
         run: python3 scripts/ci/quality-receipt.py record
-      - name: Upload quality receipt
+      - name: Adopt verified legacy quality evidence
+        if: steps.preflight.outputs.legacy == 'true' || steps.quality-reuse.outputs.legacy == 'true'
+        id: quality-adopt
+        shell: bash
+        run: python3 scripts/ci/quality-receipt.py adopt
+      - name: Upload verified quality receipt
+        if: steps.quality-record.outcome == 'success' || steps.quality-adopt.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: quality-receipt-${{ matrix.runner }}
+          name: ${{ steps.quality-record.outputs.name || steps.quality-adopt.outputs.name }}
           path: ${{ runner.temp }}/homerun-quality-receipt.json
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 90
+          overwrite: true
+      - name: Build and smoke-check release packages
+        if: >-
+          matrix.package == 'windows' &&
+          steps.candidate.outputs.package == 'true' &&
+          steps.package-reuse.outputs.reused != 'true'
+        uses: ./.github/actions/package-windows
+        env:
+          RELEASE_TAG: ${{ steps.candidate.outputs.tag }}
+      - name: Build and smoke-check release packages
+        if: >-
+          matrix.package == 'linux' &&
+          steps.candidate.outputs.package == 'true' &&
+          steps.package-reuse.outputs.reused != 'true'
+        uses: ./.github/actions/package-linux
+        env:
+          RELEASE_TAG: ${{ steps.candidate.outputs.tag }}
+      - name: Build and smoke-check release packages
+        if: >-
+          matrix.package == 'macos-arm64' &&
+          steps.candidate.outputs.package == 'true' &&
+          steps.package-reuse.outputs.reused != 'true'
+        uses: ./.github/actions/package-macos-arm64
+        env:
+          RELEASE_TAG: ${{ steps.candidate.outputs.tag }}
+      - name: Build and smoke-check release packages
+        if: >-
+          matrix.package == 'macos-intel' &&
+          steps.candidate.outputs.package == 'true' &&
+          steps.package-reuse.outputs.reused != 'true'
+        uses: ./.github/actions/package-macos-intel
+        env:
+          RELEASE_TAG: ${{ steps.candidate.outputs.tag }}
+      - name: Record verified package evidence
+        if: steps.candidate.outputs.package == 'true' && steps.package-reuse.outputs.reused != 'true'
+        id: package-record
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/quality-receipt.py record-package
+      - name: Upload verified package receipt
+        if: steps.package-record.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.package-record.outputs.name }}
+          path: ${{ runner.temp }}/homerun-package-receipt.json
+          if-no-files-found: error
+          retention-days: 90
           overwrite: true

@@ -1,0 +1,87 @@
+name: Package Windows x64
+description: Build the release binaries and installers, then run native package smoke tests
+runs:
+  using: composite
+  steps:
+    - name: Generate Windows icon
+      working-directory: apps/desktop
+      shell: pwsh
+      run: npx.cmd --no-install tauri icon src-tauri/icons/icon.png
+
+    - name: Build homerund sidecar
+      run: |
+        cargo build --locked --release -p homerund
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        New-Item -ItemType Directory -Force -Path apps/desktop/src-tauri/binaries
+        Copy-Item target/release/homerund.exe apps/desktop/src-tauri/binaries/homerund-x86_64-pc-windows-msvc.exe
+      shell: pwsh
+
+    - name: Build homerun CLI
+      shell: pwsh
+      run: cargo build --locked --release -p homerun
+
+    - name: Package CLI binaries
+      run: |
+        New-Item -ItemType Directory -Force -Path cli-dist
+        Copy-Item target/release/homerun.exe cli-dist/
+        Copy-Item target/release/homerund.exe cli-dist/
+        $ref = "${env:RELEASE_TAG}" -replace '/', '-'
+        Compress-Archive -Path cli-dist/* -DestinationPath "homerun-$ref-x86_64-pc-windows-msvc.zip" -Force
+      shell: pwsh
+
+    - name: Upload CLI zip artifact
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: cli-windows-x64
+        path: homerun-*.zip
+        if-no-files-found: error
+        retention-days: 90
+        overwrite: true
+
+    - name: Build Tauri app (MSI + NSIS)
+      working-directory: apps/desktop
+      shell: pwsh
+      run: npx.cmd --no-install tauri build --bundles msi,nsis
+
+    - name: Package portable desktop application
+      shell: pwsh
+      run: |
+        $desktop = "apps/desktop/src-tauri"
+        $portable = "portable-dist"
+        New-Item -ItemType Directory -Force -Path "$portable/resources" | Out-Null
+        Copy-Item "$desktop/target/release/homerun-app.exe" "$portable/HomeRun.exe"
+        Copy-Item "$desktop/binaries/homerund-x86_64-pc-windows-msvc.exe" "$portable/homerund.exe"
+        Copy-Item "$desktop/resources/notifications" "$portable/resources/" -Recurse
+        Copy-Item LICENSE "$portable/LICENSE.txt"
+        Set-Content "$portable/README.txt" "Extract the whole ZIP, then run HomeRun.exe. Microsoft Edge WebView2 Runtime is required. Application data uses the normal user profile."
+        Compress-Archive -Path "$portable/*" -DestinationPath "HomeRun_$($env:RELEASE_TAG.TrimStart('v'))_x64-portable.zip" -Force
+    - name: Smoke-check packaged CLI and desktop artifacts
+      shell: bash
+      run: python3 scripts/ci/smoke-packages.py "$RELEASE_TAG"
+
+    - name: Upload portable desktop artifact
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: HomeRun-windows-x64-portable
+        path: HomeRun_*_x64-portable.zip
+        if-no-files-found: error
+        retention-days: 90
+        overwrite: true
+
+    - name: Upload MSI artifact
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: HomeRun-windows-x64-msi
+        path: apps/desktop/src-tauri/target/release/bundle/msi/*.msi
+        if-no-files-found: error
+        retention-days: 90
+        overwrite: true
+
+    - name: Upload NSIS installer artifact
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: HomeRun-windows-x64-nsis
+        path: apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
+        if-no-files-found: error
+        retention-days: 90
+        overwrite: true

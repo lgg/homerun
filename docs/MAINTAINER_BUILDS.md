@@ -16,23 +16,40 @@ under GitHub's current Actions billing rules. No larger runners are selected.
 
 ## CI and release
 
-- CI runs on pull requests targeting `master`, manually, and as a required
-  shared composite quality gate during release builds. Rust and Node.js 24 are
-  installed on the hosted machines; Linux also installs native Tauri dependencies.
-- Coverage can be measured independently using the manual **Coverage** workflow.
-- **Release Please** can be run manually, or a master commit starting with
+- CI runs on pull requests targeting `master`, manually and as a reusable
+  workflow. Repository checks and release orchestration tests run separately
+  from native application quality checks.
+- Native checks use a content fingerprint of the tested inputs, not the commit
+  ID. Merge commits and documentation-only changes retain the same identity.
+  Only the synchronized first-party version fields are normalized for quality
+  evidence; dependency versions, lockfile changes and unknown files are not
+  ignored. Every candidate still checks manifest versions and lockfiles.
+  Existing v1 quality receipts are adopted only when the reviewed old/new
+  gate policies and all native inputs are proven equivalent. The new receipt
+  preserves original run and tested-tree provenance.
+- For a new release, set all version fields before the final pull request CI.
+  A version increase on a PR automatically requests release packages after
+  quality gates. Manual CI can request packages with the `package` input.
+  A validated package is identified by its exact version and build inputs;
+  never rename a package built for an older version.
+- Each platform produces packages using the same composite action in CI and
+  release workflows. The release first looks for trusted retained packages
+  from CI, including a PR's tested merge tree. If available, it publishes
+  those exact bytes without rebuilding. Only missing platforms are built.
+  Quality evidence is reused across revisions on the same platform; when a
+  new build is necessary, the resolved Rust and Node toolchains must match.
+  A completed platform remains reusable if another platform or packaging
+  fails. Identical native inputs share a non-cancelling concurrency group.
+  The publisher verifies retained artifact IDs, digests and each file hash.
+- Release Please can be run manually, or a master commit starting with
   `release: publish` that changes the release manifest can request a release.
   All build manifest and lockfile versions must match the requested tag.
-- Each platform has an independent release workflow. The same native runner
-  verifies the trusted tag, runs every quality gate, and produces its packages.
-  No separate runner allocation is needed between quality and packaging.
-- Release Publish collects packages only from successful runs of the four
-  platform workflows for the same immutable tag and commit. It verifies all
-  eleven expected platform files and creates the SHA-256 checksum manifest.
-  A release remains a draft until every platform is ready.
-- Release artifacts are retained for 14 days to allow independent retries.
-  Users download packages from [Releases](https://github.com/lgg/homerun/releases).
-  Existing release tags are never moved.
+- Release Publish collects packages with verified content evidence or legacy
+  successful runs for the exact tag. It verifies all eleven expected files and
+  creates SHA-256 checksums. The release stays a draft until all are ready.
+- Evidence and new platform artifacts are retained for 90 days (subject to
+  repository retention limits). Existing published assets and tags are never
+  moved. Missing or expired evidence requires only the missing work.
 - The Windows portable ZIP contains the desktop executable, daemon, notification
   resources and license. It requires WebView2 and uses normal user-profile data.
 - macOS builds are not Developer ID signed or notarized unless signing is
@@ -55,8 +72,8 @@ another platform is building.
 
 Open the affected run and choose **Re-run failed jobs**. Retry every cancelled
 allocation; leave queued and running jobs alone, and preserve successful runs.
-Recovery inspects all matching successful runs and reuses one with every required
-artifact retained. If no eligible artifact remains, it dispatches only the affected
+Recovery first finds matching content-addressed candidate artifacts, then checks
+legacy successful tag runs with every required artifact retained. If no eligible artifact remains, it dispatches only the affected
 platform against the same tag, unless a matching run is already active. The publisher
 serializes across tags and rechecks newer published releases before promoting Latest.
 GitHub may replace a pending concurrency-group run; use manual publication recovery

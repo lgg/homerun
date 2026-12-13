@@ -9,9 +9,6 @@ runs:
         python3 scripts/ci/check-release-version.py
         cargo metadata --locked --no-deps --format-version 1 > /dev/null
         cargo metadata --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --no-deps --format-version 1 > /dev/null
-    - name: Release orchestration regression tests
-      shell: bash
-      run: python3 -m unittest discover -s scripts/ci -p 'test_*.py'
     - name: Frontend tests and build
       shell: bash
       working-directory: apps/desktop
@@ -158,13 +155,6 @@ runs:
         if-no-files-found: error
         retention-days: 14
         overwrite: true
-    - name: Repository checks
-      if: always() && !cancelled() && runner.os == 'Linux'
-      shell: bash
-      run: |
-        pipx install pre-commit
-        # The workspace formatter already ran as a mandatory check above.
-        SKIP=no-commit-to-branch,cargo-test,cargo-clippy,cargo-fmt pre-commit run --all-files --show-diff-on-failure
     - name: Dependency audit
       if: always() && !cancelled() && runner.os == 'Linux'
       working-directory: apps/desktop

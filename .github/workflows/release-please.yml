@@ -31,7 +31,7 @@ jobs:
       RELEASE_TOKEN_CONFIGURED: ${{ secrets.RELEASE_TOKEN != '' }}
     steps:
       - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && env.RELEASE_TOKEN_CONFIGURED == 'true'
         id: release
         with:
           token: ${{ secrets.RELEASE_TOKEN || github.token }}
@@ -40,30 +40,16 @@ jobs:
           # still allow Release Please to tag an already-merged release PR but
           # do not let it fail while attempting to open a new one.
           skip-github-pull-request: ${{ secrets.RELEASE_TOKEN == '' }}
+          # Only the verified publisher may make a release public.
+          skip-github-release: true
 
       - name: Report disabled automatic release PR creation
         if: ${{ env.RELEASE_TOKEN_CONFIGURED != 'true' && steps.release.outputs.release_created != 'true' }}
         run: echo "::notice::RELEASE_TOKEN is not configured; automatic release PR creation is skipped because repository Actions policy blocks GITHUB_TOKEN from creating pull requests."
 
-      # Resources created with GITHUB_TOKEN do not recursively trigger normal
-      # tag/release workflows. A dedicated RELEASE_TOKEN does trigger them, so
-      # only dispatch explicitly when the built-in token created the release.
-      - name: Dispatch workflows for a newly created release
-        if: ${{ steps.release.outputs.release_created == 'true' && env.RELEASE_TOKEN_CONFIGURED != 'true' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ steps.release.outputs.tag_name }}
-        run: |
-          set -euo pipefail
-          for platform in windows linux macos-arm64 macos-intel; do
-            gh workflow run "release-$platform.yml" --repo "$GITHUB_REPOSITORY" --ref "$TAG_NAME"
-          done
-          gh workflow run docker-runner-image.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG_NAME"
-
       # Tag the explicitly selected master revision, including any release fixes
       # made after the version bump. Never move an existing tag.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        if: ${{ steps.release.outputs.release_created != 'true' }}
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -72,7 +58,6 @@ jobs:
       # Matching downstream runs by the release commit SHA works whether a run
       # was started by tag push or by workflow_dispatch.
       - name: Recover missing release and downstream pipelines
-        if: ${{ steps.release.outputs.release_created != 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
